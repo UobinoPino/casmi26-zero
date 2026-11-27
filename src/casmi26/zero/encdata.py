@@ -38,7 +38,7 @@ from casmi26.data import TRAIN, collision_energy, load_meta, load_peaks, neutral
 from casmi26.zero import fp as zfp
 
 ADDUCTS = [*ADDUCT_DELTA, "other+", "other-"]
-INSTRUMENTS = ["timstof", "orbitrap", "qtof", "other"]
+INSTRUMENTS = ["timstof", "orbitrap", "qtof", "other"]   # timstof: the test's platform, and every Enveda library
 ELEMENTS = ["C", "H", "N", "O", "P", "S", "F", "Cl", "Br", "I"]
 ELEMENT_SCALE = np.array([40, 60, 6, 15, 2, 2, 4, 3, 2, 2], np.float32)
 CLEAN = {"min_diff_da": 0.005, "noise": 0.005, "max_peaks": 64, "weighting": False, "centroid": "merge"}
@@ -251,6 +251,10 @@ def build(data, folds, out, coconut=None, pubchem=None, bank_share: float = 0.03
     inst = m["instrument_type"].astype(object) if "instrument_type" in m else pd.Series([None] * len(m))
     i_codes, i_names = pd.factorize(inst)                                # code -1 (no instrument) -> "other"
     family = np.array([instrument_family(v) for v in i_names] + [3], np.int8)[i_codes]
+    from casmi26.zero.folds import ENVEDA_LIBS                           # here: the trainer imports this module without RDKit
+
+    enveda = np.isin(np.asarray(lib_names, dtype=object)[libs], ENVEDA_LIBS)
+    family[enveda] = 0                                                   # Enveda's platform is the test's, whatever its label says
     a_codes, a_names = pd.factorize(m["adduct"].astype(object))
     a_table = np.array([ADDUCTS.index(normalise_adduct(a)) if normalise_adduct(a) in ADDUCT_DELTA else -1 for a in a_names] + [-1])
     adduct = a_table[a_codes]
@@ -272,6 +276,7 @@ def build(data, folds, out, coconut=None, pubchem=None, bank_share: float = 0.03
         "adducts": ADDUCTS, "instruments": INSTRUMENTS, "elements": ELEMENTS, "clean": CLEAN, "nbits": zfp.NBITS,
         "spectra_by_instrument": {INSTRUMENTS[int(k)]: int(v) for k, v in pd.Series(family).value_counts().items()},
         "spectra_by_instrument_string": {str(k): int(v) for k, v in inst.value_counts().head(12).items()},
+        "enveda_instrument_strings": {str(k): int(v) for k, v in inst[enveda].value_counts().head(5).items()},
         "energy_known": round(float(np.isfinite(energy).mean()), 4), "folds": str(folds), "seconds": round(time.time() - start, 1),
         "signature": sig,
     }

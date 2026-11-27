@@ -1,0 +1,676 @@
+"""E, the spectrum encoder of the new pipeline: every spectrum of a molecule in, its fingerprint and an embedding out.
+
+Input   up to 8 spectra of one molecule as one sequence of peaks (at most 160 tokens). A peak carries its m/z and its
+        neutral loss (its own spectrum's precursor m/z minus the peak) as sinusoids from 0.02 to 2,000 Da, its
+        intensity, and its spectrum's adduct, collision energy and instrument family. A first token carries the
+        neutral mass.
+Model   a pre-norm transformer encoder (512 wide, 8 layers, 8 heads). From the first token: the logits of the 4,096
+        fingerprint bits (casmi26.zero.fp), a 256-wide embedding, the element counts (auxiliary). A small network maps
+        a candidate's fingerprint into the same 256-wide space.
+Scores  of a candidate with fingerprint f: f . z (the fingerprint's log-likelihood under the predicted bits, up to a
+        constant) and the cosine of the two embeddings. Both are trained to rank the answer above its decoys.
+Decoys  per training molecule: 96 known structures (training file and COCONUT) and 32 PubChem structures from its own
+        +-10 ppm mass window (the nearest in mass when the window is small): the candidates the lanes will show. A
+        decoy with the answer's fingerprint (a stereoisomer) is masked.
+Loss    cross-entropy of each score over answer + decoys (the embedding also against the batch's other answers), a
+        bit loss that weighs rare bits more and easy bits less, the element counts.
+Copies  --copy fold trains on the split's `train` molecules only: the panel and its margin are neither answers nor
+        decoys. Its checkpoint is chosen on 1,500 margin molecules (never trained on, not in the panel); the panel is
+        scored once at the end, out of fold, and its predictions are saved for the next stages.
+        --copy all trains on everything for the same time and keeps a checkpoint at every evaluation: `pick` then
+        takes the one nearest to the step the fold copy chose. It is the model for Kaggle: no offline number of it
+        means anything.
+
+    python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
+    python -m casmi26.zero.encoder pick --out OUT          # enc_all.pt = the `all` checkpoint at the fold copy's step
+    python -m casmi26.zero.encoder table --out OUT         # the panel table again
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy as copylib
+import json
+import math
+import shutil
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from casmi26.zero import fp as zfp
+from casmi26.zero.encdata import ADDUCTS, ELEMENT_SCALE, ELEMENTS, INSTRUMENTS
+
+PANEL = ("gold", "silver", "bronze")
+N_TEST_ADDUCTS = len(ADDUCTS) - 2                   # the test's ten adducts come first in ADDUCTS
+RANKS = [f"{score}_{pool}" for score in ("fp", "emb", "both") for pool in ("known", "all")]
+QUERY_LIBS = ("enveda-np-examples", "enveda-180")  # the test's instrument plays the query when it measured the molecule
+K_DRAW = np.array([1, 2, 3, 4, 6, 8])
+K_PROB = np.array([0.30, 0.20, 0.15, 0.15, 0.10, 0.10])
+
+
+@dataclass
+class Config:
+    d: int = 512
+    layers: int = 8
+    heads: int = 8
+    ff: int = 1536
+    dropout: float = 0.1
+    n_freq: int = 48
+    lam_lo: float = 0.02
+    lam_hi: float = 2000.0
+    emb: int = 256
+    fp_hidden: int = 1024
+    mol_hidden: int = 1024
+    max_tokens: int = 160
+    max_spec: int = 8
+    k_known: int = 96
+    k_bank: int = 32
+    ppm: float = 10.0
+    batch: int = 256
+    lr: float = 3e-4
+    wd: float = 0.01
+    warmup: int = 2000
+    ema: float = 0.999
+    bit_weight: float = 1.0
+    elem_weight: float = 0.1
+    nbits: int = zfp.NBITS
+
+
+def log(message: str) -> None:
+    print(f"[zenc {time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def _offsets(counts: np.ndarray) -> np.ndarray:
+    off = np.zeros(len(counts) + 1, np.int64)
+    np.cumsum(counts, out=off[1:])
+    return off
+
+
+# ---- data ---------------------------------------------------------------------------------------
+class Data:
+    """The cache of casmi26.zero.encdata, with what a query and a training sample need."""
+
+    def __init__(self, cache: str | Path):
+        cache = Path(cache)
+        self.cache = cache
+        self.meta = json.loads((cache / "meta.json").read_text())
+        self.off = np.load(cache / "spec_off.npy")
+        self.mz = np.load(cache / "spec_mz.npy", mmap_mode="r")
+        self.it = np.load(cache / "spec_it.npy", mmap_mode="r")
+        r = pd.read_parquet(cache / "rows.parquet")
+        self.row_mol = r["mol"].to_numpy(np.int64)
+        self.row_lib = r["lib"].to_numpy(np.int64)
+        self.row_adduct = r["adduct"].to_numpy(np.int64)
+        self.row_prec = r["precursor"].to_numpy(np.float64)
+        self.row_mass = r["mass"].to_numpy(np.float64)
+        self.row_known = r["adduct_known"].to_numpy(bool)
+        self.row_energy = np.nan_to_num(r["energy"].to_numpy(np.float32), nan=-1.0)
+        self.row_inst = r["inst"].to_numpy(np.int64)
+        m = pd.read_parquet(cache / "mols.parquet")
+        self.mols = m
+        self.mol_role = m["role"].to_numpy(dtype=object)
+        self.mol_fold = m["fold"].to_numpy(np.int64)
+        self.mol_trainable = m["trainable"].to_numpy(bool)
+        self.mol_mass = m["mass"].to_numpy(np.float64)
+        self.mol_known = m["known_row"].to_numpy(np.int64)
+        self.mol_elem = (m[[f"n_{e}" for e in ELEMENTS]].to_numpy(np.float32) / ELEMENT_SCALE).astype(np.float32)
+        k = pd.read_parquet(cache / "known.parquet")
+        self.known_mass = k["mass"].to_numpy(np.float64)
+        self.known_mol = k["mol"].to_numpy(np.int64)
+        self.known_blocked = k["blocked"].to_numpy(bool)
+        self.bank_mass = np.load(cache / "bank_mass.npy")
+        order = np.lexsort((self.row_lib, self.row_mol))
+        self.mol_rows = order
+        self.mol_off = _offsets(np.bincount(self.row_mol, minlength=len(m)))
+        libs = self.meta["libs"]
+        self.lib_rank = np.array([QUERY_LIBS.index(x) if x in QUERY_LIBS else len(QUERY_LIBS) for x in libs] or [0])
+        self.lib_name_order = np.argsort(np.argsort(np.array(libs, dtype=object))) if libs else np.zeros(1, np.int64)
+
+    def rows_of(self, mol: int) -> np.ndarray:
+        return self.mol_rows[self.mol_off[mol] : self.mol_off[mol + 1]]
+
+    def query_rows(self, mol: int, max_spec: int) -> np.ndarray:
+        """The spectra that play the query offline: the molecule's spectra in one library (Enveda's first, then the
+        one with the most spectra), with one of the test's adducts when it has any, at most max_spec of them spread
+        over adducts and energies."""
+        rows = self.rows_of(mol)
+        if not len(rows):
+            return rows
+        like_test = self.row_adduct[rows] < N_TEST_ADDUCTS
+        if like_test.any():
+            rows = rows[like_test]
+        libs, counts = np.unique(self.row_lib[rows], return_counts=True)
+        best = libs[np.lexsort((self.lib_name_order[libs], -counts, self.lib_rank[libs]))[0]]
+        rows = rows[self.row_lib[rows] == best]
+        if len(rows) > max_spec:
+            rows = rows[np.lexsort((rows, self.row_energy[rows], self.row_adduct[rows]))]
+            rows = rows[np.linspace(0, len(rows) - 1, max_spec).round().astype(np.int64)]
+        return rows
+
+    def train_rows(self, mol: int, max_spec: int, rng) -> np.ndarray:
+        """A random query for training: one library (drawn by the square root of its spectra), 1 to max_spec spectra;
+        spectra whose adduct we cannot read (their neutral mass is a guess) only when the molecule has no other."""
+        rows = self.rows_of(mol)
+        known = self.row_known[rows]
+        if known.any() and not known.all():
+            rows = rows[known]
+        libs, counts = np.unique(self.row_lib[rows], return_counts=True)
+        if len(libs) > 1:
+            w = np.sqrt(counts)
+            rows = rows[self.row_lib[rows] == libs[rng.choice(len(libs), p=w / w.sum())]]
+        k = min(len(rows), max_spec, int(rng.choice(K_DRAW, p=K_PROB)))
+        return rows if k == len(rows) else rng.choice(rows, k, replace=False)
+
+    def tokens(self, rows: np.ndarray, cfg: Config, rng=None) -> dict:
+        """One query as flat per-peak arrays; with `rng` the spectra are augmented (mass calibration, intensities,
+        missing peaks, truncation)."""
+        cap = max(4, (cfg.max_tokens - 1) // max(1, len(rows)))
+        shift = 1.0 + (rng.normal(0.0, 2e-6) if rng is not None else 0.0)
+        mzs, nls, its, ads, ens, ins = [], [], [], [], [], []
+        for r in rows:
+            a, b = self.off[r], self.off[r + 1]
+            mz = np.asarray(self.mz[a:b], np.float64)
+            it = np.asarray(self.it[a:b], np.float32)
+            prec = self.row_prec[r] * shift
+            limit = cap
+            if rng is not None and len(mz):
+                mz = mz * (shift + rng.normal(0.0, 1e-6, len(mz)))
+                it = it * np.exp(rng.normal(0.0, 0.25, len(it))).astype(np.float32)
+                if len(mz) > 4 and rng.random() < 0.5:
+                    keep = rng.random(len(mz)) > rng.uniform(0.0, 0.25)
+                    keep[int(np.argmax(it))] = True
+                    mz, it = mz[keep], it[keep]
+                if len(mz) > 8 and rng.random() < 0.3:
+                    limit = min(cap, int(rng.integers(8, 65)))
+                it = it / it.max()
+            if len(mz) > limit:
+                top = np.argpartition(-it, limit - 1)[:limit]
+                mz, it = mz[top], it[top]
+            n = len(mz)
+            mzs.append(mz); nls.append(prec - mz); its.append(it)
+            ads.append(np.full(n, self.row_adduct[r])); ens.append(np.full(n, self.row_energy[r], np.float32))
+            ins.append(np.full(n, self.row_inst[r]))
+        cat = np.concatenate
+        known = self.row_known[rows]                              # an adduct we cannot read gives no mass
+        mass = np.median(self.row_mass[rows][known] if known.any() else self.row_mass[rows])
+        return {"mz": cat(mzs), "nl": cat(nls), "it": cat(its), "ad": cat(ads), "en": cat(ens), "ins": cat(ins),
+                "mass": float(mass * shift), "nspec": len(rows)}
+
+
+def window(sorted_mass: np.ndarray, mass: float, ppm: float) -> tuple[int, int]:
+    lo, hi = np.searchsorted(sorted_mass, [mass * (1 - ppm * 1e-6), mass * (1 + ppm * 1e-6)])
+    return int(lo), int(hi)
+
+
+def draw_decoys(sorted_mass: np.ndarray, mass: float, k: int, ppm: float, rng) -> np.ndarray:
+    """k positions in a mass-sorted table: random ones of the +-ppm window, or the k nearest by position when the window
+    holds fewer; -1 where the table is too small."""
+    n = len(sorted_mass)
+    out = np.full(k, -1, np.int64)
+    if n == 0 or k == 0:
+        return out
+    lo, hi = window(sorted_mass, mass, ppm)
+    if hi - lo >= k:
+        return lo + rng.choice(hi - lo, k, replace=False)
+    start = max(0, min(lo - (k - (hi - lo) + 1) // 2, n - k))
+    sel = np.arange(start, min(n, start + k))
+    out[: len(sel)] = sel
+    return out
+
+
+def collate(samples: list[dict]) -> dict:
+    """Pad the queries of a batch to the longest one."""
+    n, width = len(samples), max(1, max(len(s["mz"]) for s in samples))
+    out = {"mz": np.zeros((n, width)), "nl": np.zeros((n, width)), "it": np.zeros((n, width), np.float32),
+           "ad": np.zeros((n, width), np.int64), "en": np.full((n, width), -1.0, np.float32),
+           "ins": np.zeros((n, width), np.int64), "mask": np.zeros((n, width), bool),
+           "mass": np.array([s["mass"] for s in samples]), "nspec": np.array([s["nspec"] for s in samples], np.float32)}
+    for i, s in enumerate(samples):
+        m = len(s["mz"])
+        for key in ("mz", "nl", "it", "ad", "en", "ins"):
+            out[key][i, :m] = s[key]
+        out["mask"][i, :m] = True
+    for key in ("pos", "neg", "negb", "elem"):
+        if key in samples[0]:
+            out[key] = np.stack([s[key] for s in samples])
+    return out
+
+
+def make_stream(data: Data, cfg: Config, copy: str, seed: int):
+    """An endless stream of training batches (a torch IterableDataset: one independent stream per worker)."""
+    import torch
+
+    class Stream(torch.utils.data.IterableDataset):
+        def __init__(self):
+            ok = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
+            self.pool = np.flatnonzero(ok & data.mol_trainable) if copy == "fold" else np.flatnonzero(ok)
+            self.allowed = np.flatnonzero(~data.known_blocked) if copy == "fold" else np.arange(len(data.known_mass))
+            self.allowed_mass = data.known_mass[self.allowed]
+
+        def sample(self, mol: int, rng) -> dict:
+            s = data.tokens(data.train_rows(mol, cfg.max_spec, rng), cfg, rng)
+            pos = int(data.mol_known[mol])
+            neg = draw_decoys(self.allowed_mass, data.mol_mass[mol], cfg.k_known, cfg.ppm, rng)
+            neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
+            neg[neg == pos] = -1
+            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, data.mol_mass[mol], cfg.k_bank, cfg.ppm, rng),
+                     elem=data.mol_elem[mol])
+            return s
+
+        def __iter__(self):
+            info = torch.utils.data.get_worker_info()
+            rng = np.random.default_rng([seed, info.id if info else 0])
+            b = cfg.batch
+            while True:  # 8 batches drawn at once and cut by length: less padding, the same samples
+                samples = [self.sample(int(m), rng) for m in rng.choice(self.pool, 8 * b)]
+                order = np.argsort([len(s["mz"]) for s in samples], kind="stable")
+                cuts = [order[i : i + b] for i in range(0, len(order), b)]
+                for j in rng.permutation(len(cuts)):
+                    yield {k: torch.from_numpy(v) for k, v in collate([samples[i] for i in cuts[j]]).items()}
+
+    return Stream()
+
+
+# ---- model --------------------------------------------------------------------------------------
+def build_model(cfg: Config):
+    import torch
+    from torch import nn
+
+    class Encoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            d, f = cfg.d, 2 * cfg.n_freq
+            lam = torch.logspace(math.log10(cfg.lam_lo), math.log10(cfg.lam_hi), cfg.n_freq, dtype=torch.float64)
+            self.register_buffer("freq", 2 * math.pi / lam)
+            self.peak = nn.Linear(2 * f + 2, d)
+            self.adduct = nn.Embedding(len(ADDUCTS), d)
+            self.inst = nn.Embedding(len(INSTRUMENTS), d)
+            self.energy = nn.Linear(3, d)
+            self.first = nn.Linear(f + 1, d)
+            self.cls = nn.Parameter(torch.zeros(d))
+            self.norm_in = nn.LayerNorm(d)
+            layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
+            self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
+            self.norm = nn.LayerNorm(d)
+            self.fp = nn.Sequential(nn.Linear(d, cfg.fp_hidden), nn.GELU(), nn.Linear(cfg.fp_hidden, cfg.nbits))
+            self.emb = nn.Linear(d, cfg.emb)
+            self.elem = nn.Linear(d, len(ELEMENTS))
+            self.mol = nn.Sequential(nn.Linear(cfg.nbits, cfg.mol_hidden), nn.GELU(), nn.Linear(cfg.mol_hidden, cfg.emb))
+            self.log_scale_fp = nn.Parameter(torch.zeros(()))
+            self.log_scale_emb = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
+
+        def sinus(self, x):
+            phase = x.double().unsqueeze(-1) * self.freq
+            return torch.cat([phase.sin(), phase.cos()], -1).float()
+
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec):
+            """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E])."""
+            it = it.float().clamp(min=0)
+            known = (en >= 0).float()
+            e = torch.log1p(en.float().clamp(min=0)) / 5
+            x = self.peak(torch.cat([self.sinus(mz), self.sinus(nl), it.sqrt().unsqueeze(-1),
+                                     (torch.log10(it + 1e-3) / 3 + 1).unsqueeze(-1)], -1))
+            x = x + self.adduct(ad) + self.inst(ins) + self.energy(torch.stack([known, e * known, e * e * known], -1))
+            first = self.first(torch.cat([self.sinus(mass), (nspec.float() / 8).unsqueeze(-1)], -1)) + self.cls
+            x = self.norm_in(torch.cat([first.unsqueeze(1), x], 1))
+            pad = torch.cat([torch.zeros_like(mask[:, :1]), ~mask], 1)
+            h = self.norm(self.body(x, src_key_padding_mask=pad)[:, 0])
+            return self.fp(h).float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float()
+
+        def mol_embed(self, bits):
+            return nn.functional.normalize(self.mol(bits).float(), dim=-1)
+
+    return Encoder()
+
+
+def to_device(batch: dict, dev) -> dict:
+    return {k: v.to(dev, non_blocking=True) for k, v in batch.items()}
+
+
+def run_model(model, b: dict):
+    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"])
+
+
+def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool):
+    import torch
+    import torch.nn.functional as F
+
+    dev = b["mz"].device
+    with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+        z, e, el = run_model(model, b)
+        cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
+        packed = known_fp[cand.clamp(min=0)]
+        valid = cand >= 0
+        if b["negb"].shape[1] and len(bank_fp):
+            packed = torch.cat([packed, bank_fp[b["negb"].clamp(min=0)]], 1)
+            valid = torch.cat([valid, b["negb"] >= 0], 1)
+        twin = (packed[:, 1:] == packed[:, :1]).all(-1)          # a decoy with the answer's fingerprint is not a decoy
+        valid[:, 1:] &= ~twin
+        bits = zfp.unpack(packed)
+        me = model.mol_embed(bits)
+    target = torch.zeros(len(z), dtype=torch.long, device=dev)
+    s_fp = torch.einsum("bcn,bn->bc", bits, z) * model.log_scale_fp.exp()
+    l_fp = F.cross_entropy(s_fp.masked_fill(~valid, -1e4), target)
+    scale = model.log_scale_emb.exp().clamp(max=100.0)
+    s_emb = torch.einsum("bcd,bd->bc", me, e) * scale
+    other = (e @ me[:, 0].T) * scale                             # the batch's other answers
+    same = (packed[:, :1, :] == packed[:, 0].unsqueeze(0)).all(-1)  # the same molecule, or one with its fingerprint
+    l_emb = F.cross_entropy(torch.cat([s_emb.masked_fill(~valid, -1e4), other.masked_fill(same, -1e4)], 1), target)
+    y = bits[:, 0]
+    p = torch.sigmoid(z)
+    pt = torch.where(y > 0, p, 1 - p)
+    bce = F.binary_cross_entropy_with_logits(z, y, reduction="none") * (1 - pt).pow(1.5)
+    l_bit = (bce * torch.where(y > 0, bit_w, torch.ones_like(bit_w))).mean() * 4.0
+    l_el = F.mse_loss(el, b["elem"].float())
+    total = l_fp + l_emb + cfg.bit_weight * l_bit + cfg.elem_weight * l_el
+    return total, {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
+
+
+# ---- evaluation ---------------------------------------------------------------------------------
+def embed(model, data: Data, mols: np.ndarray, cfg: Config, dev, amp: bool, batch: int = 256):
+    """(z [n, nbits] float32, e [n, emb] float32, query mass [n]) of the molecules' offline queries, on the CPU."""
+    import torch
+
+    queries = [data.tokens(data.query_rows(int(m), cfg.max_spec), cfg) for m in mols]
+    order = np.argsort([len(q["mz"]) for q in queries], kind="stable")
+    z = np.zeros((len(mols), cfg.nbits), np.float32)
+    e = np.zeros((len(mols), cfg.emb), np.float32)
+    model.eval()
+    with torch.no_grad():
+        for i in range(0, len(order), batch):
+            idx = order[i : i + batch]
+            b = to_device({k: torch.from_numpy(v) for k, v in collate([queries[j] for j in idx]).items()}, dev)
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+                zz, ee, _ = run_model(model, b)
+            z[idx], e[idx] = zz.cpu().numpy(), ee.cpu().numpy()
+    return z, e, np.array([q["mass"] for q in queries])
+
+
+def _rank(score, true_pos: int, competitor) -> float:
+    s = score[true_pos]
+    return 1.0 + float((score[competitor] > s).sum()) + 0.5 * float((score[competitor] == s).sum())
+
+
+def rank_answers(model, data: Data, known_fp, bank_fp, mols: np.ndarray, z, e, mass, cfg: Config, dev) -> pd.DataFrame:
+    """Where the answer lands among the candidates of its mass window: the known structures (training file and
+    COCONUT: every one, also the panel's), then with the PubChem bank's structures added. A candidate with the
+    answer's fingerprint is the answer. `inf` when the query's mass window does not hold the answer."""
+    import torch
+
+    rows = []
+    model.eval()
+    with torch.no_grad():
+        for i, m in enumerate(mols):
+            t = int(data.mol_known[m])
+            lo, hi = window(data.known_mass, mass[i], cfg.ppm)
+            blo, bhi = window(data.bank_mass, mass[i], cfg.ppm)
+            rec = {"mol": int(m), "role": data.mol_role[m], "fold": int(data.mol_fold[m]), "n_known": hi - lo, "n_bank": bhi - blo,
+                   "in_window": lo <= t < hi}
+            if not rec["in_window"]:
+                rec.update({col: np.inf for col in RANKS})
+                rows.append(rec)
+                continue
+            packed = torch.cat([known_fp[lo:hi], bank_fp[blo:bhi]]) if bhi > blo else known_fp[lo:hi]
+            bits = zfp.unpack(packed)
+            zi, ei = torch.from_numpy(z[i]).to(dev), torch.from_numpy(e[i]).to(dev)
+            s_fp = bits @ zi
+            s_emb = model.mol_embed(bits) @ ei
+            both = s_fp / s_fp.std().clamp(min=1e-6) + s_emb / s_emb.std().clamp(min=1e-6) if len(bits) > 1 else s_fp
+            tp = t - lo
+            rival = ~(packed == packed[tp]).all(-1)
+            first = torch.zeros(len(bits), dtype=torch.bool, device=dev)
+            first[: hi - lo] = True
+            for name, s in (("fp", s_fp), ("emb", s_emb), ("both", both)):
+                rec[f"{name}_known"] = _rank(s, tp, rival & first)
+                rec[f"{name}_all"] = _rank(s, tp, rival)
+            rows.append(rec)
+    return pd.DataFrame(rows)
+
+
+def summarise(r: pd.DataFrame) -> dict:
+    out = {}
+    for role, g in list(r.groupby("role")) + [("every", r)]:
+        if not len(g):
+            continue
+        d = {"n": int(len(g)), "in_window": round(float(g["in_window"].mean()), 4),
+             "known_median": float(g["n_known"].median()), "bank_median": float(g["n_bank"].median())}
+        for col in RANKS:
+            rank = g[col].to_numpy(np.float64)
+            d[col] = {"top1": round(float((rank < 1.5).mean()), 4), "mrr25": round(float(np.where(rank <= 25, 1 / rank, 0).mean()), 4),
+                      "hit25": round(float((rank <= 25).mean()), 4), "hit200": round(float((rank <= 200).mean()), 4)}
+        out[str(role)] = d
+    return out
+
+
+def table(summary: dict, title: str) -> list[str]:
+    """The panel table as log lines (each starts with ZENC, the word to grep for)."""
+    lines = [f"ZENC {title}: rank of the answer in its +-10 ppm mass window, as top1 / MRR@25 / in the first 25",
+             f"ZENC {'role':7} {'n':>5} {'in win':>6} {'known':>6} {'bank':>6} | {'fp, known':>17} | {'emb, known':>17} | {'both, known':>17} | "
+             f"{'fp, +bank':>17} | {'emb, +bank':>17} | {'both, +bank':>17}"]
+    for role, d in summary.items():
+        cell = lambda c: f"{d[c]['top1']:.3f} {d[c]['mrr25']:.3f} {d[c]['hit25']:.3f}"  # noqa: E731
+        lines.append(f"ZENC {role:7} {d['n']:>5} {d['in_window']:>6.3f} {d['known_median']:>6.0f} {d['bank_median']:>6.0f} | "
+                     + " | ".join(f"{cell(c):>17}" for c in ("fp_known", "emb_known", "both_known", "fp_all", "emb_all", "both_all")))
+    return lines
+
+
+def curve_lines(res: dict) -> list[str]:
+    points = [f"{p['minutes']:.0f}' {p['score']:.3f}" for p in res.get("curve", []) if "fp" in p]
+    lines = [f"ZENC {res['copy']} copy: {res['steps']:,} steps in {res['minutes']:.0f} minutes ({res['parameters'] / 1e6:.0f}M parameters)"]
+    if points:
+        lines.append("ZENC margin MRR@25 over time (the checkpoint is chosen on it): " + ", ".join(points))
+    return lines
+
+
+# ---- training -----------------------------------------------------------------------------------
+def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
+          cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
+          log_every: int = 200) -> dict:
+    import torch
+
+    if copy not in ("fold", "all"):
+        raise ValueError(f"copy is 'fold' or 'all', not {copy!r}")
+    cfg = cfg or Config()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if copy == "all":                                          # an earlier run's checkpoints would mislead `pick`
+        for old in out.glob("enc_all*.pt"):
+            old.unlink()
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    amp = dev.type == "cuda"
+    torch.manual_seed(seed)
+    if amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    data = Data(cache)
+    known_fp = torch.from_numpy(np.load(Path(cache) / "known_fp.npy")).to(dev)
+    bank_fp = torch.from_numpy(np.load(Path(cache) / "bank_fp.npy")).to(dev)
+    stream = make_stream(data, cfg, copy, seed)
+    has = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
+    rng = np.random.default_rng(seed)
+    margin = np.flatnonzero(has & (data.mol_role == "margin"))
+    sel = np.sort(rng.choice(margin, min(select, len(margin)), replace=False)) if copy == "fold" and len(margin) else np.zeros(0, np.int64)
+    panel = np.flatnonzero(has & np.isin(data.mol_role, PANEL) & (data.mol_fold != -1))
+    log(f"copy {copy} on {dev}: {len(stream.pool):,} molecules to train on, {len(stream.allowed):,} known structures and "
+        f"{len(data.bank_mass):,} PubChem structures as decoys; selection {len(sel):,} margin molecules; panel {len(panel):,}")
+    if copy == "fold":  # the promise of the fold copy, checked on what it will actually draw
+        owners = data.known_mol[stream.allowed]
+        seen = set(data.mol_role[stream.pool]) | set(data.mol_role[owners[owners >= 0]])
+        if not seen <= {"train"}:
+            raise RuntimeError(f"the fold copy would see molecules with roles {sorted(seen)}")
+
+    model = build_model(cfg).to(dev)
+    ema = copylib.deepcopy(model).requires_grad_(False)
+    freq = torch.zeros(cfg.nbits, device=dev)
+    rows = torch.from_numpy(data.mol_known[stream.pool]).to(dev)
+    for i in range(0, len(rows), 8192):
+        freq += zfp.unpack(known_fp[rows[i : i + 8192]]).sum(0)
+    bit_w = (freq / max(1, len(rows)) + 1e-4).pow(-0.5)
+    bit_w = (bit_w / bit_w.mean()).clamp(0.2, 5.0)
+    decay = [p for n, p in model.named_parameters() if p.ndim > 1]
+    plain = [p for n, p in model.named_parameters() if p.ndim <= 1]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.wd}, {"params": plain, "weight_decay": 0.0}],
+                            lr=cfg.lr, betas=(0.9, 0.98), fused=amp)
+    loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
+                                         multiprocessing_context="fork" if workers else None, pin_memory=amp)
+    batches = iter(loader)
+    budget = minutes * 60.0
+    params = sum(p.numel() for p in model.parameters())
+    log(f"{params / 1e6:.1f}M parameters, batch {cfg.batch}, {minutes:g} minutes" + (f" or {steps:,} steps" if steps else ""))
+    t0 = time.time()
+    step, last_log, last_eval, curve, best = 0, t0, t0, [], {"score": -1.0, "step": 0}
+    agg: dict = {}
+    skipped = bad = 0
+    model.train()
+
+    def save(state: dict, path: Path) -> None:                # whole or not at all, also when the job is cut
+        tmp = path.with_name(path.name + ".tmp")
+        torch.save(state, tmp)
+        tmp.replace(path)
+
+    def evaluate(tag: str) -> None:
+        nonlocal best
+        state = {"model": ema.state_dict(), "cfg": asdict(cfg), "step": step, "copy": copy, "seed": seed,
+                 "minutes": (time.time() - t0) / 60, "meta": {k: data.meta[k] for k in ("libs", "adducts", "instruments", "elements", "clean", "nbits")}}
+        if copy == "all":
+            save(state, out / f"enc_all_step{step:07d}.pt")
+            curve.append({"step": step, "minutes": round(state["minutes"], 1)})
+            log(f"{tag}: step {step:,}, checkpoint enc_all_step{step:07d}.pt")
+            return
+        point = {"step": step, "minutes": round(state["minutes"], 1)}
+        if len(sel):
+            z, e, mass = embed(ema, data, sel, cfg, dev, amp)
+            s = summarise(rank_answers(ema, data, known_fp, bank_fp, sel, z, e, mass, cfg, dev))["every"]
+            point.update(score=s["both_all"]["mrr25"], fp=s["fp_all"]["mrr25"], emb=s["emb_all"]["mrr25"],
+                         known=s["both_known"]["mrr25"], top1=s["both_all"]["top1"])
+        else:
+            point["score"] = float(step)                      # nothing to choose on: the last one is kept
+        curve.append(point)
+        if point["score"] > best["score"]:
+            best = {"score": point["score"], "step": step}
+            save(state, out / "enc_fold.pt")
+        log(f"{tag}: step {step:,} | margin MRR@25 both {point.get('score', 0):.4f} (fp {point.get('fp', 0):.4f}, emb {point.get('emb', 0):.4f}; "
+            f"known only {point.get('known', 0):.4f}) | best {best['score']:.4f} at step {best['step']:,}")
+        model.train()
+
+    for batch in batches:
+        elapsed = time.time() - t0
+        progress = min(1.0, max(elapsed / budget if budget > 0 else 0.0, step / steps if steps else 0.0))
+        if progress >= 1.0:
+            break
+        lr = cfg.lr * min(1.0, (step + 1) / cfg.warmup) * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
+        for g in opt.param_groups:
+            g["lr"] = lr
+        b = to_device(batch, dev)
+        loss, parts = losses(model, b, known_fp, bank_fp, bit_w, cfg, amp)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if not (torch.isfinite(loss) and torch.isfinite(norm)):   # a broken batch must not reach the weights
+            skipped, bad = skipped + 1, bad + 1
+            if bad >= 20:
+                raise RuntimeError(f"the loss was not finite for 20 batches in a row (step {step:,})")
+            continue
+        bad = 0
+        opt.step()
+        step += 1
+        with torch.no_grad():
+            d = min(cfg.ema, (1 + step) / (10 + step))
+            for pe, pm in zip(ema.parameters(), model.parameters()):
+                pe.lerp_(pm, 1 - d)
+        for k, v in parts.items():
+            agg[k] = agg.get(k, 0.0) + float(v)
+        agg["n"] = agg.get("n", 0) + 1
+        agg["tokens"] = agg.get("tokens", 0) + b["mask"].shape[1]
+        if step % log_every == 0:
+            now = time.time()
+            n = agg["n"]
+            log(f"step {step:,} | {elapsed / 60:.1f} min | loss fp {agg['fp'] / n:.3f} emb {agg['emb'] / n:.3f} bit {agg['bit'] / n:.4f} "
+                f"elem {agg['elem'] / n:.4f} | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
+                + (f" | {skipped} batches skipped" if skipped else ""))
+            agg, last_log = {}, now
+        if time.time() - last_eval >= eval_minutes * 60:
+            evaluate("eval")
+            last_eval = time.time()
+    del batches                                               # stops the workers of the endless stream
+    evaluate("end")
+
+    res = {"copy": copy, "steps": step, "minutes": round((time.time() - t0) / 60, 1), "curve": curve, "cfg": asdict(cfg),
+           "parameters": params, "seed": seed, "batches_skipped": skipped}
+    if copy == "fold":
+        state = torch.load(out / "enc_fold.pt", map_location=dev, weights_only=False)
+        ema.load_state_dict(state["model"])
+        res["best_step"], res["best_score"] = best["step"], best["score"]
+        if len(panel):
+            z, e, mass = embed(ema, data, panel, cfg, dev, amp)
+            r = rank_answers(ema, data, known_fp, bank_fp, panel, z, e, mass, cfg, dev)
+            r.to_csv(out / "panel_ranks_fold.csv", index=False)
+            np.savez(out / "panel_pred_fold.npz", mol=data.mols["mol"].to_numpy(dtype=object)[panel].astype(str), z=z.astype(np.float16),
+                     e=e.astype(np.float16), mass=mass)
+            res["panel"] = summarise(r)
+    (out / f"enc_{copy}.json").write_text(json.dumps(res, indent=1) + "\n")
+    for line in report(res):
+        print(line, flush=True)
+    log(f"done: {step:,} steps in {res['minutes']:.0f} minutes -> {out}")
+    return res
+
+
+def report(res: dict) -> list[str]:
+    lines = curve_lines(res)
+    if "panel" in res:
+        lines += table(res["panel"], f"fold copy at step {res['best_step']:,}, panel never trained on")
+    return lines
+
+
+def pick(out) -> Path | None:
+    """enc_all.pt = the `all` copy's checkpoint nearest to the step the fold copy chose (the last one when the fold
+    copy has no result)."""
+    out = Path(out)
+    ckpts = sorted(out.glob("enc_all_step*.pt"))
+    if not ckpts:
+        return None
+    steps = np.array([int(p.stem.split("step")[1]) for p in ckpts])
+    target = int(steps[-1])
+    if (out / "enc_fold.json").exists():
+        target = int(json.loads((out / "enc_fold.json").read_text()).get("best_step", target))
+    chosen = ckpts[int(np.argmin(np.abs(steps - target)))]
+    shutil.copyfile(chosen, out / "enc_all.pt")
+    print(f"ZENC enc_all.pt = {chosen.name} (the fold copy chose step {target:,}; {len(ckpts)} checkpoints of the all copy)", flush=True)
+    return chosen
+
+
+def cli(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("train")
+    t.add_argument("--cache", required=True); t.add_argument("--out", required=True)
+    t.add_argument("--copy", choices=["fold", "all"], default="fold")
+    t.add_argument("--minutes", type=float, default=300.0); t.add_argument("--steps", type=int, default=0)
+    t.add_argument("--workers", type=int, default=8); t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
+    for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
+                       ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int)):
+        t.add_argument(f"--{name}", type=kind, default=None)
+    p = sub.add_parser("pick"); p.add_argument("--out", required=True)
+    s = sub.add_parser("table"); s.add_argument("--out", required=True)
+    a = ap.parse_args(argv)
+    if a.cmd == "train":
+        cfg = Config()
+        for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens"):
+            if getattr(a, name) is not None:
+                setattr(cfg, name, getattr(a, name))
+        train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select)
+    elif a.cmd == "pick":
+        pick(a.out)
+    else:
+        for name in ("enc_fold.json", "enc_all.json"):
+            if (Path(a.out) / name).exists():
+                for line in report(json.loads((Path(a.out) / name).read_text())):
+                    print(line)
+
+
+if __name__ == "__main__":
+    cli()
