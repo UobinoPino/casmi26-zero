@@ -1,0 +1,313 @@
+"""The evidence table: one row per candidate of a query, with the columns a ranker may read.
+
+The candidates of a query stand in two sets, each ranked on its own (casmi26.zero.rank), because where a candidate
+comes from is a prior and not evidence:
+  K  the known structures of the mass window (lane 2: training file and COCONUT)
+  P  the first structures of the PubChem window by the encoder (lane 3), the known ones left out
+No column says how well known a candidate is: no source, no count of sources or spectra, no flag for the lane. The
+columns are what the spectra say about the candidate (the encoder's two scores; for a candidate the training file
+measured, the similarity of its reference spectra, casmi26.zero.libev; where the bench ran casmi26.zero.frag, how much
+of the spectra the candidate's own pieces explain), how it stands among the others of its set (spread, gap to the
+best, rank), and what the query looks like (the same for every candidate of the set).
+
+Offline the table is built per world (casmi26.zero.bench): B, C and D as the lanes hid them, and A, which is B with
+the library evidence of the molecule's own spectra, for the molecules that live in it. A candidate is the answer when
+its InChIKey first block is one of the answer's in the training file, or its metric key (where a run already computed
+it) is the answer's; an answer that a set may not hold in its world is dropped and counted.
+
+    python -m casmi26.zero.table --folds SPLIT --lanes BENCH --lib LIB --cache CACHE --out OUT [--frag FRAG]
+Writes OUT/table.parquet (mol, world, set, lane, key14, smiles, y, role, fold, gid and the columns) and OUT/table.json.
+With --frag (the folder of casmi26.zero.frag) the table also holds mass_ppm, the structure's mass against the query's:
+it is not a ranker's column, because a library that files the computed precursor instead of the measured one makes it
+say more than it will on the test (the ZTABLE lines tell which libraries do).
+The log ends with the lines to read (ZTABLE).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from casmi26.zero import bench
+
+SETS = {"K": "the known structures", "P": "PubChem, the known structures left out"}
+ENC = ["fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "fp_lr", "emb_lr", "logit_lr"]
+LIB = ["lib_best", "lib_mean", "lib_same", "lib_top", "lib_gap", "lib_lr"]
+ABOUT = ["g_n", "n_known", "n_pub", "q_nspec", "q_peaks", "q_mass", "q_tims"]
+FEATURES = {"K": ENC + LIB + ABOUT, "P": ENC + ABOUT}
+FRAG = ["frag_pars", "frag_one", "frag_cut", "frag_z"]    # casmi26.zero.frag; frag_z: frag_pars against the others of the set
+OPTIONAL = {"frag": FRAG}                                 # columns a table has only when the bench ran their job
+UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
+      "frag_pars", "frag_one", "frag_z"}
+DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut"}   # log of the rank, cleavages a peak needs: the lower, the better
+LANE_OF = {"K": 2, "P": 3}
+
+
+def features(kind: str, have, without=()) -> list[str]:
+    """The columns the ranker of set `kind` reads in a table that has the columns `have`: the base ones and every
+    optional group the table holds whole (without: groups to leave out by name)."""
+    have = set(have)
+    return FEATURES[kind] + [c for name, group in OPTIONAL.items() if name not in without and all(x in have for x in group) for c in group]
+
+
+def monotone(features) -> list[int]:
+    """+1 where more can only speak for the candidate, -1 where it can only speak against, 0 elsewhere."""
+    return [1 if f in UP else -1 if f in DOWN else 0 for f in features]
+
+
+def _log(message: str, start: float) -> None:
+    print(f"[{time.time() - start:7.1f}s] {message}", flush=True)
+
+
+# ---- columns that compare a candidate with the others of its set -----------------------------------
+def groups(gid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(first row, size) of every set; the rows of a set must be contiguous."""
+    gid = np.asarray(gid)
+    starts = np.flatnonzero(np.r_[True, gid[1:] != gid[:-1]]) if len(gid) else np.zeros(0, np.int64)
+    return starts, np.diff(np.r_[starts, len(gid)])
+
+
+def _spread(x, starts, sizes) -> np.ndarray:
+    """(x - the set's mean) / the set's standard deviation, over the candidates that have a value."""
+    has = np.isfinite(x)
+    n = np.maximum(np.add.reduceat(has.astype(np.float64), starts), 1)
+    mean = np.add.reduceat(np.where(has, x, 0.0), starts) / n
+    dev = np.where(has, x - np.repeat(mean, sizes), 0.0)
+    std = np.sqrt(np.add.reduceat(dev * dev, starts) / n)
+    return np.where(has, dev / np.repeat(np.maximum(std, 1e-6), sizes), np.nan)
+
+
+def _order(x, gid, starts, sizes):
+    """(rank in the set, 1 = the highest; the best of the others) for every row; NaN where x has no value."""
+    order = np.lexsort((-x, gid))                                       # a missing value goes last in its set
+    rank = np.empty(len(x))
+    rank[order] = np.arange(len(x)) - np.repeat(starts, sizes) + 1
+    first = x[order[starts]]
+    second = np.where(sizes > 1, x[order[np.minimum(starts + 1, len(x) - 1)]], np.nan)
+    leads = np.zeros(len(x), bool)
+    leads[order[starts]] = True
+    other = np.where(leads, np.repeat(second, sizes), np.repeat(first, sizes))
+    has = np.isfinite(x)
+    return np.where(has, rank, np.nan), np.where(has, other, np.nan), np.repeat(first, sizes)
+
+
+def relative(gid: np.ndarray, s_fp, s_emb, scales: dict | None, lib: dict | None = None) -> dict:
+    """The encoder's and the library's columns of every row, from the raw scores of the candidates of each set (the
+    rows of a set contiguous). scales: the encoder's learnt scales {"fp", "emb"}; lib: lib_best, lib_mean, lib_same."""
+    starts, sizes = groups(gid)
+    fp, emb = np.asarray(s_fp, np.float64), np.asarray(s_emb, np.float64)
+    scales = scales or {"fp": 1.0, "emb": 1.0}
+    out = {"fp": fp, "emb": emb, "logit": scales["fp"] * fp + scales["emb"] * emb}
+    if not len(fp):
+        return {k: np.zeros(0, np.float32) for k in [*ENC, "g_n", *(LIB if lib is not None else [])]}
+    for name in ("fp", "emb", "logit"):
+        rank, other, first = _order(out[name], gid, starts, sizes)
+        out[f"{name}_gap"] = out[name] - first
+        out[f"{name}_lr"] = np.log(rank)
+    out["fp_z"], out["emb_z"] = _spread(fp, starts, sizes), _spread(emb, starts, sizes)
+    out["g_n"] = np.repeat(np.log(sizes.astype(np.float64)), sizes)
+    if lib is not None:
+        best = np.asarray(lib["lib_best"], np.float64)
+        rank, other, first = _order(best, gid, starts, sizes)
+        out.update(lib_best=best, lib_mean=np.asarray(lib["lib_mean"], np.float64), lib_same=np.asarray(lib["lib_same"], np.float64),
+                   lib_top=first, lib_gap=best - np.nan_to_num(other, nan=0.0), lib_lr=np.log(rank))
+    return {k: v.astype(np.float32) for k, v in out.items()}
+
+
+def fragment_columns(gid: np.ndarray, frag_pars, cand_mass, q_mass) -> dict:
+    """frag_z, the explained share against the others of the set (the rows of a set contiguous), and mass_ppm, the
+    structure's mass minus the query's in parts per million."""
+    starts, sizes = groups(gid)
+    pars = np.asarray(frag_pars, np.float64)
+    ppm = (np.asarray(cand_mass, np.float64) / np.asarray(q_mass, np.float64) - 1.0) * 1e6
+    return {"frag_z": (_spread(pars, starts, sizes) if len(pars) else pars).astype(np.float32), "mass_ppm": ppm.astype(np.float32)}
+
+
+# ---- the table of the bench -------------------------------------------------------------------------
+def query_facts(data, mols: list, max_spec: int = 8) -> pd.DataFrame:
+    """What the query of a panel molecule looks like: number of spectra, of peaks, whether the test's instrument family
+    measured it."""
+    index = {m: i for i, m in enumerate(data.mols["mol"])}
+    rows = []
+    for m in mols:
+        q = data.query_rows(index[m], max_spec) if m in index else np.zeros(0, np.int64)
+        peaks = int((data.off[q + 1] - data.off[q]).sum()) if len(q) else 0
+        rows.append({"mol": m, "q_nspec": len(q), "q_peaks": peaks, "q_tims": float(len(q) > 0 and (data.row_inst[q] == 0).all())})
+    return pd.DataFrame(rows)
+
+
+def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None) -> pd.DataFrame:
+    from casmi26.zero.encoder import Data
+
+    start = time.time()
+    folds, lanes = Path(folds), Path(lanes)
+    panel = bench.load_panel(folds)
+    at = panel.index()
+    rows = pd.read_parquet(lanes / "lane_rows.parquet")
+    rows = rows[rows["mol"].isin(at)]
+    worlds = sorted(set(rows["world"]))
+    report = json.loads((lanes / "bench.json").read_text()) if (lanes / "bench.json").exists() else {}
+    scales = (report.get("params") or {}).get("scales")
+
+    # ---- the two sets: K as lane 2 gave it, P = lane 3 without what K holds in the same world
+    k = rows[rows["lane"] == 2].drop_duplicates(["mol", "world", "key14"])
+    p = rows[rows["lane"] == 3].drop_duplicates(["mol", "world", "key14"])
+    p = p.merge(k[["mol", "world", "key14"]].assign(_known=True), on=["mol", "world", "key14"], how="left")
+    p = p[p["_known"].isna()].drop(columns="_known")
+    t = pd.concat([k.assign(set="K"), p.assign(set="P")], ignore_index=True)[["mol", "world", "set", "key14", "smiles", "s_fp", "s_emb"]]
+    del rows, k, p
+
+    # ---- the library's evidence; world A = B with what the library holds of the molecule itself
+    st = pd.read_parquet(folds / "molecules.parquet", columns=["inchikey14", "mol", "metric_key"])
+    t["cand"] = t["key14"].map(dict(zip(st["inchikey14"], st["mol"])))
+    ev = pd.read_parquet(Path(lib) / "lib_rows.parquet") if lib else pd.DataFrame(columns=["mol", "cand", "own", "lib_best", "lib_mean", "lib_same"])
+    own = ev[ev["own"]]
+    lives_a = set(own["mol"])
+    if "B" in worlds and lives_a:
+        t = pd.concat([t, t[(t["world"] == "B") & t["mol"].isin(lives_a)].assign(world="A")], ignore_index=True)
+    cols = ["lib_best", "lib_mean", "lib_same"]
+    t = t.merge(ev.loc[~ev["own"], ["mol", "cand", *cols]], on=["mol", "cand"], how="left")
+    mine = t.merge(own[["mol", "cand", *cols]], on=["mol", "cand"], how="left", suffixes=("", "_own"))
+    is_own = (t["cand"] == t["mol"]).to_numpy()
+    for c in cols:                                                       # of itself a molecule finds nothing, except in world A
+        t[c] = np.where(is_own, np.where(t["world"] == "A", mine[f"{c}_own"], np.nan), t[c]).astype(np.float32)
+    t.loc[t["set"] == "P", cols] = np.nan
+    del mine
+
+    # ---- the answer, and what a set may not hold of it
+    ans = {m: panel.answers[i] for m, i in at.items()}
+    st = st[st["mol"].isin(at)]
+    right = st[[k in ans[m] for m, k in zip(st["mol"], st["metric_key"])]][["mol", "inchikey14"]].rename(columns={"inchikey14": "key14"})
+    t = t.merge(right.drop_duplicates().assign(y=True), on=["mol", "key14"], how="left")
+    known_keys = bench.KeyCache(lanes / "keycache.parquet").keys
+    mk = t["smiles"].map(known_keys)
+    by_metric = np.fromiter((isinstance(k, str) and k in ans[m] for m, k in zip(t["mol"], mk)), bool, len(t))
+    t["y"] = t["y"].notna().to_numpy() | by_metric
+    lane = t["set"].map(LANE_OF).to_numpy()
+    allowed = np.fromiter((ln in bench.ANSWER_FROM[w] for w, ln in zip(t["world"], lane)), bool, len(t))
+    slipped = t[t["y"] & ~allowed].groupby(["world", "set"]).size()
+    t = t[~(t["y"] & ~allowed)].reset_index(drop=True)
+    t["lane"] = t["set"].map(LANE_OF).astype(np.int8)
+
+    # ---- what the query looks like, the sets in order, the columns
+    data = Data(cache)
+    facts = query_facts(data, sorted(set(t["mol"])), max_spec)
+    reach = pd.read_csv(lanes / "reach.csv", usecols=["mol", "query_mass", "n2", "n3", "in_pubchem"])
+    facts = facts.merge(reach, on="mol", how="left")
+    facts["q_mass"], facts["n_known"], facts["n_pub"] = facts["query_mass"], np.log1p(facts["n2"]), np.log1p(facts["n3"])
+    t = t.merge(facts[["mol", "q_nspec", "q_peaks", "q_tims", "q_mass", "n_known", "n_pub"]], on="mol", how="left")
+    t["role"] = t["mol"].map(dict(zip(panel.frame["mol"], panel.frame["role"])))
+    t["fold"] = t["mol"].map(dict(zip(panel.frame["mol"], panel.frame["fold"]))).astype(np.int8)
+    # inside a set the rows go by key, an order no score and no source decides: a ranker that says nothing lists at random
+    t = t.sort_values(["mol", "world", "set", "key14"], kind="stable").reset_index(drop=True)
+    t["gid"] = pd.factorize(pd.MultiIndex.from_frame(t[["mol", "world", "set"]]))[0].astype(np.int32)
+    rel = relative(t["gid"].to_numpy(), t["s_fp"].to_numpy(), t["s_emb"].to_numpy(), scales, {c: t[c].to_numpy() for c in cols})
+    for name, v in rel.items():
+        t[name] = v
+    if frag:                                                             # the same structure, the same values in every world
+        fr = pd.read_parquet(Path(frag) / "frag_rows.parquet", columns=["mol", "smiles", "frag_pars", "frag_one", "frag_top", "frag_cut", "cand_mass"])
+        t = t.merge(fr.drop_duplicates(["mol", "smiles"]), on=["mol", "smiles"], how="left")
+        for name, v in fragment_columns(t["gid"].to_numpy(), t["frag_pars"].to_numpy(), t["cand_mass"].to_numpy(), t["q_mass"].to_numpy()).items():
+            t[name] = v
+    for name in ("q_nspec", "q_peaks", "q_tims", "q_mass", "n_known", "n_pub"):
+        t[name] = t[name].astype(np.float32)
+    t = t.drop(columns=["s_fp", "s_emb", "cand"])
+
+    info = describe(t, panel, reach, lives_a)
+    if frag:
+        info["frag"] = describe_frag(t)
+    info.update(slipped={f"{w}{s}": int(n) for (w, s), n in slipped.items()}, scales=scales, worlds=sorted(set(t["world"])),
+                lanes=str(lanes), lib=str(lib) if lib else None, seconds=round(time.time() - start, 1))
+    t.attrs["info"] = info
+    if out:
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        t.to_parquet(out / "table.parquet", index=False)
+        (out / "table.json").write_text(json.dumps(info, indent=1) + "\n")
+    return t
+
+
+def describe(t: pd.DataFrame, panel, reach: pd.DataFrame, lives_a: set) -> dict:
+    """Sets, rows and answers by world; the query's mass against the structure's (is the precursor measured?)."""
+    out = {"rows": int(len(t)), "sets": {}, "world_a": {}}
+    g = t.groupby(["world", "set"]).agg(sets=("gid", "nunique"), rows=("y", "size"))
+    held = t[t["y"]].groupby(["world", "set"])["gid"].nunique()
+    for (w, s), r in g.iterrows():
+        out["sets"][f"{w}{s}"] = {"sets": int(r["sets"]), "rows": int(r["rows"]), "median_size": float(t[(t["world"] == w) & (t["set"] == s)]
+                                  .groupby("gid").size().median()), "hold_the_answer": int(held.get((w, s), 0))}
+    role = dict(zip(panel.frame["mol"], panel.frame["role"]))
+    for r in ("gold", "silver", "bronze"):
+        out["world_a"][r] = {"molecules": int((panel.frame["role"] == r).sum()), "in_world_a": int(sum(1 for m in lives_a if role.get(m) == r))}
+    true_mass = dict(zip(panel.frame["mol"], panel.frame["mass"]))
+    err = {}
+    for r in ("gold", "silver", "bronze"):
+        d = reach[reach["mol"].map(role) == r]
+        ppm = ((d["query_mass"] - d["mol"].map(true_mass)) / d["mol"].map(true_mass) * 1e6).dropna().to_numpy()
+        if len(ppm):
+            err[r] = {"n": int(len(ppm)), "p05": round(float(np.percentile(ppm, 5)), 2), "p50": round(float(np.median(ppm)), 2),
+                      "p95": round(float(np.percentile(ppm, 95)), 2), "abs_p50": round(float(np.median(np.abs(ppm))), 2),
+                      "under_0.01": round(float((np.abs(ppm) < 0.01).mean()), 3)}
+    out["query_mass_error_ppm"] = err
+    return out
+
+
+def describe_frag(t: pd.DataFrame) -> dict:
+    """The fragments' columns in the sets that hold the answer: how often frag_pars alone puts the answer first (a tie
+    at the top counts as its share of the first place, so columns that say nothing score chance), and the answer's
+    mass against the query's next to the other candidates' (by role: a computed precursor shows as an answer at 0)."""
+    out = {"with_value": round(float(t["frag_pars"].notna().mean()), 4) if len(t) else 0.0, "sets": {}, "mass_ppm": {}}
+    held = t[t.groupby("gid")["y"].transform("any").to_numpy()]
+    for (w, s), g in held.groupby(["world", "set"]):
+        v = g["frag_pars"].fillna(-1.0)
+        best = v.groupby(g["gid"]).transform("max")
+        tied = (v == best).groupby(g["gid"]).transform("sum")
+        y = g["y"].to_numpy()
+        first = np.where((v == best).to_numpy()[y], 1.0 / tied.to_numpy()[y], 0.0)
+        size = g.groupby("gid")["y"].transform("size").to_numpy()[y]
+        out["sets"][f"{w}{s}"] = {"sets": int(g["gid"].nunique()), "first": round(float(first.mean()), 4),
+                                  "chance": round(float((1.0 / size).mean()), 4)}
+    for r, g in held.groupby("role"):
+        a, o = g.loc[g["y"], "mass_ppm"].dropna().abs(), g.loc[~g["y"], "mass_ppm"].dropna().abs()
+        if len(a) and len(o):
+            out["mass_ppm"][r] = {"answer_p50": round(float(a.median()), 3), "answer_under_0.01": round(float((a < 0.01).mean()), 3),
+                                  "others_p50": round(float(o.median()), 3), "others_under_0.01": round(float((o < 0.01).mean()), 3)}
+    return out
+
+
+def lines(info: dict) -> list[str]:
+    out = ["ZTABLE sets by world (K known structures, P PubChem without them): sets / rows / median size / sets that hold the answer"]
+    for name, d in info["sets"].items():
+        out.append(f"ZTABLE {name} | {d['sets']:>6,} | {d['rows']:>9,} | {d['median_size']:>5.0f} | {d['hold_the_answer']:>6,}")
+    out.append("ZTABLE world A: " + ", ".join(f"{r} {d['in_world_a']:,} of {d['molecules']:,}" for r, d in info["world_a"].items()))
+    for r, d in info["query_mass_error_ppm"].items():
+        out.append(f"ZTABLE query mass minus the structure's, ppm, {r} ({d['n']:,}): p05 {d['p05']:+.2f}, median {d['p50']:+.2f}, "
+                   f"p95 {d['p95']:+.2f}; median size {d['abs_p50']:.2f}; under 0.01 ppm {d['under_0.01']:.3f}")
+    if info.get("frag"):
+        f = info["frag"]
+        out.append(f"ZTABLE fragments: {f['with_value']:.1%} of the rows have a value; the answer first by frag_pars alone (chance): "
+                   + ", ".join(f"{name} {d['first']:.1%} ({d['chance']:.1%})" for name, d in f["sets"].items()))
+        out.append("ZTABLE mass of the structure against the query's, ppm, median size, answer | others (share under 0.01): "
+                   + ", ".join(f"{r} {d['answer_p50']:.2f} ({d['answer_under_0.01']:.2f}) | {d['others_p50']:.2f} ({d['others_under_0.01']:.2f})"
+                               for r, d in f["mass_ppm"].items()))
+    out.append(f"ZTABLE answers a set may not hold in its world, dropped: {info['slipped'] or 'none'} | {info['rows']:,} rows | "
+               f"{info['seconds']:.0f} s")
+    return out
+
+
+def cli(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--folds", required=True); ap.add_argument("--lanes", required=True); ap.add_argument("--lib", default=None)
+    ap.add_argument("--cache", required=True); ap.add_argument("--out", required=True); ap.add_argument("--frag", default=None)
+    a = ap.parse_args(argv)
+    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag)
+    for line in lines(t.attrs["info"]):
+        print(line, flush=True)
+
+
+if __name__ == "__main__":
+    cli()
