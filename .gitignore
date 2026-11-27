@@ -1,0 +1,34 @@
+# Environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Build outputs
+dist/
+build/
+*.egg-info/
+
+# Competition data and large artifacts: never commit (size + CC BY-NC licence)
+data/*
+!data/.gitkeep
+outputs/
+*.parquet
+*.pt
+*.ckpt
+*.npz
+*.npy
+*.whl
+
+# Credentials
+kaggle.json
+access_token
+.kaggle/
+.env
+kaggle/code-dataset/visible_test.sha
+models/
+fp-work/
+*.zip
+fpgen-work/

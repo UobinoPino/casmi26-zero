@@ -1,0 +1,33 @@
+[{"stream_name":"stdout","time":1.210337179,"data":"Installing:\n"}
+,{"stream_name":"stdout","time":1.210530221,"data":"  casmi26-0.8.1-py3-none-any.whl\n"}
+,{"stream_name":"stdout","time":1.210542305,"data":"  rdkit-2026.3.3-cp312-cp312-manylinux_2_28_x86_64.whl\n"}
+,{"stream_name":"stdout","time":9.271964309,"data":"casmi26 0.8.1 | rdkit 2026.3.3\n"}
+,{"stream_name":"stdout","time":12.516811336,"data":"full run\n"}
+,{"stream_name":"stdout","time":12.540655341,"data":"database: /kaggle/input/datasets/robertomanea/casmi26-coconut/coconut.parquet\n"}
+,{"stream_name":"stdout","time":12.562230561,"data":"fingerprint models: /kaggle/input/notebooks/robertomanea/casmi26-train-fp/fp_model.npz /kaggle/input/notebooks/robertomanea/casmi26-train-fp-single/fp_model_single.npz\n"}
+,{"stream_name":"stdout","time":12.740702857,"data":"[    0.0s] data: /kaggle/input/competitions/enveda-CASMI26-molecule-id-mass-spectra; params: {'ppm': 10.0, 'widen': 5.0, 'k': 25, 'tol_da': 0.02, 'max_peaks': 100, 'noise': 0.01, 'alpha': 0.5, 'other_adduct': 1.0, 'use_spectra': True}\n"}
+,{"stream_name":"stdout","time":18.648430351000002,"data":"[    5.9s] test: 1,213 spectra, 400 molecules\n"}
+,{"stream_name":"stdout","time":20.418595573,"data":"[    7.7s] database: 471,601 structures from /kaggle/input/datasets/robertomanea/casmi26-coconut/coconut.parquet\n"}
+,{"stream_name":"stdout","time":20.418987047999998,"data":"[    7.7s] analog params: {'window_da': 200.0, 'mode': 'max', 'tol_da': 0.01, 'noise': 0.005, 'max_peaks': 128, 'keep': 3000, 'n_analogs': 800, 'sim_power': 1.0, 'agg': 'max', 'exclude_self': True, 'lib_threshold': 0.8, 'lib_weight': 0.25, 'unmatched_penalty': 0.1, 'frag_weight': 0.4, 'mass_weight': 0.3, 'fp_weight': 0.1, 'fp_norm': 'z'}\n"}
+,{"stream_name":"stdout","time":23.473475405,"data":"[   10.8s] fingerprint model: /kaggle/input/notebooks/robertomanea/casmi26-train-fp/fp_model.npz, /kaggle/input/notebooks/robertomanea/casmi26-train-fp-single/fp_model_single.npz (step 26000, merge_p 0.5, held out enveda-np-examples; step 37000, merge_p 0, held out enveda-np-examples)\n"}
+,{"stream_name":"stdout","time":25.550164917,"data":"[   12.8s] learned ranker (5 models; out-of-fold MRR C1 0.892, C2 0.736)\n"}
+,{"stream_name":"stdout","time":25.550213229,"data":"[   12.8s] train: 2,539,608 spectra, 275,810 structures\n"}
+,{"stream_name":"stdout","time":1002.575257457,"data":"[  989.9s] analog index: 275,697 representatives, 183,191 on timsTOF\n"}
+,{"stream_name":"stdout","time":1006.97934149,"data":"[  994.3s] references loaded: 304,022 spectra\n"}
+,{"stream_name":"stdout","time":1286.449973484,"data":"[ 1273.7s] fingerprint model: 1,587 views, 400 of 400 molecules\n"}
+,{"stream_name":"stdout","time":1483.960638376,"data":"[ 1471.2s] fingerprint model: 1,213 views, 400 of 400 molecules\n"}
+,{"stream_name":"stdout","time":1675.833045916,"data":"[ 1663.1s] 100/400 molecules done\n"}
+,{"stream_name":"stdout","time":1832.146408384,"data":"[ 1819.4s] 200/400 molecules done\n"}
+,{"stream_name":"stdout","time":1975.877528873,"data":"[ 1963.2s] 300/400 molecules done\n"}
+,{"stream_name":"stdout","time":2107.357647393,"data":"[ 2094.6s] 400/400 molecules done\n"}
+,{"stream_name":"stdout","time":2107.440983262,"data":"[ 2094.7s] ranking: {'full': 400}\n"}
+,{"stream_name":"stdout","time":2107.441541033,"data":"[ 2094.7s] ranked all molecules\n"}
+,{"stream_name":"stdout","time":2109.054163849,"data":"[ 2096.3s] wrote /kaggle/working/submission.csv (400 molecules)\n"}
+,{"stream_name":"stdout","time":2109.056624306,"data":"SUBMISSION (strict): library search + COCONUT analog propagation + fingerprint model\n"}
+,{"stream_name":"stderr","time":2112.632141313,"data":"/usr/local/lib/python3.12/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":2112.632277436,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":2113.075481023,"data":"/usr/local/lib/python3.12/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":2113.075508881,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":2114.397978439,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":2116.256642604,"data":"[NbConvertApp] Writing 291050 bytes to __results__.html\n"}
+]

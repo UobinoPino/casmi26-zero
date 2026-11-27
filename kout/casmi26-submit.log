@@ -1,0 +1,34 @@
+[{"stream_name":"stdout","time":1.121664237,"data":"Installing:\n"}
+,{"stream_name":"stdout","time":1.121815522,"data":"  casmi26-0.11.0-py3-none-any.whl\n"}
+,{"stream_name":"stdout","time":1.121838329,"data":"  rdkit-2026.3.3-cp312-cp312-manylinux_2_28_x86_64.whl\n"}
+,{"stream_name":"stdout","time":6.873672398,"data":"casmi26 0.11.0 | rdkit 2026.3.3\n"}
+,{"stream_name":"stdout","time":8.577588614,"data":"save-version run on the visible test: smoke test on 30 molecules\n"}
+,{"stream_name":"stdout","time":8.588988681,"data":"database: /kaggle/input/casmi26-coconut/coconut.parquet\n"}
+,{"stream_name":"stdout","time":8.605531517,"data":"PubChem: not attached\n"}
+,{"stream_name":"stdout","time":8.622078604,"data":"fingerprint models: /kaggle/input/casmi26-train-fp/fp_model.npz /kaggle/input/casmi26-train-fp-single/fp_model_single.npz /kaggle/input/casmi26-train-fp-v2/fp_model_v2.npz /kaggle/input/casmi26-train-fp-v2-single/fp_model_v2_single.npz\n"}
+,{"stream_name":"stdout","time":8.622140884,"data":"pool: all; overrides: none\n"}
+,{"stream_name":"stdout","time":8.775116852,"data":"[    0.0s] data: /kaggle/input/competitions/enveda-CASMI26-molecule-id-mass-spectra; params: {'ppm': 10.0, 'widen': 5.0, 'k': 25, 'tol_da': 0.02, 'max_peaks': 100, 'noise': 0.01, 'alpha': 0.5, 'other_adduct': 1.0, 'use_spectra': True, 'adduct_shift': True}\n"}
+,{"stream_name":"stdout","time":14.710633346,"data":"[    5.9s] test: 1,213 spectra, 400 molecules\n"}
+,{"stream_name":"stdout","time":14.711583862,"data":"[    5.9s] smoke test: ranking only 30 molecules\n"}
+,{"stream_name":"stdout","time":15.849725249,"data":"[    7.1s] database coconut: 471,601 structures from /kaggle/input/casmi26-coconut/coconut.parquet\n"}
+,{"stream_name":"stdout","time":15.892626253,"data":"[    7.1s] analog params: {'window_da': 200.0, 'mode': 'max', 'tol_da': 0.01, 'noise': 0.005, 'max_peaks': 128, 'keep': 3000, 'n_analogs': 800, 'sim_power': 1.0, 'agg': 'max', 'exclude_self': True, 'lib_threshold': 0.8, 'lib_weight': 0.25, 'unmatched_penalty': 0.1, 'frag_weight': 0.4, 'mass_weight': 0.3, 'fp_weight': 0.1, 'fp_norm': 'z', 'db_keep': 0, 'pubchem_penalty': 0.0, 'frag_carriers': True}\n"}
+,{"stream_name":"stdout","time":18.762726613,"data":"[   10.0s] fingerprint model: /kaggle/input/casmi26-train-fp/fp_model.npz, /kaggle/input/casmi26-train-fp-single/fp_model_single.npz, /kaggle/input/casmi26-train-fp-v2/fp_model_v2.npz, /kaggle/input/casmi26-train-fp-v2-single/fp_model_v2_single.npz (step 26000, merge_p 0.5, held out enveda-np-examples; step 37000, merge_p 0, held out enveda-np-examples; step 31000, merge_p 0.5, held out enveda-np-examples, ce+dm; step 38000, merge_p 0, held out enveda-np-examples, ce+dm)\n"}
+,{"stream_name":"stdout","time":20.572668789,"data":"[   11.8s] learned ranker (5 models, database entries only; out-of-fold MRR C1 0.916, C2 0.630, C2h 0.608)\n"}
+,{"stream_name":"stdout","time":20.572713774,"data":"[   11.8s] train: 2,539,608 spectra, 275,810 structures\n"}
+,{"stream_name":"stdout","time":182.112823499,"data":"[  173.4s] analog index: 275,697 representatives, 183,191 on timsTOF\n"}
+,{"stream_name":"stdout","time":186.211242594,"data":"[  177.4s] references loaded: 27,255 spectra\n"}
+,{"stream_name":"stdout","time":210.078562508,"data":"[  201.3s] fingerprint model: 117 views, 30 of 30 molecules\n"}
+,{"stream_name":"stdout","time":228.092488178,"data":"[  219.3s] fingerprint model: 90 views, 30 of 30 molecules\n"}
+,{"stream_name":"stdout","time":251.89803302,"data":"[  243.1s] fingerprint model: 117 views, 30 of 30 molecules\n"}
+,{"stream_name":"stdout","time":269.788584992,"data":"[  261.0s] fingerprint model: 90 views, 30 of 30 molecules\n"}
+,{"stream_name":"stdout","time":339.887034889,"data":"[  331.1s] ranking: {'full': 30}\n"}
+,{"stream_name":"stdout","time":339.887109102,"data":"[  331.1s] ranked all molecules\n"}
+,{"stream_name":"stdout","time":340.035951104,"data":"[  331.3s] wrote /kaggle/working/submission.csv (400 molecules)\n"}
+,{"stream_name":"stdout","time":340.036954768,"data":"SUBMISSION: library search + COCONUT analog propagation + fingerprint model\n"}
+,{"stream_name":"stderr","time":342.998973734,"data":"/usr/local/lib/python3.12/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":342.999037858,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":343.301716646,"data":"/usr/local/lib/python3.12/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":343.301755476,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":344.274493636,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":345.781008432,"data":"[NbConvertApp] Writing 295616 bytes to __results__.html\n"}
+]

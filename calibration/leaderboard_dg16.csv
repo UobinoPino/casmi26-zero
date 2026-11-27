@@ -1,0 +1,8 @@
+list,lb,note
+submission,0.464,V16 (dmitriigluzdov) unchanged (2026-10-22)
+stage_base_tail,0.366,V16 probe: Engine 1 only (2026-10-23)
+stage_pubchem,0.060,V16 probe: PubChem channel only (2026-10-23)
+stage_engine2,0.376,V16 probe: Engine 2 only (2026-10-24)
+stage_prefusion,0.354,V16 probe: before the final merge (2026-10-24)
+stage_pubchem@26-50,0.001,V16 probe: PubChem channel ranks 26-50 (2026-10-24)
+stage_engine2@26-40,0.000,V16 probe: Engine 2 ranks 26-40 (2026-10-24)

@@ -1,0 +1,19 @@
+{
+  "window_da": 200.0,
+  "mode": "max",
+  "tol_da": 0.01,
+  "noise": 0.005,
+  "max_peaks": 128,
+  "keep": 3000,
+  "n_analogs": 800,
+  "sim_power": 1.0,
+  "agg": "max",
+  "exclude_self": true,
+  "lib_threshold": 0.8,
+  "lib_weight": 0.25,
+  "unmatched_penalty": 0.1,
+  "frag_weight": 0.4,
+  "mass_weight": 0.3,
+  "fp_weight": 0.1,
+  "fp_norm": "z"
+}

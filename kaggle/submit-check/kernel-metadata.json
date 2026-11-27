@@ -1,0 +1,24 @@
+{
+  "id": "robertomanea/casmi26-check",
+  "title": "casmi26-check",
+  "code_file": "submit.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "robertomanea/casmi26-code",
+    "robertomanea/casmi26-wheels",
+    "robertomanea/casmi26-coconut"
+  ],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "kernel_sources": [
+    "robertomanea/casmi26-train-fp",
+    "robertomanea/casmi26-train-fp-single"
+  ],
+  "model_sources": []
+}

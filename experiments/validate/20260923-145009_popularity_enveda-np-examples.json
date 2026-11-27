@@ -1,0 +1,68 @@
+{
+  "name": "20260923-145009_popularity_enveda-np-examples",
+  "method": "popularity",
+  "lib": "enveda-np-examples",
+  "strict": false,
+  "database": "none",
+  "limit": null,
+  "seed": 0,
+  "skipped_gold": 0,
+  "params": {
+    "ppm": 10.0,
+    "widen": 5.0,
+    "k": 25,
+    "tol_da": 0.02,
+    "max_peaks": 100,
+    "noise": 0.01,
+    "alpha": 0.5,
+    "other_adduct": 1.0,
+    "use_spectra": false
+  },
+  "summary": {
+    "C1": {
+      "n": 250,
+      "mrr": 0.840733522033522,
+      "ci95": [
+        0.8046744744144744,
+        0.8742219852369851
+      ],
+      "hit@1": 0.76,
+      "hit@5": 0.956,
+      "hit@25": 0.992,
+      "in_window": 1.0,
+      "near_identical": 0.0
+    },
+    "C2": {
+      "n": 250,
+      "mrr": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "hit@1": 0.0,
+      "hit@5": 0.0,
+      "hit@25": 0.0,
+      "in_window": 1.0
+    },
+    "C3": {
+      "n": 250,
+      "mrr": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "hit@1": 0.0,
+      "hit@5": 0.0,
+      "hit@25": 0.0,
+      "in_window": 1.0
+    },
+    "key_mismatch": 0,
+    "mixes": {
+      "15/55/30": 0.1261100283050283,
+      "15/45/40": 0.1261100283050283,
+      "15/35/50": 0.1261100283050283
+    }
+  },
+  "run_type": "Local",
+  "seconds": 85.0
+}

@@ -1,0 +1,30 @@
+{
+  "id": "robertomanea/casmi26-fusion-c3",
+  "title": "casmi26-fusion-c3",
+  "code_file": "submit.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "robertomanea/casmi26-code",
+    "robertomanea/casmi26-wheels",
+    "robertomanea/casmi26-coconut",
+    "prvsiyan/casmi26-fp-models-v2",
+    "prvsiyan/casmi26-ranker-features",
+    "megayak/casmi26-simulated-ranker-rows",
+    "prvsiyan/coconut-casmi26-candidates",
+    "robertomanea/casmi26-pubchem"
+  ],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "kernel_sources": [
+    "robertomanea/casmi26-train-fp",
+    "robertomanea/casmi26-train-fp-single",
+    "robertomanea/casmi26-train-fpgen"
+  ],
+  "model_sources": []
+}

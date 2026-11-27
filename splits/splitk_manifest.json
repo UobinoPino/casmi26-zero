@@ -1,0 +1,57 @@
+{
+ "schema_version": 1,
+ "params": {
+  "folds": 5,
+  "holdout_gold": 50,
+  "holdout_silver": 0.2,
+  "holdout_salt": "splitk-holdout-v1",
+  "silver_keys": 1000
+ },
+ "structures": 275810,
+ "metric_keys": 274186,
+ "structures_by_role_and_fold": {
+  "gold": {
+   "-1": 52,
+   "0": 39,
+   "1": 37,
+   "2": 59,
+   "3": 43,
+   "4": 35
+  },
+  "silver": {
+   "-1": 200,
+   "0": 163,
+   "1": 157,
+   "2": 166,
+   "3": 173,
+   "4": 141
+  },
+  "train": {
+   "-1": 0,
+   "0": 54919,
+   "1": 55221,
+   "2": 54853,
+   "3": 54664,
+   "4": 54888
+  }
+ },
+ "pool_metric_keys_by_role_and_fold": {
+  "gold": {
+   "-1": 50,
+   "0": 37,
+   "1": 37,
+   "2": 53,
+   "3": 40,
+   "4": 33
+  },
+  "silver": {
+   "-1": 200,
+   "0": 163,
+   "1": 157,
+   "2": 166,
+   "3": 173,
+   "4": 141
+  }
+ },
+ "eval_sha256": "1ae3e1e3980c60aebe95127f1242df0b675e89cb38fa4993012e0b01ef493949"
+}

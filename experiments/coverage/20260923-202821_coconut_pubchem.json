@@ -1,0 +1,61 @@
+{
+  "ppm": 10.0,
+  "databases": {
+    "coconut": "/home/user/casmi-db/coconut.parquet",
+    "pubchem": "/home/user/casmi-db/pubchem.parquet"
+  },
+  "groups": {
+    "np-examples (test-like, all class 1)": {
+      "n": 250,
+      "in coconut": 0.996,
+      "only in coconut": 0.008,
+      "coconut candidates/window median": 39.0,
+      "coconut candidates/window p90": 148.69999999999996,
+      "in pubchem": 0.992,
+      "only in pubchem": 0.004,
+      "pubchem candidates/window median": 6314.5,
+      "pubchem candidates/window p90": 15707.899999999998,
+      "in any": 1.0,
+      "in none": 0.0
+    },
+    "Enveda-only & NP-like (closest to C2/C3)": {
+      "n": 1900,
+      "in coconut": 0.002105263157894737,
+      "only in coconut": 0.0,
+      "coconut candidates/window median": 26.0,
+      "coconut candidates/window p90": 73.0,
+      "in pubchem": 0.9552631578947368,
+      "only in pubchem": 0.9531578947368421,
+      "pubchem candidates/window median": 14667.0,
+      "pubchem candidates/window p90": 26503.0,
+      "in any": 0.9552631578947368,
+      "in none": 0.04473684210526316
+    },
+    "Enveda-only, all": {
+      "n": 180653,
+      "in coconut": 0.00023802538568415692,
+      "only in coconut": 0.0,
+      "coconut candidates/window median": 26.0,
+      "coconut candidates/window p90": 90.0,
+      "in pubchem": 0.9734574017591736,
+      "only in pubchem": 0.9732193763734895,
+      "pubchem candidates/window median": 13258.0,
+      "pubchem candidates/window p90": 22407.0,
+      "in any": 0.9734574017591736,
+      "in none": 0.026542598240826335
+    },
+    "public libraries & NP-like": {
+      "n": 40135,
+      "in coconut": 0.46500560607948177,
+      "only in coconut": 0.005780490843403513,
+      "coconut candidates/window median": 17.0,
+      "coconut candidates/window p90": 132.0,
+      "in pubchem": 0.7771770275320792,
+      "only in pubchem": 0.317951912296001,
+      "pubchem candidates/window median": 2207.0,
+      "pubchem candidates/window p90": 13558.0,
+      "in any": 0.7829575183754828,
+      "in none": 0.21704248162451725
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "name": "20260924-132248_hybrid_enveda-np-examples_db-coconut_fp_fponly",
+  "method": "hybrid",
+  "lib": "enveda-np-examples",
+  "strict": false,
+  "database": "/home/user/casmi-db/coconut.parquet",
+  "fp_model": "models/fp_model.npz",
+  "limit": null,
+  "seed": 0,
+  "skipped_gold": 0,
+  "params": {
+    "ppm": 10.0,
+    "widen": 5.0,
+    "k": 25,
+    "tol_da": 0.02,
+    "max_peaks": 100,
+    "noise": 0.01,
+    "alpha": 0.5,
+    "other_adduct": 1.0,
+    "use_spectra": true,
+    "analog": {
+      "window_da": 200.0,
+      "mode": "max",
+      "tol_da": 0.01,
+      "noise": 0.005,
+      "max_peaks": 128,
+      "keep": 3000,
+      "n_analogs": 0,
+      "sim_power": 1.0,
+      "agg": "max",
+      "exclude_self": true,
+      "lib_threshold": 0.8,
+      "lib_weight": 0.25,
+      "unmatched_penalty": 0.1,
+      "frag_weight": 0.0,
+      "mass_weight": 0.0,
+      "fp_weight": 1.0,
+      "fp_norm": "z"
+    }
+  },
+  "summary": {
+    "C2": {
+      "n": 250,
+      "mrr": 0.4844652138376273,
+      "ci95": [
+        0.4364665105499935,
+        0.5306365613150329
+      ],
+      "hit@1": 0.324,
+      "hit@5": 0.688,
+      "hit@25": 0.928,
+      "in_window": 1.0
+    },
+    "key_mismatch": 0
+  },
+  "sweep": null,
+  "run_type": "Local",
+  "seconds": 252.2
+}

@@ -1,0 +1,10 @@
+list,lb,note
+submission,0.440,E006 as published (Ahmed's models)
+grid_pcheavy_s4,0.438,E006 merge rule pcheavy_s4 (2026-10-13)
+grid_promote_r0,0.434,E006 merge rule promote_r0 (2026-10-13)
+grid_promote_s2_pop0,0.419,E006 merge rule promote_s2_pop0 (2026-10-13)
+grid_pcfirst_all,0.366,E006 merge rule pcfirst_all (2026-10-13)
+stage_base_tail,0.365,probe: Engine 1 only (2026-10-16)
+stage_engine2,0.363,probe: Engine 2 only (2026-10-16)
+stage_pubchem,0.059,probe: PubChem channel only (2026-10-16)
+stage_prefusion,0.369,probe: before the final merge (2026-10-16)

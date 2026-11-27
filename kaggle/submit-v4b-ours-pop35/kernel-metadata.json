@@ -1,0 +1,38 @@
+{
+  "id": "robertomanea/casmi26-v4b-ours-pop35",
+  "title": "casmi26-v4b-ours-pop35",
+  "code_file": "submit.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "robertomanea/casmi26-code",
+    "robertomanea/casmi26-wheels",
+    "robertomanea/casmi26-coconut",
+    "robertomanea/casmi26-pubchem",
+    "ahmedberatozer/casmi26-v4b-models",
+    "ahmedberatozer/casmi26-v3-models",
+    "ahmedberatozer/casmi26-v2-pool",
+    "ahmedberatozer/casmi26-pubchem-tier",
+    "ahmedberatozer/casmi26-iceberg",
+    "ahmedberatozer/casmi26-glacier",
+    "ahmedberatozer/casmi26-fpnet-full1",
+    "dmitriigluzdov/casmi26-pubchem-popularity-prior",
+    "prvsiyan/casmi26-fp-models-v2",
+    "prvsiyan/casmi26-ranker-features",
+    "megayak/casmi26-simulated-ranker-rows",
+    "prvsiyan/coconut-casmi26-candidates",
+    "prvsiyan/chebi-lipidmaps-casmi26"
+  ],
+  "competition_sources": [
+    "enveda-CASMI26-molecule-id-mass-spectra"
+  ],
+  "kernel_sources": [
+    "robertomanea/casmi26-train-fp",
+    "robertomanea/casmi26-train-fp-single"
+  ],
+  "model_sources": []
+}

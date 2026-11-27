@@ -1,0 +1,70 @@
+[project]
+name = "casmi26"
+version = "0.30.0"
+description = "Enveda CASMI 2026: molecule identification from MS/MS spectra"
+readme = "README.md"
+requires-python = ">=3.11"
+# Keep core dependencies unpinned (except RDKit, which the metric pins) so that
+# Kaggle's preinstalled numpy/pandas/pyarrow/torch satisfy them without reinstalling.
+dependencies = [
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "rdkit==2026.3.3",
+]
+
+[project.scripts]
+casmi26-baseline = "casmi26.baseline:cli"
+casmi26-library = "casmi26.library:cli"
+casmi26-validate = "casmi26.validate:cli"
+casmi26-compare = "casmi26.validate:compare_cli"
+casmi26-db = "casmi26.databases:main"
+casmi26-train-fp = "casmi26.fptrain:cli"
+casmi26-lab = "casmi26.lab:cli"
+casmi26-fuse = "casmi26.fuse:cli"
+casmi26-gate = "casmi26.gate:cli"
+casmi26-denovo = "casmi26.denovo:cli"
+casmi26-cleavage = "casmi26.cleavage:cli"
+casmi26-fragmodel = "casmi26.fragmodel:cli"
+casmi26-isorank = "casmi26.isorank:cli"
+casmi26-misses = "casmi26.misses:cli"
+casmi26-panel = "casmi26.panel:cli"
+casmi26-fpgen = "casmi26.fpgen:cli"
+casmi26-fwdmodel = "casmi26.fwdmodel:cli"
+casmi26-c3 = "casmi26.c3:cli"
+casmi26-splitk = "casmi26.splitk:cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "ipykernel",
+    "kaggle",
+    "ms-entropy>=1.5.2",
+    "lightgbm>=4.7.0",
+]
+# Add heavy training dependencies to their own group so the Kaggle-facing package stays light:
+#   uv add --group train torch lightgbm
+# and install them locally with: uv sync --group train
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["src/casmi26/engine_b/pv.py", "src/casmi26/engine_b/pv_fp.py",
+                  "src/casmi26/engine_b/regio_generator.py", "src/casmi26/engine_b/casmi_engine.py",
+                  "src/casmi26/v29/pv.py", "src/casmi26/v29/pv_fp.py", "src/casmi26/v29/casmi_engine.py",
+                  "src/casmi26/v29/eng_runner.py", "src/casmi26/v29/probe_core2.py",
+                  "src/casmi26/v29/pc_runner.py", "src/casmi26/v29/fusion_core.py",
+                  "src/casmi26/v29/frag_rescore.py", "src/casmi26/v29/fiora_fuse.py", "src/casmi26/v29/pc_join.py", "src/casmi26/v29/surrogate.py"]
+
+# Optional: mirror Kaggle's package versions locally. In a Kaggle notebook run
+#   !pip freeze | grep -iE "^(numpy|pandas|pyarrow|torch|scikit-learn|lightgbm)=="
+# and paste the results here, so your local environment matches Kaggle's.
+# [tool.uv]
+# constraint-dependencies = ["numpy==X.Y.Z", "pandas==X.Y.Z"]

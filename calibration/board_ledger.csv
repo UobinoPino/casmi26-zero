@@ -1,0 +1,30 @@
+date,kernel,base,change,board,offline_pred,offline_note
+2026-10-21,casmi26-base-dg16,V16,none (dmitriigluzdov V16 as published),0.464,0.436,calibrated shipped-pool V16 (offset +0.028 vs board)
+2026-10-27,casmi26-dg16-poolext,V16,Engine 1 pool + 412k Engine-2-only structures (PubChemLite + ChEBI/LMSD),0.449,0.434-0.481,decoy cost only -0.002; +0.045 if e2only answers became findable
+2026-10-29,casmi26-dg16-iceft,V16,ICEBERG intensity model fine-tuned on Enveda timsTOF (fold-0 model; test loss 0.384->0.214),0.455,0.440,fold-0 paired cases +0.001 calibrated
+2026-10-29,casmi26-dg16-ftlam2,V16,fine-tuned ICEBERG (fold-0) + ICE_LAM 2.0,0.445,,
+2026-10-29,casmi26-dg16-lam2,V16,ICE_LAM 2.0 (shipped ICEBERG),0.459,,
+2026-10-29,casmi26-dg16-lam0,V16,ICE_LAM 0 (ICEBERG term off),0.452,,
+2026-10-29,casmi26-dg16-glft,V16,fine-tuned GLACIER (fold-0; test loss 0.457->0.228) GL_LAM 1.0,0.431,,
+2026-10-30,casmi26-dg16-gloff,V16,GL_LAM 0 (GLACIER term off),0.406,,
+2026-10-30,casmi26-dg16-gl2,V16,GL_LAM 2.0 (shipped GLACIER),0.445,,
+2026-10-30,casmi26-dg16-gl05,V16,GL_LAM 0.5 (shipped GLACIER),0.437,,
+2026-10-30,casmi26-dg16-top120,V16,ICEBERG+GLACIER re-score top 120 (budgets 7200/6000 s),0.460,,
+2026-10-30,casmi26-dg16-glall,V16,GLACIER on [M+H]+ and [M+Na]+,0.442,,
+2026-10-31,casmi26-dg16-glc,V16,contrastive fine-tuned GLACIER (fold-0; 3 epochs; test spec loss 0.457->0.283),0.424,,
+2026-11-01,casmi26-midx-base,midx,0.479 public notebook (baidalinadilzhan) submitted unchanged: new base,0.479,,
+2026-11-01,casmi26-midx-blank40,midx,40% least confident (lib/fwd/margin percentile mean) blanked to C: price probe,0.323,,bucket MRR 0.39 vs 0.54 for the rest
+2026-11-01,casmi26-midx-blank20,midx,20% least confident (lib/fwd/margin percentile mean) blanked to C: price probe,0.414,,bucket MRR 0.33; 20-40% bucket 0.46; top 60% 0.54
+2026-11-03,casmi26-ms2mol-probe,none,MS2Mol-style model alone (m1: enveda-180 scaffold split; top-5 found formulas; beam 25; no database),0.020,0.236,offline = MRR on 300 held-out-scaffold enveda-180 molecules
+2026-11-04,casmi26-ms2mol-probe (m2),none,"MS2Mol-style m2 alone: all positive libraries, acquisition tokens, SMILES<=256, augmentation, 40 epochs; NP-aware formula ranker",0.051,0.181,offline = MRR on enveda-np-examples proxy (found formulas); enveda-180 held-out 0.245
+2026-11-04,casmi26-ms2mol-prov,none,"Provenance probe: m2 alone with every training-set structure removed (scores classes 2+3 only)",0.032,,m2 all molecules 0.051: about 63% of its score comes from structures outside the training set
+2026-11-04,casmi26-ms2mol-fwd,none,"m2 alone + ICEBERG/GLACIER re-ranking of the top 25 (RRF: model 1, GLACIER 1, ICEBERG 0.5, offset 3)",0.076,,m2 alone 0.051
+2026-11-04,casmi26-ms2mol-fwdprov,none,"m2 + ICEBERG/GLACIER re-ranking, no training-set structures (classes 2+3)",0.020,,m2 classes 2+3 without re-ranking 0.032
+2026-11-05,casmi26-ms2mol-probe (m4a),none,"MS2Mol-style m4a alone: m2 fine-tuned 10 epochs (lr 5e-5), five adducts, fingerprint head; five-adduct formula ranker",0.031,0.1975,offline = proxy found formulas (m2 0.181); proxy true formula 0.2505 (m2 0.225); board below m2 0.051 despite the proxy gain
+2026-11-05,casmi26-ms2mol-prov (m4a),none,"Provenance probe: m4a alone with every training-set structure removed (classes 2+3)",0.023,,m2 provenance 0.032
+2026-11-09,casmi26-b486,heliosli/casmi26-0-486,"0.486 public notebook re-run verbatim on our account",0.477,,its rr3 isomer-reranker dataset is private/deleted (API returns an empty slug): rr3 skipped -> exactly the 0.477 base; public 0.486 not reproducible for us
+2026-11-09,casmi26-combo-rr3,ozertuu/0-485-sota-casmi26-from-peaks-to-structures,"0.485 notebook + rr3 cells (rr3 dataset and v80 kernel output both missing: ran as 0.485 without them)",,,scoring run exceeded 9 h: notebook timeout error, no score
+2026-11-09,casmi26-base0487,guhongbin/casmi26-v589-alex0484-extlib,"0.487 notebook, safe-runtime copy (second scorer pass guarded, v80 by name, ExtLib guard), v80 kernel attached",0.487,,reproduces the public 0.487: new baseline
+2026-11-09,casmi26-iso0487-a05,casmi26-base0487,"+ m4a same-formula isomer re-ranking, ranks 1-10, FREEZE training-set slots, alpha 0.5",0.487,,offline (random same-formula decoys) m4a MRR 0.92/0.95/0.72 vs fragment 0.75/0.79/0.35; no board change
+2026-11-09,casmi26-iso0487,casmi26-base0487,"+ m4a isomer re-ranking, alpha 1.0",0.473,,-0.014
+2026-11-09,casmi26-iso0487-a30,casmi26-base0487,"+ m4a isomer re-ranking, alpha 3.0",0.424,,-0.063: the more m4a decides, the worse; offline random-decoy test did not transfer

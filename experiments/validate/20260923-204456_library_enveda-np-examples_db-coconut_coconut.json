@@ -1,0 +1,50 @@
+{
+  "name": "20260923-204456_library_enveda-np-examples_db-coconut_coconut",
+  "method": "library",
+  "lib": "enveda-np-examples",
+  "strict": false,
+  "database": "/home/user/casmi-db/coconut.parquet",
+  "limit": null,
+  "seed": 0,
+  "skipped_gold": 0,
+  "params": {
+    "ppm": 10.0,
+    "widen": 5.0,
+    "k": 25,
+    "tol_da": 0.02,
+    "max_peaks": 100,
+    "noise": 0.01,
+    "alpha": 0.5,
+    "other_adduct": 1.0,
+    "use_spectra": true
+  },
+  "summary": {
+    "C2": {
+      "n": 250,
+      "mrr": 0.09508782601658222,
+      "ci95": [
+        0.07491248137688877,
+        0.11999955861752774
+      ],
+      "hit@1": 0.024,
+      "hit@5": 0.144,
+      "hit@25": 0.52,
+      "in_window": 1.0
+    },
+    "C3": {
+      "n": 250,
+      "mrr": 0.07724455215848,
+      "ci95": [
+        0.05805397369389633,
+        0.09966990717799122
+      ],
+      "hit@1": 0.02,
+      "hit@5": 0.124,
+      "hit@25": 0.388,
+      "in_window": 1.0
+    },
+    "key_mismatch": 0
+  },
+  "run_type": "Local",
+  "seconds": 683.1
+}

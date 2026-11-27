@@ -1,0 +1,49 @@
+name: kaggle-sync
+
+# On every push to main that touches the package: rebuild the wheel and upload it as a new
+# version of the private dataset YOUR_KAGGLE_USERNAME/casmi26-code.
+# Run it by hand (Actions > kaggle-sync > Run workflow) to also push and run the submission kernel.
+
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "pyproject.toml", "uv.lock"]
+  workflow_dispatch:
+    inputs:
+      run_kernel:
+        description: "Also push and run the submission kernel"
+        type: boolean
+        default: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v9.0.0
+
+      - name: Kaggle credentials (API token, or legacy username + key)
+        env:
+          TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "KAGGLE_API_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          else
+            echo "KAGGLE_USERNAME=$USERNAME" >> "$GITHUB_ENV"
+            echo "KAGGLE_KEY=$KEY" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the wheel into the dataset folder
+        run: |
+          uv build --wheel --out-dir dist
+          rm -f kaggle/code-dataset/*.whl
+          cp dist/*.whl kaggle/code-dataset/
+
+      - name: Upload a new dataset version
+        run: uvx kaggle datasets version -p kaggle/code-dataset -m "${{ github.sha }}"
+
+      - name: Push and run the submission kernel
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_kernel }}
+        run: uvx kaggle kernels push -p kaggle/submit

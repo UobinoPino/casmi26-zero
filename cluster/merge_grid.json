@@ -1,0 +1,17 @@
+{
+ "base": {},
+ "promote_all": {"S_TAU": -1e9, "POP_TAU": -1e9},
+ "promote_s4": {"S_TAU": 4.0},
+ "promote_s4_pop0": {"S_TAU": 4.0, "POP_TAU": -1e9},
+ "promote_s2_pop0": {"S_TAU": 2.0, "POP_TAU": -1e9},
+ "promote_r100": {"R_TAU": 100.0},
+ "promote_r0": {"R_TAU": 0.0},
+ "agg_all": {"REL_TH": -1e9},
+ "pcfirst": {"SLOTS_AGG": [1, 2, 3, 4, 5], "SLOTS_GENTLE": [2, 4, 6, 8, 10]},
+ "pcfirst_all": {"SLOTS_AGG": [1, 2, 3, 4, 5], "REL_TH": -1e9},
+ "pcheavy_s4": {"SLOTS_AGG": [1, 2, 3, 5, 7], "SLOTS_GENTLE": [2, 3, 5, 7, 9], "S_TAU": 4.0, "POP_TAU": -1e9},
+ "lib08": {"LIB_TAU": 0.8},
+ "lib08_s4": {"LIB_TAU": 0.8, "S_TAU": 4.0, "POP_TAU": -1e9},
+ "lib095_s4": {"LIB_TAU": 0.95, "S_TAU": 4.0, "POP_TAU": -1e9},
+ "lib07_promote_all": {"LIB_TAU": 0.7, "S_TAU": -1e9, "POP_TAU": -1e9}
+}

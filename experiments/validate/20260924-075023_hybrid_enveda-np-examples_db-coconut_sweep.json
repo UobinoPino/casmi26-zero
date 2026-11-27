@@ -1,0 +1,141 @@
+{
+  "name": "20260924-075023_hybrid_enveda-np-examples_db-coconut_sweep",
+  "method": "hybrid",
+  "lib": "enveda-np-examples",
+  "strict": false,
+  "database": "/home/user/casmi-db/coconut.parquet",
+  "limit": null,
+  "seed": 0,
+  "skipped_gold": 0,
+  "params": {
+    "ppm": 10.0,
+    "widen": 5.0,
+    "k": 25,
+    "tol_da": 0.02,
+    "max_peaks": 100,
+    "noise": 0.01,
+    "alpha": 0.5,
+    "other_adduct": 1.0,
+    "use_spectra": true,
+    "analog": {
+      "window_da": 200.0,
+      "mode": "max",
+      "tol_da": 0.01,
+      "noise": 0.005,
+      "max_peaks": 128,
+      "keep": 3000,
+      "n_analogs": 200,
+      "sim_power": 3.0,
+      "agg": "max",
+      "exclude_self": false,
+      "lib_threshold": 0.6,
+      "lib_weight": 0.25,
+      "unmatched_penalty": 0.0,
+      "frag_weight": 0.0,
+      "mass_weight": 0.0
+    }
+  },
+  "summary": {
+    "C1": {
+      "n": 250,
+      "mrr": 0.9421428571428571,
+      "ci95": [
+        0.9176130952380952,
+        0.9631428571428571
+      ],
+      "hit@1": 0.904,
+      "hit@5": 0.98,
+      "hit@25": 0.996,
+      "in_window": 1.0,
+      "near_identical": 0.0
+    },
+    "C2": {
+      "n": 250,
+      "mrr": 0.4073715794577687,
+      "ci95": [
+        0.3585163617179921,
+        0.4557642908306527
+      ],
+      "hit@1": 0.256,
+      "hit@5": 0.584,
+      "hit@25": 0.864,
+      "in_window": 1.0
+    },
+    "C3": {
+      "n": 250,
+      "mrr": 0.0,
+      "ci95": [
+        0.0,
+        0.0
+      ],
+      "hit@1": 0.0,
+      "hit@5": 0.0,
+      "hit@25": 0.0,
+      "in_window": 1.0
+    },
+    "key_mismatch": 0,
+    "mixes": {
+      "15/55/30": 0.36537579727320135,
+      "15/45/40": 0.3246386393274244,
+      "15/35/50": 0.2839014813816476
+    }
+  },
+  "sweep": {
+    "cv_default": {
+      "objective": 0.22127002263295104,
+      "C1": 0.9421428571428572,
+      "C2": 0.40737157945776875
+    },
+    "cv_tuned": {
+      "objective": 0.24648101335365402,
+      "C1": 0.9308315018315019,
+      "C2": 0.588264386948658
+    },
+    "default": {
+      "objective": 0.221270022632951,
+      "C1": 0.9421428571428571,
+      "C2": 0.4073715794577687,
+      "params": {
+        "window_da": 200.0,
+        "mode": "max",
+        "tol_da": 0.01,
+        "noise": 0.005,
+        "max_peaks": 128,
+        "keep": 3000,
+        "n_analogs": 200,
+        "sim_power": 3.0,
+        "agg": "max",
+        "exclude_self": false,
+        "lib_threshold": 0.6,
+        "lib_weight": 0.25,
+        "unmatched_penalty": 0.0,
+        "frag_weight": 0.0,
+        "mass_weight": 0.0
+      }
+    },
+    "tuned": {
+      "objective": 0.2489083739397857,
+      "C1": 0.9163047619047618,
+      "C2": 0.6209104294398412,
+      "params": {
+        "window_da": 200.0,
+        "mode": "max",
+        "tol_da": 0.01,
+        "noise": 0.005,
+        "max_peaks": 128,
+        "keep": 3000,
+        "n_analogs": 800,
+        "sim_power": 1.0,
+        "agg": "max",
+        "exclude_self": true,
+        "lib_threshold": 0.8,
+        "lib_weight": 0.25,
+        "unmatched_penalty": 0.1,
+        "frag_weight": 0.4,
+        "mass_weight": 0.1
+      }
+    }
+  },
+  "run_type": "Local",
+  "seconds": 511.5
+}

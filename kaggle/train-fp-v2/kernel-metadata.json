@@ -1,0 +1,19 @@
+{
+  "id": "robertomanea/casmi26-train-fp-v2",
+  "title": "casmi26-train-fp-v2",
+  "code_file": "train_fp.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "dataset_sources": [
+    "robertomanea/casmi26-code",
+    "robertomanea/casmi26-wheels",
+    "robertomanea/casmi26-coconut"
+  ],
+  "competition_sources": ["enveda-CASMI26-molecule-id-mass-spectra"],
+  "kernel_sources": [],
+  "model_sources": []
+}
