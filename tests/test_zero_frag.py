@@ -1,0 +1,287 @@
+"""The fragment evidence: on a real molecule and one of its isomers, then on a synthetic world whose spectra are made
+of the molecules' own pieces.
+
+What must hold: a peak's code is the fewest cleavages that explain it; the structure a spectrum comes from explains it
+better than an isomer does; the precursor decides nothing; a structure that cannot be read has no value; the bench's
+job gives one row per structure as written, the same on one core as on two; and the columns reach the rankers the same
+way on the bench and on a query file, where they are worth what the page says.
+"""
+import json
+import shutil
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("rdkit")
+
+from casmi26 import fragtree
+from casmi26.chem import ADDUCT_DELTA, PROTON
+from casmi26.zero import bench, encdata, frag, lanes
+from casmi26.zero import fp as zfp
+from casmi26.zero.encoder import Data
+import test_zero_encoder
+from test_zero_encoder import world
+from test_zero_rank import FEW
+
+ASPIRIN, ISOMER = "CC(=O)Oc1ccccc1C(=O)O", "COC(=O)c1ccccc1C(=O)O"      # the isomer: methyl hydrogen phthalate
+POS, NEG, SODIUM = (encdata.ADDUCTS.index(a) for a in ("[M+H]+", "[M-H]-", "[M+Na]+"))
+
+
+def frag_spectrum(rng, smiles: str, precursor: float):
+    """A spectrum made of the molecule's own pieces: of those one cleavage releases 3 in 4 are there, of those two
+    cleavages release 1 in 4, each with up to one hydrogen moved; three peaks of noise and the precursor."""
+    fr = frag.pieces(smiles)
+    delta = precursor - frag.mass_of(fr)
+    names = list(ADDUCT_DELTA)
+    sign = -1 if names[int(np.argmin([abs(delta - ADDUCT_DELTA[a]) for a in names]))].endswith("-") else 1
+    take = np.flatnonzero(((fr.depth == 1) & (rng.random(len(fr)) < 0.75)) | ((fr.depth == 2) & (rng.random(len(fr)) < 0.25)))
+    ions = fr.mass[take] + sign * PROTON + rng.choice([-1, 0, 0, 0, 1], len(take)) * fragtree.H + rng.normal(0, 3e-4, len(take))
+    it = np.where(fr.depth[take] == 1, rng.lognormal(0, 0.4, len(take)), rng.lognormal(-1.2, 0.4, len(take)))
+    low = ions < precursor - 2.0
+    mz = np.concatenate([ions[low], rng.uniform(30, max(precursor - 5, 40), 3), [precursor]])
+    it = np.concatenate([it[low], rng.uniform(0.02, 0.1, 3), [1.0]])
+    order = np.argsort(mz)
+    return mz[order].tolist(), (it[order] / it.max()).tolist()
+
+
+def frag_world(tmp, n: int = 300, extra: int = 100, bronze: int = 40, seed: int = 0) -> dict:
+    """The synthetic world of the encoder's tests with spectra made of the molecules' pieces, few building blocks (so
+    that a mass window holds isomers) and the encoder's cache."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name, parts in FEW.items():
+            patch.setattr(test_zero_encoder, name, parts)
+        patch.setattr(test_zero_encoder, "spectrum", frag_spectrum)
+        w = world(tmp, n=n, extra=extra, bronze=bronze, seed=seed)
+    w["cache"] = tmp / "cache"
+    encdata.build(w["data"], w["folds"], w["cache"], coconut=w["coconut"])
+    return w
+
+
+def test_a_code_is_the_fewest_cleavages_that_explain_the_peak():
+    fr = frag.pieces(ASPIRIN)
+    assert len(fr) > 20 and set(np.unique(fr.depth)) == {0, 1, 2}                    # the whole molecule, one cleavage, two
+    assert abs(frag.mass_of(fr) - 180.04226) < 1e-4
+    rng = np.random.default_rng(0)
+    mz = np.concatenate([fr.mass + PROTON + rng.integers(-2, 4, len(fr)) * fragtree.H, [77.7777, 123.4567]])
+    got = frag.codes([fr], mz, POS)[0]
+    ions = fr.mass[:, None] + PROTON + frag.SHIFTS[None, :] * fragtree.H           # every ion of every piece
+    for j, m in enumerate(mz):
+        near = np.abs(ions - m).min(1) <= frag.TOL_DA
+        assert got[j] == (fr.depth[near].min() + 1 if near.any() else 0)
+    assert (got[:-2] > 0).all() and (got[-2:] == 0).all()
+    assert got[np.flatnonzero(fr.depth == 0)[0]] == 1
+    # negative mode: the same pieces, deprotonated; a peak of the other polarity is not explained by chance
+    one = fr.mass[fr.depth == 1][:4]
+    assert (frag.codes([fr], one - PROTON, NEG)[0] == 2).all()
+    # a sodium adduct keeps the sodium on a piece, or loses it
+    na = fragtree.MONOISOTOPIC["Na"] - fragtree.ELECTRON
+    assert (frag.codes([fr], np.r_[one + na, one + PROTON], SODIUM)[0] == 2).all()
+    assert (frag.codes([fr], one + na, POS)[0] == 0).sum() >= 3
+    # what cannot be read explains nothing; no peaks, no codes
+    assert not frag.codes([frag.pieces("not a structure"), frag.pieces(None), frag.pieces("[Xe]")], mz, POS).any()
+    assert frag.codes([fr], np.zeros(0), POS).shape == (1, 0) and frag.codes([], mz, POS).shape == (0, len(mz))
+
+
+def test_the_structure_of_a_spectrum_explains_it_better_than_its_isomer():
+    a, b = frag.pieces(ASPIRIN), frag.pieces(ISOMER)
+    assert abs(frag.mass_of(a) - frag.mass_of(b)) < 1e-9
+    prec = frag.mass_of(a) + PROTON
+    d1 = np.sort(a.mass[a.depth == 1])
+    spec = (np.r_[d1 + PROTON, prec], np.r_[np.linspace(1.0, 0.2, len(d1)), 1.0], POS, prec)
+    cols = frag.columns([a, b, frag.pieces("not a structure")], [spec])
+    assert cols.shape == (3, len(frag.COLUMNS)) and cols.dtype == np.float32
+    pars, one, top, cut = cols.T
+    assert pars[0] == one[0] == top[0] == 1.0 and cut[0] == 1.0                       # every peak by one cleavage
+    assert pars[1] < 1.0 and one[1] < pars[1] and cut[1] > 1.0                        # the isomer: fewer, and deeper
+    assert np.isnan(cols[2]).all()
+    # the precursor is every candidate's: a spectrum that is only the precursor says nothing
+    only = (np.array([prec - 1.0, prec]), np.array([0.3, 1.0]), POS, prec)
+    assert np.isnan(frag.columns([a, b], [only])).all()
+    # the mean over the spectra that say something
+    both = frag.columns([a, b], [spec, only, spec])
+    assert np.allclose(both, cols[:2])
+    # the codes of the judge: every peak of every spectrum, in order
+    q = frag.query_codes([a, b], [spec, only])
+    assert q.shape == (2, len(d1) + 1 + 2) and (q[0, : len(d1)] == 2).all() and q[0, len(d1)] == 1 and q[1, len(d1)] == 1
+    assert frag.query_codes([a], []).shape == (1, 0)
+
+
+@pytest.fixture(scope="module")
+def chain(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("frag")
+    w = frag_world(tmp)
+    panel = bench.load_panel(w["folds"])
+    rng = np.random.default_rng(0)
+    z = (2.0 * zfp.unpack(panel.fp) - 1.0) * 0.12 + rng.normal(0, 1.0, (len(panel), zfp.NBITS))
+    pred = tmp / "panel_pred_fold.npz"
+    np.savez(pred, mol=panel.frame["mol"].to_numpy(dtype=object).astype(str), z=z.astype(np.float16),
+             e=np.zeros((len(panel), 8), np.float16), mass=panel.frame["mass"].to_numpy())
+    lanes.run(w["folds"], pred, tmp / "bench", coconut=w["coconut"], pubchem=w["pubchem"], worlds=("B", "C", "D"))
+    return {"w": w, "tmp": tmp, "panel": panel}
+
+
+def test_the_bench_gets_one_row_per_structure_as_written(chain):
+    w, tmp, panel = chain["w"], chain["tmp"], chain["panel"]
+    info = frag.run(w["cache"], w["folds"], tmp / "bench", tmp / "frag2", procs=2)
+    t = pd.read_parquet(tmp / "frag2" / "frag_rows.parquet")
+    rows = pd.read_parquet(tmp / "bench" / "lane_rows.parquet")
+    rows = rows[rows["mol"].isin(panel.index())]
+    want = rows.drop_duplicates(["mol", "smiles"])
+    assert len(t) == len(want) == info["candidates"] and not t.duplicated(["mol", "smiles"]).any()
+    assert set(zip(t["mol"], t["smiles"])) == set(zip(want["mol"], want["smiles"]))
+    assert info["molecules"] == rows["mol"].nunique() and info["no_value"] == int(t["frag_pars"].isna().sum())
+    ok = t.dropna(subset=["frag_pars"])
+    assert len(ok) > 0.9 * len(t)
+    assert ok[["frag_pars", "frag_one", "frag_top"]].to_numpy().min() >= 0 and ok[["frag_pars", "frag_one", "frag_top"]].to_numpy().max() <= 1 + 1e-6
+    assert ok["frag_cut"].between(1, 3).all() and (ok["frag_one"] <= ok["frag_pars"] + 1e-6).all()
+    # the mass of the structure as written: inside the lanes' window around the query's
+    data = Data(w["cache"])
+    qmass = dict(zip(pd.read_csv(tmp / "bench" / "reach.csv")["mol"], pd.read_csv(tmp / "bench" / "reach.csv")["query_mass"]))
+    ppm = (ok["cand_mass"] / ok["mol"].map(qmass) - 1).abs() * 1e6
+    assert ppm.max() < lanes.PPM + 1.0 and len(data.mols)
+    # the spectra are made of the molecules' own pieces: the answer explains more than the structures next to it
+    a = info["answer"]
+    assert a["molecules"] > 20 and a["answer_pars"] > a["others_pars"] + 0.1 and a["answer_percentile"] < 0.35
+    assert any("ZFRAG" in line and "the answer" in line for line in frag.lines(info))
+    # one core gives the same table
+    frag.run(w["cache"], w["folds"], tmp / "bench", tmp / "frag1", procs=1)
+    pd.testing.assert_frame_equal(t, pd.read_parquet(tmp / "frag1" / "frag_rows.parquet"))
+    # the values are the module's own, molecule by molecule
+    mol = ok["mol"].iloc[0]
+    g = t[t["mol"] == mol]
+    spectra = frag.spectra_of(data, data.query_rows({m: i for i, m in enumerate(data.mols["mol"])}[mol], frag.MAX_SPEC))
+    again = frag.columns([frag.pieces(s) for s in g["smiles"]], spectra)
+    assert np.allclose(again, g[list(frag.COLUMNS)].to_numpy(), equal_nan=True)
+
+
+# ---- from the bench to a query file ---------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def phase(tmp_path_factory):
+    """A world of fragment spectra, a small encoder, the lanes, Phase 1 with the fragments' columns, the pack, a query file."""
+    pytest.importorskip("lightgbm")
+    pytest.importorskip("torch")
+    from casmi26.zero import encoder, libev, rank, table
+    from test_zero_infer import query_file
+
+    tmp = tmp_path_factory.mktemp("fragphase")
+    w = frag_world(tmp, n=700, extra=200, bronze=90)
+    cache = w["cache"]
+    cfg = encoder.Config(d=32, layers=1, heads=2, ff=64, n_freq=8, emb=16, fp_hidden=32, mol_hidden=32, max_tokens=64, k_known=12,
+                         k_bank=6, batch=16, warmup=5)
+    enc = tmp / "enc"
+    encoder.train(cache, enc, "fold", minutes=0, steps=60, workers=0, cfg=cfg, device="cpu", eval_minutes=1e9, select=40, log_every=30)
+    lanes.run(w["folds"], enc / "panel_pred_fold.npz", tmp / "bench", coconut=w["coconut"], pubchem=w["pubchem"], ckpt=enc / "enc_fold.pt",
+              worlds=("B", "C", "D"), device="cpu")
+    libev.run(cache, w["folds"], tmp / "bench", tmp / "rank", procs=2)
+    frag.run(cache, w["folds"], tmp / "bench", tmp / "rank", procs=2)
+    t = table.build(w["folds"], tmp / "bench", tmp / "rank", cache, tmp / "rank", frag=tmp / "rank")
+    res = rank.run(tmp / "rank", w["folds"], tmp / "bench", tmp / "rank", procs=2, rounds=30)
+    pack = tmp / "pack"
+    pack.mkdir()
+    shutil.copy(enc / "enc_fold.pt", pack / "enc_all.pt")
+    for name in ("rank_K.txt", "rank_P.txt", "rank.json"):
+        shutil.copy(tmp / "rank" / name, pack / name)
+    shutil.copy(tmp / "bench" / "bench.json", pack / "bench.json")
+    shutil.copy(w["folds"] / "molecules.parquet", pack / "molecules.parquet")
+    shutil.copy(w["coconut"], pack / "coconut.parquet")
+    shutil.copytree(cache, pack / "lib")
+    data = Data(cache)
+    panel = bench.load_panel(w["folds"])
+    index = {m: i for i, m in enumerate(data.mols["mol"])}
+    file_row = pd.read_parquet(cache / "rows.parquet", columns=["file_row"])["file_row"].to_numpy()
+    enveda = np.isin(np.array(data.meta["libs"], dtype=object), libev.ENVEDA_LIBS)
+    asked, rows, ids = [], [], []
+    for m, role in zip(panel.frame["mol"], panel.frame["role"]):
+        q = data.query_rows(index[m], cfg.max_spec)
+        if role in ("gold", "silver") and len(q) and enveda[data.row_lib[q]].all() and len(asked) < 60:
+            asked.append(m)
+            rows += file_row[q].tolist()
+            ids += [m] * len(q)
+    test = query_file(tmp / "test.parquet", w["data"] / "train.parquet", np.array(rows), ids)
+    return {"w": w, "tmp": tmp, "pack": pack, "table": t, "rank": res, "asked": asked, "test": test}
+
+
+def test_the_rankers_read_the_fragments_and_say_what_they_are_worth(phase):
+    from casmi26.zero import table
+
+    t, res = phase["table"], phase["rank"]
+    assert set(table.FRAG) <= set(t.columns) and {"mass_ppm", "cand_mass", "frag_top"} <= set(t.columns)
+    assert table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG and table.features("P", t.columns) == table.FEATURES["P"] + table.FRAG
+    assert table.features("K", t.columns, without=("frag",)) == table.FEATURES["K"] == table.features("K", ["fp", "frag_pars"])
+    assert len(table.features("K", t.columns)) < 30                                   # the plan's ceiling for a ranker's columns
+    mono = dict(zip(table.features("P", t.columns), table.monotone(table.features("P", t.columns))))
+    assert mono["frag_pars"] == mono["frag_one"] == mono["frag_z"] == 1 and mono["frag_cut"] == -1
+    assert "mass_ppm" not in table.features("K", t.columns)                           # in the table, not a ranker's column
+    # one structure, one value, in every world; frag_z is the spread inside the set
+    per = t.dropna(subset=["frag_pars"]).groupby(["mol", "smiles"])["frag_pars"].nunique()
+    assert per.max() == 1 and t["frag_pars"].notna().mean() > 0.95
+    g = t[t["gid"] == t["gid"].iloc[0]]
+    if g["frag_pars"].notna().sum() > 1 and g["frag_pars"].std(ddof=0) > 1e-6:
+        want = (g["frag_pars"] - g["frag_pars"].mean()) / g["frag_pars"].std(ddof=0)
+        assert np.allclose(g["frag_z"], want, atol=1e-4)
+    assert (t["mass_ppm"].abs().dropna() < lanes.PPM + 1).all()
+    info = t.attrs["info"]["frag"]
+    assert info["with_value"] > 0.95 and all(d["first"] > d["chance"] for d in info["sets"].values())
+    assert any(line.startswith("ZTABLE fragments") for line in table.lines(t.attrs["info"]))
+    # the rankers: the columns are read, and the page says what they are worth
+    assert res["features"]["K"] == table.features("K", t.columns) and res["optional"] == ["frag"]
+    assert {"ranker K and P", "ranker without frag"} <= set(res["variants"])
+    assert sum(res["gain"]["P"].get(c, 0.0) for c in table.FRAG) > 0.1                # spectra made of pieces: the pieces decide
+    full, bare = res["variants"]["ranker K and P"], res["variants"]["ranker without frag"]
+    assert full["worlds"]["C"]["silver"]["mrr"] > bare["worlds"]["C"]["silver"]["mrr"] + 0.03
+
+
+def test_a_query_file_gets_the_fragments_of_the_bench(phase, monkeypatch):
+    from casmi26.zero import infer, table
+
+    out = phase["tmp"] / "main" / "submission.csv"
+    info = infer.run(phase["test"], phase["pack"], out, pubchem=phase["w"]["pubchem"], procs=2, errors="raise", device="cpu")
+    assert info["fallbacks"] == [] and info["failed"] == [] and info["K_by"] == "ranker" and info["fragments"]["with_value"] > 0.95
+    assert any(line.startswith("ZINFER fragments") for line in infer.lines(info))
+    got = pd.read_parquet(out.with_name("zinfer_candidates.parquet"))
+    got["mol"] = got["molecule_id"]
+    ref = phase["table"]
+    ref = ref[(ref["world"] == "B") & ref["mol"].isin(phase["asked"])]
+    both = ref.merge(got, on=["mol", "set", "key14"], how="outer", suffixes=("", "_q"), indicator=True)
+    assert (both["_merge"] == "both").all() and len(both) == len(ref) == len(got) > 100
+    assert (both["smiles"] == both["smiles_q"]).all()
+    for c in ("frag_pars", "frag_one", "frag_top", "frag_cut"):
+        assert np.allclose(both[c], both[f"{c}_q"], atol=1e-6, equal_nan=True), c
+    assert np.allclose(both["cand_mass"], both["cand_mass_q"], atol=1e-9, equal_nan=True)
+    assert np.allclose(both["frag_z"], both["frag_z_q"], atol=1e-4, equal_nan=True)
+    assert np.allclose(both["mass_ppm"], both["mass_ppm_q"], atol=0.02, equal_nan=True)
+    assert set(json.loads((phase["pack"] / "rank.json").read_text())["features"]["K"]) <= set(got.columns)
+
+    # ---- a molecule whose pieces break loses the pieces only; told to stop at the first error, the run stops
+    real = infer.zfrag.columns
+    calls = {"n": 0}
+
+    def broken(frs, spectra):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise ValueError("no pieces today")
+        return real(frs, spectra)
+
+    monkeypatch.setattr(infer.zfrag, "columns", broken)
+    again = infer.run(phase["test"], phase["pack"], phase["tmp"] / "one" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, device="cpu")
+    assert [f["step"] for f in again["failed"]] == ["fragments"] and again["fallbacks"] == [] and again["molecules"] == len(phase["asked"])
+    lost = pd.read_parquet(phase["tmp"] / "one" / "zinfer_candidates.parquet")
+    bad = lost[lost["molecule_id"] == again["failed"][0]["molecule"]]
+    assert len(bad) and bad["frag_pars"].isna().all() and lost.loc[lost["molecule_id"] != again["failed"][0]["molecule"], "frag_pars"].notna().mean() > 0.95
+    assert pd.read_csv(phase["tmp"] / "one" / "submission.csv")["molecule_id"].tolist() == phase["asked"]
+    calls["n"] = 0
+    with pytest.raises(RuntimeError, match="no pieces today"):
+        infer.run(phase["test"], phase["pack"], phase["tmp"] / "two" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, errors="raise",
+                  device="cpu")
+
+    # ---- a pack whose rankers do not read the pieces does not compute them
+    old = phase["tmp"] / "pack_old"
+    shutil.copytree(phase["pack"], old)
+    r = json.loads((old / "rank.json").read_text())
+    r["features"] = {k: [c for c in v if c not in table.FRAG] for k, v in r["features"].items()}
+    (old / "rank.json").write_text(json.dumps(r))
+    monkeypatch.setattr(infer.zfrag, "columns", real)
+    plain = infer.run(phase["test"], old, phase["tmp"] / "old" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, errors="stage", device="cpu")
+    assert "fragments" not in plain and "frag_pars" not in pd.read_parquet(phase["tmp"] / "old" / "zinfer_candidates.parquet").columns
+    assert plain["fallbacks"] == ["the K ranker", "the P ranker"]          # those rankers were trained with the pieces: said, not hidden
