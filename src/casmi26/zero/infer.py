@@ -12,23 +12,41 @@ of fold:
   library  for the candidates the training file measured: how alike their reference spectra and the query's are
            (casmi26.zero.libev); on a real query the library hides nothing
   pieces   when the pack's rankers read them: how much of the query's spectra each candidate's own pieces explain
-           (casmi26.zero.frag)
+           (casmi26.zero.frag), what the judge makes of it (casmi26.zero.judge, the pack's judge_all.pt) and how well
+           the spectrum the simulator predicts for the candidate fits them (casmi26.zero.sim, the pack's sim_all.pt)
   columns  casmi26.zero.table.relative, and what the query looks like
   rankers  rank_K.txt and rank_P.txt (casmi26.zero.rank), each with its temperature
   gate     P(candidate) = P(the answer is in its set) x softmax inside its set; the list is the candidates by that
            probability, one per metric key
 --list known gives the K set alone by its ranker, --list library the candidates with a reference spectrum by their
 similarity: the two lists that tell, on the board, how much of the test each lane holds.
+--list derived is the main list with a third set through the same gate:
+  D        the derivatives of the known structures nearest to the query (lane 4, casmi26.zero.lane4, with the parents
+           chosen as the bench chose them), what K and P hold left out, by rank_D.txt
+so that a submission of `derived` next to one of `main` says what lane 4 is worth on the board.
 
     python -m casmi26.zero.infer --test test.parquet --pack PACK --out submission.csv [--pubchem pubchem_smiles.parquet]
-        [--list main|known|library] [--procs 4] [--limit N] [--errors molecule|raise|stage]
+        [--list main|known|library|derived] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
+--hours is the time the run may take (Kaggle stops a notebook at nine hours and gives no score). The two steps that
+cost a query at a time are then held to it: the candidates' pieces, and lane 4 with the pieces of its derivatives,
+which come last so that the main list is whole before any derivative is asked for. When the time is short, the
+queries not reached (a random draw) lose that step and are counted (ZINFER TIME SHORT); the last 15% of the time is
+kept for the rankers, the metric keys and the files. Under a limit a step also stops waiting when no answer has come
+for a quarter of an hour (and for eight times the longest wait so far): a worker the system killed takes its
+molecule with it, and would hold the run to the end. Without it nothing is cut. A run that is not cut gives the same lists
+with or without it.
 PACK (cluster/zero_pack.sh): enc_all.pt, rank_K.txt, rank_P.txt, rank.json, bench.json, molecules.parquet (the split's),
-coconut.parquet and the training spectra (the cache of casmi26.zero.encdata, in PACK itself or in PACK/lib).
+coconut.parquet, the training spectra (the cache of casmi26.zero.encdata, in PACK itself or in PACK/lib) and, when the
+rankers read the judge, judge_all.pt; when they read the simulator, sim_all.pt; for the list derived, rank_D.txt.
 --errors says what an error may cost. molecule (the default, Kaggle's): a molecule that breaks a step loses that step
 and is counted, a step that breaks as a whole stops the run, because a list that silently lacks a lane would be read on
 the board as that lane's worth. raise: the first error stops the run. stage: a step that fails falls back on what the
 steps before it gave and says so (FALLBACK). Next to the submission: zinfer_candidates.parquet (every candidate of every
-molecule with its columns, in the list's order) and zinfer.json. The log ends with the lines to read (ZINFER).
+molecule with its columns, in the list's order) and zinfer.json. The log ends with the lines to read (ZINFER). Two of
+them are about the file and change no list: ZINFER masses (how far apart the masses are that the adducts of one molecule
+give, and the first structure's mass against the query's: whether the mass window could be narrower on this file) and
+ZINFER expects (what the list, whichever it is, would score if the gate's probabilities were right: next to the score
+the board gives, it says whether the shares the gate assumes hold for the file).
 """
 
 from __future__ import annotations
@@ -50,9 +68,14 @@ from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, CLEAN, instrument_family
 
-LISTS = ("main", "known", "library")
+LISTS = ("main", "known", "library", "derived")
+GATED = ("main", "derived")                                  # the lists that read PubChem and go through the gate
 ERRORS = ("molecule", "raise", "stage")
 PPM, TOP, SHORT, GUESSES = 10.0, 300, 50, 25
+TAIL = 0.15         # the share of a run's time kept for what follows the steps that may be cut
+DEARER = 1.25       # a derivative's pieces are counted this much dearer than a K or P candidate's were, when lane 4 is given its time
+STALL = 900.0       # seconds without any answer after which a step that has a time limit stops waiting for the molecules still out
+SLOWER = 8.0        # ... or this many times the longest wait between two answers so far, when that is longer
 N_TEST_ADDUCTS = len(ADDUCTS) - 2
 LIB = ["lib_best", "lib_mean", "lib_same"]
 STRONG = 0.7        # a library similarity that reads as "the training file measured this molecule" (for the log only)
@@ -62,6 +85,28 @@ _FRAG: dict = {}    # what the workers of fragment_evidence read (set before the
 
 def _log(message: str, start: float) -> None:
     print(f"[{time.time() - start:7.1f}s] {message}", flush=True)
+
+
+class Clock:
+    """What every step of a run took and, when the run has a limit (hours), the room left for a step that may be cut."""
+
+    def __init__(self, hours: float = 0.0, start: float | None = None):
+        self.start = self.last = time.time() if start is None else start
+        self.limit = 3600.0 * float(hours) if hours and hours > 0 else None
+        self.steps: dict = {}
+
+    def mark(self, step: str) -> float:
+        """The time since the last mark goes to `step`; returns it."""
+        now = time.time()
+        took, self.last = now - self.last, now
+        self.steps[step] = self.steps.get(step, 0.0) + took
+        return took
+
+    def room(self) -> float | None:
+        """The seconds a step that may be cut can take from now on (None: all it needs)."""
+        if self.limit is None:
+            return None
+        return max(0.0, (1.0 - TAIL) * self.limit - (time.time() - self.start))
 
 
 def _guard(failed: list | None, i: int, step: str, err: Exception) -> None:
@@ -159,13 +204,16 @@ class Store:
 
 
 # ---- the encoder ------------------------------------------------------------------------------------
-def load_encoder(ckpt, device: str | None = None):
+def load_encoder(ckpt, device: str | None = None, state: dict | None = None):
     """(model, its Config, the device, the checkpoint's own notes); refuses a model taught other conventions."""
     import torch
 
     from casmi26.zero.encoder import Config, build_model
 
-    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    if state is None:
+        state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    if "ensemble" in state:
+        raise ValueError(f"{ckpt} holds {len(state['ensemble'])} encoders: load_encoders reads it")
     meta = state.get("meta") or {}
     for name, here in (("adducts", ADDUCTS), ("clean", CLEAN), ("nbits", zfp.NBITS)):
         if name in meta and meta[name] != here:
@@ -175,6 +223,35 @@ def load_encoder(ckpt, device: str | None = None):
     model.load_state_dict(state["model"])
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     return model.to(dev).eval(), cfg, dev, {k: state.get(k) for k in ("step", "copy", "seed", "minutes")}
+
+
+def load_encoders(ckpt, device: str | None = None):
+    """Every encoder of a checkpoint, the one it is or the several casmi26.zero.ensemble wrote as one:
+    ([(model, its Config)], the device, the checkpoint's notes, their scales (a, b)). They must read the same spectra
+    of a query and predict the same bits. A checkpoint of one encoder is read without that module."""
+    import torch
+
+    state = torch.load(ckpt, map_location="cpu", weights_only=False)
+    parts = [state]
+    if "ensemble" in state:
+        from casmi26.zero import ensemble
+
+        parts = ensemble.leaves(state)
+    members, a, b, dev = [], [], [], None
+    for one in parts:
+        model, cfg, dev, _ = load_encoder(ckpt, device, one)
+        members.append((model, cfg))
+        a.append(float(one["model"]["log_scale_fp"].detach().exp()))          # as casmi26.zero.lanes.Tower reads them
+        b.append(float(one["model"]["log_scale_emb"].detach().exp().clamp(max=100.0)))
+    first = members[0][1]
+    for j, (_, cfg) in enumerate(members[1:], 2):
+        for name in ("max_spec", "nbits"):
+            if getattr(cfg, name) != getattr(first, name):
+                raise ValueError(f"{ckpt}: encoder {j} has {name} = {getattr(cfg, name)}, the first {getattr(first, name)}: they cannot be read as one")
+    note = {k: state.get(k) for k in ("step", "copy", "seed", "minutes")}
+    if len(members) > 1:
+        note.update(encoders=len(members), names=state.get("names"), copies=state.get("copies"))
+    return members, dev, note, (a, b)
 
 
 def encode(model, cfg, dev, toks: list, batch: int = 64) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -198,6 +275,43 @@ def encode(model, cfg, dev, toks: list, batch: int = 64) -> tuple[np.ndarray, np
     return z.astype(np.float16).astype(np.float32), e.astype(np.float16).astype(np.float32), np.array([t["mass"] for t in toks], np.float64)
 
 
+def encode_queries(store, queries: list, members: list, dev, ab, failed: list | None = None):
+    """(z, e, the query's mass, the molecules encoded) for the queries of a file (store.query_rows of each molecule),
+    by the encoders of load_encoders read as one: the files casmi26.zero.ensemble writes for the bench, on a query."""
+    n, first = len(queries), members[0][1]
+    z = np.zeros((n, first.nbits), np.float32)
+    e = np.zeros((n, sum(c.emb for _, c in members)), np.float32)
+    qmass = np.full(n, np.nan)
+    reads = {c.max_tokens: c for _, c in reversed(members)}                    # the members' ways of reading a query
+    toks: dict = {cap: {} for cap in reads}
+    for i in range(n):
+        if not len(queries[i]):
+            continue
+        try:
+            for cap, c in reads.items():
+                toks[cap][i] = store.tokens(queries[i], c)
+        except Exception as err:  # noqa: BLE001
+            for cap in reads:
+                toks[cap].pop(i, None)
+            _guard(failed, i, "query", err)
+    todo = np.array(sorted(toks[first.max_tokens]), np.int64)
+    if len(todo):
+        zs, es = [], []
+        for model, c in members:
+            zz, ee, mm = encode(model, c, dev, [toks[c.max_tokens][int(i)] for i in todo])
+            zs.append(zz)
+            es.append(ee)
+            if len(zs) == 1:
+                qmass[todo] = mm                                               # the mass is the spectra's: every member reads the same
+        if len(members) == 1:
+            z[todo], e[todo] = zs[0], es[0]
+        else:
+            from casmi26.zero import ensemble
+
+            z[todo], e[todo] = ensemble.combine(zs, es, *ab)
+    return z, e, qmass, todo
+
+
 # ---- the two sets of candidates ---------------------------------------------------------------------
 class _Open:
     """The panel of a real query: nothing is hidden from any lane (casmi26.zero.lanes._lane asks)."""
@@ -212,10 +326,14 @@ class _Open:
 _PLAN = {(2, "nothing"): ["T"], (3, "nothing"): ["T"]}
 
 
-def propose_known(pack, coconut, tower, z, e, qmass, todo, order: str, top: int, ppm: float, procs: int, failed: list | None = None):
-    """Lane 2 of casmi26.zero.lanes on real queries: (the proposals, the window's size per query, the known table)."""
-    known = lanes.known_table(pack, coconut, qmass[todo], ppm, procs)
-    emb = tower(known["fp"]) if len(known["fp"]) else np.zeros((0, tower.size), np.float32)
+def propose_known(pack, coconut, tower, z, e, qmass, todo, order: str, top: int, ppm: float, procs: int, failed: list | None = None,
+                  known: dict | None = None, emb=None):
+    """Lane 2 of casmi26.zero.lanes on real queries: (the proposals, the window's size per query, the known table).
+    known, emb: the whole table of known structures and its embeddings, when the run already holds them (lane 4)."""
+    if known is None:
+        known = lanes.known_table(pack, coconut, qmass[todo], ppm, procs)
+    if emb is None:
+        emb = tower(known["fp"]) if len(known["fp"]) else np.zeros((0, tower.size), np.float32)
     panel, parts, n = _Open(len(qmass)), [], np.zeros(len(qmass), np.int64)
     for i in todo:
         try:
@@ -282,6 +400,36 @@ def sets(parts: list) -> pd.DataFrame:
     return pd.concat([k.assign(set="K"), p.assign(set="P")], ignore_index=True)[["mol", "set", "lane", "key14", "smiles", "s_fp", "s_emb"]]
 
 
+def propose_derived(known: dict, emb, pack, z, e, qmass, todo, made: dict, order: str, procs: int, failed: list | None = None,
+                    room=None, row_seconds: float = 0.0) -> tuple[pd.DataFrame, dict]:
+    """Lane 4 on real queries (casmi26.zero.lane4.propose_queries): (its rows, what was done). known, emb: the whole
+    table of known structures and its embeddings; made: how the bench ran the lane (rank.json: kaggle.lane4). room: a
+    function that gives the seconds the lane may take, asked once the parents stand (Clock.room); row_seconds: what a
+    proposal will cost after the lane, counted in that time."""
+    from casmi26.zero import lane4
+
+    parents = lane4.Parents(known, lanes.Tower(pack / "enc_all.pt", "cpu"), emb, lane4.parent_forms(pack, known))   # the workers score on their core
+    rows, done, broke = lane4.propose_queries(
+        parents, z, e, qmass, todo, made.get("choice") or lane4.CHOICES[0], made.get("share"), made.get("order") or order,
+        int(made.get("top") or lane4.TOP), float(made.get("ppm") or lane4.PPM), int(made.get("per_parent") or lane4.PER_PARENT), procs,
+        seconds=room() if room is not None else None, row_seconds=row_seconds)
+    for i, err in broke:
+        _guard(failed, i, "derivatives", err)
+    return rows, done
+
+
+BASE = ["mol", "set", "lane", "key14", "smiles", "s_fp", "s_emb"]      # what sets() gives of a candidate
+
+
+def derived_part(t: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
+    """The set D next to the sets K and P of t: lane 4's rows without what K and P hold, with the columns
+    casmi26.zero.table.DER (as casmi26.zero.table.build makes the set on the bench)."""
+    d = table.derived_set(rows, t, ["mol", "key14"]).assign(set="D")
+    for name, v in table.derived_columns(*(d[c].to_numpy() for c in table.LANE4)).items():
+        d[name] = v
+    return d[[*BASE, *table.DER]].reset_index(drop=True)
+
+
 # ---- the library's evidence -------------------------------------------------------------------------
 def evidence(lib: libev.Library, store: Store, queries: list, t: pd.DataFrame, of_key: dict, failed: list | None = None
              ) -> tuple[pd.DataFrame, int]:
@@ -316,20 +464,42 @@ def evidence(lib: libev.Library, store: Store, queries: list, t: pd.DataFrame, o
 
 
 # ---- the fragments' evidence ------------------------------------------------------------------------
+def _frag_start() -> None:
+    import torch
+
+    torch.set_num_threads(1)                                  # a worker among many keeps to its core
+
+
 def _frag_one(job) -> tuple:
     i, smiles = job
     try:
-        frs = [zfrag.pieces(x) for x in smiles]
-        cols = zfrag.columns(frs, zfrag.spectra_of(_FRAG["store"], _FRAG["queries"][i]))
-        return i, np.column_stack([cols, np.array([zfrag.mass_of(f) for f in frs], np.float64)]), None
+        sim = _FRAG.get("sim")
+        store, rows = _FRAG["store"], _FRAG["queries"][i]
+        frs = [zfrag.pieces(x, sim is not None) for x in smiles]
+        spectra = zfrag.spectra_of(store, rows)
+        got = zfrag.spectrum_codes(frs, spectra)
+        cols = [zfrag.columns(frs, spectra, got), np.array([zfrag.mass_of(f) for f in frs], np.float64)]
+        if _FRAG.get("values") is not None:
+            cols.append(zfrag.judged(frs, got, _FRAG["values"][i]))
+        if sim is not None:
+            cols.append(sim.score(frs, spectra, store.row_energy[rows], store.row_inst[rows]))
+        return i, np.column_stack(cols), None
     except Exception as err:  # noqa: BLE001
         return i, None, f"{type(err).__name__}: {err}"
 
 
-def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int = 1, failed: list | None = None) -> np.ndarray:
+def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int = 1, failed: list | None = None,
+                      values: list | None = None, sim=None, seconds: float | None = None, left: list | None = None,
+                      seed: int = 0) -> np.ndarray:
     """casmi26.zero.frag for every row of the table: [rows, FRAG] (the bench: casmi26.zero.frag.run, per structure as
-    written). A molecule that breaks loses the fragments' evidence only."""
-    out = np.full((len(t), len(FRAG)), np.nan)
+    written); with the judge's values of every query's peaks (casmi26.zero.judge.Scorer.values), one more column, its
+    score; with a simulator (casmi26.zero.sim.Scorer), one more, its cosine. A molecule that breaks loses the
+    fragments' evidence only.
+    seconds: the time the step may take (None: all it needs). The molecules are then taken in a random order, and the
+    ones not done when the time is over keep NaN and are added to `left`; none is waited for beyond it, nor when no
+    answer at all has come for STALL seconds, or SLOWER times the longest wait so far (a worker that died takes its
+    molecule with it)."""
+    out = np.full((len(t), len(FRAG) + (values is not None) + (sim is not None)), np.nan)
     mol, smiles = t["mol"].to_numpy(), t["smiles"].to_numpy(dtype=object)
     jobs, where = [], {}
     for i, rows in pd.Series(np.arange(len(t))).groupby(mol, sort=True):
@@ -337,15 +507,44 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
         uniq, inv = np.unique(smiles[rows].astype(str), return_inverse=True)
         jobs.append((int(i), uniq.tolist()))
         where[int(i)] = (rows, inv)
-    _FRAG.update(store=store, queries=queries)
-    try:
-        if procs > 1 and len(jobs) > 1:
-            import multiprocessing as mp
+    start = time.time()
+    results: list = []
 
-            with mp.get_context("fork").Pool(procs) as pool:
-                results = list(pool.imap_unordered(_frag_one, jobs, chunksize=2))
+    def over() -> bool:
+        return seconds is not None and len(results) < len(jobs) and time.time() - start >= seconds
+
+    _FRAG.update(store=store, queries=queries, values=values, sim=sim)
+    try:
+        if seconds is None:
+            if procs > 1 and len(jobs) > 1:
+                import multiprocessing as mp
+
+                with mp.get_context("fork").Pool(procs, initializer=_frag_start if sim is not None else None) as pool:
+                    results = list(pool.imap_unordered(_frag_one, jobs, chunksize=2))
+            else:
+                results = [_frag_one(job) for job in jobs]
         else:
-            results = [_frag_one(job) for job in jobs]
+            jobs = [jobs[k] for k in np.random.default_rng(seed).permutation(len(jobs))]
+            if procs > 1 and len(jobs) > 1 and not over():
+                import multiprocessing as mp
+
+                with mp.get_context("fork").Pool(procs, initializer=_frag_start if sim is not None else None) as pool:
+                    answers = pool.imap_unordered(_frag_one, jobs, chunksize=1)
+                    last, gap = time.time(), 0.0
+                    while len(results) < len(jobs) and not over():
+                        try:
+                            results.append(answers.next(timeout=min(2.0, STALL)))
+                            gap, last = max(gap, time.time() - last), time.time()
+                        except mp.TimeoutError:                       # a molecule that takes long is not waited for past the time
+                            if time.time() - last > max(STALL, SLOWER * gap):      # (leaving the pool stops its workers)
+                                print(f"the pieces STALLED: no answer for {time.time() - last:.0f} s, {len(jobs) - len(results):,} molecules "
+                                      "are left out (a worker may have died)", flush=True)
+                                break
+            else:
+                for job in jobs:
+                    if over():
+                        break
+                    results.append(_frag_one(job))
     finally:
         _FRAG.clear()
     for i, cols, err in sorted(results, key=lambda r: r[0]):
@@ -354,6 +553,8 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
             continue
         rows, inv = where[i]
         out[rows] = cols[inv]
+    if left is not None:
+        left += sorted(set(where) - {i for i, _, _ in results})
     return out
 
 
@@ -385,14 +586,90 @@ def _softmax(s: np.ndarray, starts: np.ndarray, sizes: np.ndarray) -> np.ndarray
     return softmax(s, starts, sizes)
 
 
+# ---- what the file says of itself --------------------------------------------------------------------
+def expectation(lists: dict, n: int) -> dict:
+    """What the lists would score if the gate's probabilities were right: MRR@25, how often the answer is first, second
+    and anywhere in the list (means over the n molecules of the file), and how often a first place is right, by the set
+    it comes from. lists: {molecule: its list, best first, with the chance of every structure}."""
+    mrr = first = second = held = 0.0
+    by: dict = {}
+    for g in lists.values():
+        p = np.nan_to_num(g["chance"].to_numpy(np.float64), nan=0.0)
+        if not len(p):
+            continue
+        mrr += float((p / np.arange(1, len(p) + 1)).sum())
+        first += float(p[0])
+        second += float(p[1]) if len(p) > 1 else 0.0
+        held += float(p.sum())
+        c = by.setdefault(str(g["set"].iloc[0]), [0, 0.0])
+        c[0], c[1] = c[0] + 1, c[1] + float(p[0])
+    n = max(int(n), 1)
+    return {"mrr": round(mrr / n, 4), "first": round(first / n, 4), "second": round(second / n, 4), "in_the_list": round(held / n, 4),
+            "first_by_set": {k: {"lists": int(c), "right": round(v / c, 4)} for k, (c, v) in sorted(by.items())}}
+
+
+def _spread(x) -> dict:
+    """Where the values stand: how many, the 5th, 50th and 95th percentile, the share within 0.1 of zero."""
+    x = np.asarray(x, np.float64)
+    if not len(x):
+        return {"n": 0}
+    return {"n": int(len(x)), "p05": round(float(np.percentile(x, 5)), 3), "p50": round(float(np.median(x)), 3),
+            "p95": round(float(np.percentile(x, 95)), 3), "under_0.1": round(float((np.abs(x) < 0.1).mean()), 4)}
+
+
+def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataFrame | None = None) -> dict:
+    """What the file's masses look like, in parts per million. adducts: how far apart the neutral masses are that the
+    adducts of one molecule give (measured precursors: some ppm; computed ones: nothing). first: the mass of every
+    list's first structure minus the query's; strong: the same over the lists whose first structure has a strong
+    library match, where it is most often the answer: the file's own error of mass. candidates (t: the table, when it
+    holds mass_ppm): how many candidates stand within 2 and 5 ppm of that error's median."""
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+
+    from casmi26.zero.keys import parent_mol
+
+    apart = []
+    for i in range(n):
+        r = store.rows_of(i)
+        r = r[store.row_known[r]]                                           # an adduct we cannot read gives no mass
+        a = store.row_adduct[r]
+        per = [float(np.median(store.row_mass[r][a == x])) for x in np.unique(a)]
+        if len(per) > 1:
+            apart.append((max(per) - min(per)) / float(np.mean(per)) * 1e6)
+    first, strong = [], []
+    for i, g in lists.items():
+        if not len(g) or not np.isfinite(qmass[i]) or qmass[i] <= 0:
+            continue
+        mol = Chem.MolFromSmiles(str(g["smiles"].iloc[0]))
+        if mol is None:
+            continue
+        ppm = (float(Descriptors.ExactMolWt(parent_mol(mol))) / float(qmass[i]) - 1.0) * 1e6
+        first.append(ppm)
+        lib = float(g["lib_best"].iloc[0]) if "lib_best" in g.columns else float("nan")
+        if np.isfinite(lib) and lib >= STRONG:
+            strong.append(ppm)
+    out = {"molecules": int(n), "adducts": _spread(apart), "first": _spread(first), "strong": _spread(strong)}
+    if t is not None and "mass_ppm" in t.columns:
+        v = t["mass_ppm"].to_numpy(np.float64)
+        v = v[np.isfinite(v)]
+        if len(v):
+            centre = float(np.median(strong)) if len(strong) >= 10 else float(np.median(first)) if first else 0.0
+            out["candidates"] = {"n": int(len(v)), "centre": round(centre, 3),
+                                 **{f"within_{w}": round(float((np.abs(v - centre) <= w).mean()), 4) for w in (2, 5)}}
+    return out
+
+
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
-        device: str | None = None, enveda: bool = True) -> dict:
+        device: str | None = None, enveda: bool = True, hours: float = 0.0) -> dict:
+    """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short."""
     if which not in LISTS:
         raise ValueError(f"--list is one of {LISTS}, not {which!r}")
     if errors not in ERRORS:
         raise ValueError(f"--errors is one of {ERRORS}, not {errors!r}")
     start = time.time()
+    clock = Clock(hours, start)
+    short: dict = {}                                                         # step -> (queries it did not reach, queries it had)
     pack, out = Path(pack), Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     info: dict = {"list": which, "errors": errors, "fallbacks": []}
@@ -418,7 +695,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     import torch
 
     torch.set_num_threads(max(1, procs))
-    model, cfg, dev, note = load_encoder(pack / "enc_all.pt", device)
+    members, dev, note, ab = load_encoders(pack / "enc_all.pt", device)        # one encoder, or several read as one
+    cfg = members[0][1]
     queries = [store.query_rows(i, cfg.max_spec) for i in range(n)]            # what the encoder reads
     # what the library and the table read (the bench: casmi26.zero.libev.MAX_SPEC; the same spectra with the encoder as trained)
     asked_lib = queries if cfg.max_spec == libev.MAX_SPEC else [store.query_rows(i, libev.MAX_SPEC) for i in range(n)]
@@ -426,38 +704,43 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     n_spec = np.array([len(store.rows_of(i)) for i in range(n)], np.int64)
     _log(f"{store.n_file:,} spectra of {len(store.molecules):,} molecules in {test}; {len(store.file_row):,} spectra with peaks; "
          f"{int(asked.sum()):,} of {n:,} molecules have a query", start)
-    z = np.zeros((n, cfg.nbits), np.float32)
-    e = np.zeros((n, cfg.emb), np.float32)
-    qmass = np.full(n, np.nan)
-    toks = {}
-    for i in np.flatnonzero(asked):
-        try:
-            toks[int(i)] = store.tokens(queries[i], cfg)
-        except Exception as err:  # noqa: BLE001
-            _guard(failed, i, "query", err)
-    todo = np.array(sorted(toks), np.int64)
-    if len(todo):
-        z[todo], e[todo], qmass[todo] = encode(model, cfg, dev, [toks[int(i)] for i in todo])
+    z, e, qmass, todo = encode_queries(store, queries, members, dev, ab, failed)
     todo = todo[np.isfinite(qmass[todo])]
-    del toks
     tower = lanes.Tower(pack / "enc_all.pt", str(dev))
     scales = {"fp": tower.scale_fp, "emb": tower.scale_emb}
-    del model
-    _log(f"encoder {note.get('copy')} copy, step {note.get('step')}, on {dev}: scales fp {scales['fp']:.3g}, emb {scales['emb']:.3g}"
+    del members
+    _log((f"{note['encoders']} encoders read as one ({_members(note)}), steps up to {note.get('step')}," if note.get("encoders") else
+          f"encoder {note.get('copy')} copy, step {note.get('step')},")
+         + f" on {dev}: scales fp {scales['fp']:.3g}, emb {scales['emb']:.3g}"
          + (f" (the fold copy's: fp {cfgp['fold_scales']['fp']:.3g}, emb {cfgp['fold_scales']['emb']:.3g})" if cfgp.get("fold_scales") else ""),
          start)
 
-    # ---- the two sets
+    clock.mark("queries")
+
+    # ---- the sets K and P
     coconut = pack / "coconut.parquet"
     if not len(todo):
         raise RuntimeError(f"no molecule of {test} has a spectrum the encoder can read")
+    whole, emb = None, None
+    if which == "derived":                                    # lane 4 chooses its parents among every known structure
+        try:
+            if "D" not in kag:
+                raise KeyError("rank.json has no set D: the bench ran without lane 4 (cluster/zero_lane4.sh, then cluster/zero_rank.sh)")
+            whole = lanes.known_table(pack, coconut if coconut.exists() else None, None, cfgp["ppm"], procs)
+            emb = tower(whole["fp"])
+            _log(f"lane 4: {len(whole['mass']):,} known structures can be parents", start)
+        except Exception as err:  # noqa: BLE001
+            whole = emb = None
+            fallback("lane 4 (the table of the parents)", err, "the list without the derivatives")
     parts, n2, known = propose_known(pack, coconut if coconut.exists() else None, tower, z, e, qmass, todo, order, cfgp["top_known"],
-                                     cfgp["ppm"], procs, failed)
-    _log(f"known structures in the queries' windows: {len(known['mass']):,} ({int(pd.notna(known['mol']).sum()):,} of the training file)"
+                                     cfgp["ppm"], procs, failed, whole, emb)
+    _log(("known structures: " if whole is not None else "known structures in the queries' windows: ")
+         + f"{len(known['mass']):,} ({int(pd.notna(known['mol']).sum()):,} of the training file)"
          + ("" if coconut.exists() else "; NO COCONUT in the pack"), start)
+    clock.mark("known")
     n3, n_read = np.zeros(n, np.int64), 0
     pubchem = Path(pubchem) if pubchem else pack / "pubchem_smiles.parquet"
-    if which == "main":
+    if which in GATED:
         try:
             if not pubchem.exists():
                 raise FileNotFoundError(str(pubchem))
@@ -466,6 +749,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             parts += more
         except Exception as err:  # noqa: BLE001
             fallback("the PubChem lane", err, "the known structures only")
+    clock.mark("pubchem")
     t = sets(parts)
     del parts
 
@@ -481,40 +765,138 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         t[LIB] = ev
     except Exception as err:  # noqa: BLE001
         fallback("the library's evidence", err, "no candidate has a reference spectrum")
+    clock.mark("library")
 
-    # ---- the columns
+    # ---- the columns of a set's candidates, each against the others of its set: for K and P now, for D when lane 4 has spoken
     peaks = np.array([int((store.off[q + 1] - store.off[q]).sum()) if len(q) else 0 for q in asked_lib], np.float32)
     tims = np.array([float(len(q) > 0 and (store.row_inst[q] == 0).all()) for q in asked_lib], np.float32)
-    t = t.sort_values(["mol", "set", "key14"], kind="stable").reset_index(drop=True)
-    t["gid"] = pd.factorize(pd.MultiIndex.from_frame(t[["mol", "set"]]))[0].astype(np.int32)
-    rel = table.relative(t["gid"].to_numpy(), t["s_fp"].to_numpy(), t["s_emb"].to_numpy(), scales, {c: t[c].to_numpy() for c in LIB})
-    for name, v in rel.items():
-        t[name] = v
-    mol = t["mol"].to_numpy()
-    t["q_nspec"] = np.array([len(q) for q in asked_lib], np.float32)[mol]
-    t["q_peaks"], t["q_tims"], t["q_mass"] = peaks[mol], tims[mol], qmass[mol].astype(np.float32)
-    t["n_known"], t["n_pub"] = np.log1p(n2).astype(np.float32)[mol], np.log1p(n3).astype(np.float32)[mol]
 
-    # ---- the fragments' evidence, when a ranker of the pack reads it
-    if any(c in table.FRAG for kind in ("K", "P") for c in cfgp["features"].get(kind, [])):
-        got = np.full((len(t), len(FRAG)), np.nan)
+    def arrange(t: pd.DataFrame) -> pd.DataFrame:
+        """The candidates by query, set and key, with the number of their set."""
+        t = t.sort_values(["mol", "set", "key14"], kind="stable").reset_index(drop=True)
+        t["gid"] = pd.factorize(pd.MultiIndex.from_frame(t[["mol", "set"]]))[0].astype(np.int32) if len(t) else np.zeros(0, np.int32)
+        return t
+
+    def columns(t: pd.DataFrame) -> pd.DataFrame:
+        t = arrange(t)
+        rel = table.relative(t["gid"].to_numpy(), t["s_fp"].to_numpy(), t["s_emb"].to_numpy(), scales, {c: t[c].to_numpy() for c in LIB})
+        for name, v in rel.items():
+            t[name] = v
+        mol = t["mol"].to_numpy()
+        t["q_nspec"] = np.array([len(q) for q in asked_lib], np.float32)[mol]
+        t["q_peaks"], t["q_tims"], t["q_mass"] = peaks[mol], tims[mol], qmass[mol].astype(np.float32)
+        t["n_known"], t["n_pub"] = np.log1p(n2).astype(np.float32)[mol], np.log1p(n3).astype(np.float32)[mol]
+        return t
+
+    # ---- the fragments' evidence and the judge's score, when a ranker of the pack reads them
+    read = {c for kind in ("K", "P", *(["D"] if whole is not None else [])) for c in cfgp["features"].get(kind, [])}
+    pieces_read = bool(read & (set(table.FRAG) | set(table.JUDGE) | set(table.SIM)))
+    values = None
+    if read & set(table.JUDGE):                               # the judge speaks once per query, before any candidate
         try:
-            got = fragment_evidence(store, asked_lib, t, procs, failed)
+            from casmi26.zero import judge as zjudge
+
+            scorer = zjudge.Scorer(pack / "judge_all.pt")       # on the CPU, as the bench ran its fold copy
+            values = scorer.values(store, asked_lib)
+            info["judge"] = dict(scorer.note)
+            del scorer
+        except Exception as err:  # noqa: BLE001
+            fallback("the judge", err, "no candidate has its score")
+    scorer_s = None
+    if read & set(table.SIM):                                 # the simulator reads every candidate: its model goes to the workers
+        try:
+            from casmi26.zero import sim as zsim
+
+            scorer_s = zsim.Scorer(pack / "sim_all.pt")       # on the CPU, as the bench ran its fold copy
+            info["sim"] = dict(scorer_s.note)
+        except Exception as err:  # noqa: BLE001
+            fallback("the simulator", err, "no candidate has its score")
+
+    def pieces(t: pd.DataFrame, step: str) -> tuple[pd.DataFrame, float]:
+        """The columns the candidates' own pieces give, in the time the run has for it; and the seconds one row took."""
+        left: list = []
+        got = np.full((len(t), len(FRAG) + (values is not None) + (scorer_s is not None)), np.nan)
+        began = time.time()
+        try:
+            got = fragment_evidence(store, asked_lib, t, procs, failed, values, scorer_s, seconds=clock.room(), left=left)
         except Exception as err:  # noqa: BLE001
             fallback("the fragments' evidence", err, "no candidate has it")
+        took, asked_here = time.time() - began, int(t["mol"].nunique())
+        if clock.limit is not None:
+            short[step] = (len(left), asked_here)
+        if left:
+            _log(f"TIME SHORT, {step}: {len(left):,} of {asked_here:,} queries were not reached", start)
+        gid, mol = t["gid"].to_numpy(), t["mol"].to_numpy()
         for j, name in enumerate(FRAG):
             t[name] = got[:, j].astype(np.float64 if name == "cand_mass" else np.float32)
-        for name, v in table.fragment_columns(t["gid"].to_numpy(), got[:, 0], got[:, len(FRAG) - 1], qmass[mol]).items():
+        for name, v in table.fragment_columns(gid, got[:, 0], got[:, len(FRAG) - 1], qmass[mol]).items():
             t[name] = v
-        info["fragments"] = {"with_value": round(float(np.isfinite(got[:, 0]).mean()), 4) if len(t) else 0.0, "structures": int(len(t))}
+        if read & set(table.JUDGE):
+            t["x"] = (got[:, len(FRAG)] if values is not None else np.full(len(t), np.nan)).astype(np.float32)
+            t["x_z"] = table.judge_columns(gid, t["x"].to_numpy())["x_z"]
+        if read & set(table.SIM):
+            t["s"] = (got[:, len(FRAG) + (values is not None)] if scorer_s is not None else np.full(len(t), np.nan)).astype(np.float32)
+            t["s_z"] = table.sim_columns(gid, t["s"].to_numpy())["s_z"]
+        done = int((~t["mol"].isin(left)).sum())
+        return t, took / done if done else 0.0
+
+    t = columns(t)
+    row_seconds = 0.0
+    if pieces_read:
+        t, row_seconds = pieces(t, "the pieces of K and P")
+    clock.mark("pieces")
+
+    # ---- lane 4 and its set, when the main list's candidates are whole: what time is left goes to the derivatives
+    kinds = ["K", "P"]
+    if whole is not None:
+        try:
+            rows4, info["lane4"] = propose_derived(whole, emb, pack, z, e, qmass, todo, kag.get("lane4") or {}, order, procs, failed,
+                                                   clock.room, DEARER * row_seconds)
+            d = derived_part(t, rows4)
+            del rows4
+            kinds.append("D")
+            l4 = info["lane4"]
+            l4["in_the_set"] = int(len(d))
+            if clock.limit is not None:
+                short["lane 4"] = (l4["left"], l4["queries"])
+            _log(f"lane 4: {l4['with_derivatives']:,} of {l4['asked']:,} queries have derivatives; {l4['in_the_set']:,} candidates K and P "
+                 f"do not hold; {l4['core_seconds_per_query']} s of one core per query"
+                 + (f"; TIME SHORT: {l4['left']:,} of {l4['queries']:,} queries were not asked" if l4["left"] else ""), start)
+        except Exception as err:  # noqa: BLE001
+            d = None
+            fallback("lane 4", err, "the list without the derivatives")
+        clock.mark("lane4")
+        if d is not None:
+            if len(d):
+                d[LIB] = np.float32(np.nan)
+                d = columns(d)
+                if pieces_read:
+                    d, _ = pieces(d, "the pieces of D")
+                t = pd.concat([t, d], ignore_index=True)
+            else:                                             # no derivative at all: the set's columns, empty
+                for name in table.DER:
+                    t[name] = np.float32(np.nan)
+            t = arrange(t[[*BASE, *table.DER, *(c for c in t.columns if c not in BASE and c not in table.DER)]])
+            del d
+            clock.mark("pieces_d")
+    del emb, whole
+    if pieces_read:
+        info["fragments"] = {"with_value": round(float(np.isfinite(t[FRAG[0]].to_numpy(np.float64)).mean()), 4) if len(t) else 0.0,
+                             "structures": int(len(t))}
         _log(f"fragments: {info['fragments']['with_value']:.1%} of {len(t):,} candidates have a value", start)
+        if read & set(table.JUDGE):
+            info.setdefault("judge", {})["with_value"] = round(float(t["x"].notna().mean()), 4) if len(t) else 0.0
+            _log(f"judge: {info['judge']['with_value']:.1%} of {len(t):,} candidates have its score", start)
+        if read & set(table.SIM):
+            info.setdefault("sim", {})["with_value"] = round(float(t["s"].notna().mean()), 4) if len(t) else 0.0
+            _log(f"simulator: {info['sim']['with_value']:.1%} of {len(t):,} candidates have its score", start)
 
     # ---- the rankers and the gate
     base = kag.get("encoder_column", "logit")
     t["score"] = np.nan_to_num(t[base].to_numpy(np.float64), nan=-50.0)       # the encoder's own order, until a ranker speaks
     t["final"], t["prob"] = np.nan, np.nan
     by = {}
-    for kind in ("K", "P"):
+    for kind in kinds:
         sel = (t["set"] == kind).to_numpy()
         by[kind], temp = "encoder", float((cfgp.get("temperature") or {}).get(f"encoder_{kind}", 1.0) or 1.0)
         if sel.any() and kag[kind]["by"] == "ranker":
@@ -536,7 +918,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             p = _softmax(t.loc[sel, "score"].to_numpy(np.float64) / temp, starts, sizes)
             t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
         info[f"{kind}_by"], info[f"{kind}_temperature"] = by[kind], temp
-    if which == "main":
+    if which in GATED:
         t["final"] = np.log(np.maximum(t["prob"].to_numpy(np.float64), 1e-300))
     elif which == "known":
         t["final"] = np.where(t["set"] == "K", t["score"], np.nan)
@@ -544,6 +926,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         t["final"] = np.where(t["set"] == "K", t["lib_best"].to_numpy(np.float64), np.nan)
     rows = t[np.isfinite(t["final"])].sort_values(["mol", "final"], ascending=[True, False], kind="stable").reset_index(drop=True)
     rows["r"] = rows.groupby("mol", sort=False).cumcount() + 1
+    clock.mark("rankers")
 
     # ---- one structure per metric key, at most 25
     cache = bench.KeyCache()
@@ -553,7 +936,10 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     for depth in (SHORT, 4 * SHORT, None):
         part = rows[rows["mol"].isin(need)] if depth is None else rows[rows["mol"].isin(need) & (rows["r"] <= depth)]
         part = part.assign(metric_key=cache.get(part["smiles"], procs))
-        for i, g in part[part["metric_key"].notna()].drop_duplicates(["mol", "metric_key"]).groupby("mol", sort=False):
+        part = part[part["metric_key"].notna()]
+        # a structure's chance is that of every drawing of it among the candidates looked at (the list keeps the first)
+        part = part.assign(chance=part.groupby(["mol", "metric_key"], sort=False)["prob"].transform("sum") if len(part) else np.float64(0.0))
+        for i, g in part.drop_duplicates(["mol", "metric_key"]).groupby("mol", sort=False):
             if len(g) >= GUESSES or depth is None or total[i] <= depth:
                 lists[int(i)] = g.head(GUESSES)
                 need.discard(i)
@@ -561,6 +947,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         if not need:
             break
     _log(f"metric keys: {cache.new:,} computed", start)
+    clock.mark("keys")
 
     from casmi26.submission import build, validate, write
 
@@ -590,13 +977,30 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                  "strong": STRONG, "copies_left_out": int(copies)},
         first_from={str(k): int(v) for k, v in best["set"].value_counts().items()},
         first_probability={"median": float(best["prob"].median()) if len(best) else None,
-                           "under_0.1": int((best["prob"] < 0.1).sum())} if which == "main" else None,
+                           "under_0.1": int((best["prob"] < 0.1).sum())} if which in GATED else None,
         list_length={"full": int((length == GUESSES).sum()), "empty": int((length == 0).sum()), "median": float(np.median(length)) if n else 0.0},
         priors=kag["priors"], pack=pack.name, pubchem=pubchem.name if n_read else None, seconds=round(time.time() - start, 1),
         failed=[{"molecule": str(names[i]), "step": step, "error": text} for i, step, text in (failed or [])])
+    try:                                                      # the lists are written: a look at them may not stop a run
+        info["expects"] = expectation(lists, n)               # of any list: the gate gives every candidate its chance
+        info["masses"] = mass_facts(store, n, qmass, lists, t)
+    except Exception as err:  # noqa: BLE001
+        info["masses"] = {"error": f"{type(err).__name__}: {err}"}
+    if "lane4" in info:                                       # where the derivatives ended up in the lists
+        listed = pd.concat([g[["mol", "set"]].assign(place=np.arange(1, len(g) + 1)) for g in lists.values()], ignore_index=True) if lists \
+            else pd.DataFrame({"mol": [], "set": [], "place": []})
+        mine = listed[listed["set"] == "D"]
+        info["lane4"].update(lists_with_a_derivative=int(mine["mol"].nunique()), derivatives_listed=int(len(mine)),
+                             first_places=int((mine["place"] == 1).sum()), in_the_first_5=int((mine["place"] <= 5).sum()),
+                             prior=float(kag["priors"].get("D", 0.0)))
     keep = rows.drop(columns=["gid"])
     keep.insert(0, "molecule_id", np.array(names, dtype=object)[keep["mol"].to_numpy()].astype(str))
     keep.to_parquet(out.with_name("zinfer_candidates.parquet"), index=False)
+    clock.mark("files")
+    info["seconds"] = round(time.time() - start, 1)
+    info["time"] = {"hours": clock.limit / 3600.0 if clock.limit is not None else None, "procs": int(procs),
+                    "steps": {k: round(v, 1) for k, v in clock.steps.items()},
+                    "short": {step: {"left": int(a), "of": int(b)} for step, (a, b) in short.items() if a}}
     out.with_name("zinfer.json").write_text(json.dumps(info, indent=1, default=str) + "\n")
     for line in lines(info):
         print(line, flush=True)
@@ -607,32 +1011,116 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     return info
 
 
+def _members(note: dict) -> str:
+    """The encoders of a pack that holds several, each with the copy it is: 'base all, s1 fold'."""
+    names, copies = note.get("names") or [], note.get("copies") or []
+    return ", ".join(f"{name} {copy}" for name, copy in zip(names, copies)) or f"{note.get('copy')} copies"
+
+
+STEPS = {"queries": "the queries", "known": "known structures", "pubchem": "PubChem", "library": "library", "pieces": "pieces of K and P",
+         "lane4": "lane 4", "pieces_d": "pieces of D", "rankers": "rankers", "keys": "metric keys", "files": "files"}
+MANY = ("known", "pubchem", "pieces", "lane4", "pieces_d", "keys")     # the steps that use every core (for an estimate on other cores)
+
+
+def on_cores(time_info: dict, cores: int) -> float:
+    """About how many seconds the run would take on `cores` cores: the steps that use every core, by the cores."""
+    have = max(int(time_info.get("procs") or 1), 1)
+    return float(sum(v * (have / cores if k in MANY and cores < have else 1.0) for k, v in (time_info.get("steps") or {}).items()))
+
+
+def span(seconds: float) -> str:
+    """A length of time for a log line: 7.50 h, 12 min, 40 s."""
+    return f"{seconds / 3600:.2f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min" if seconds >= 120 else f"{seconds:.0f} s"
+
+
+def time_lines(info: dict) -> list[str]:
+    """What the run took, step by step; and, when it had a limit that was short, what was not reached."""
+    tm = info.get("time")
+    if not tm:
+        return []
+    steps = ", ".join(f"{STEPS.get(k, k)} {v:.0f}" for k, v in tm["steps"].items())
+    limit = span(3600.0 * tm["hours"]) if tm["hours"] is not None else None
+    out = [f"ZINFER time: {span(info['seconds'])} on {tm['procs']} cores (seconds: {steps}); "
+           + ("no limit given" if limit is None else f"limit {limit}" + ("" if tm["short"] else ", every step had its time"))]
+    if tm["short"]:
+        out.append(f"ZINFER TIME SHORT (limit {limit}): "
+                   + "; ".join(f"{step}: {v['left']:,} of {v['of']:,} queries not reached" for step, v in tm["short"].items())
+                   + " | those queries are listed without that step")
+    return out
+
+
+def mass_line(m: dict) -> str:
+    """mass_facts as a log line."""
+    if "error" in m:
+        return f"ZINFER masses: not looked at ({m['error'][:160]})"
+    a, f, s, c = m["adducts"], m["first"], m["strong"], m.get("candidates")
+
+    def cell(d: dict) -> str:
+        return f"{d['p50']:+.2f} ({d['p05']:+.2f} to {d['p95']:+.2f}, within 0.1 for {d['under_0.1']:.0%}) over {d['n']:,}"
+
+    out = "ZINFER masses, ppm: " + (
+        f"{a['n']:,} of {m['molecules']:,} molecules were measured as two adducts or more, whose neutral masses are {a['p50']:.2f} apart "
+        f"(median; 95th percentile {a['p95']:.2f}; under 0.1 for {a['under_0.1']:.0%})" if a["n"] else "no molecule was measured as two adducts")
+    if f["n"]:
+        out += (f" | the first structure's mass minus the query's, median (5th to 95th percentile): {cell(f)} lists; "
+                + (f"{cell(s)} with a strong library match" if s["n"] else "none with a strong library match"))
+    if c:
+        out += f" | of {c['n']:,} candidates with a mass, {c['within_2']:.0%} are within 2 of {c['centre']:+.2f}, {c['within_5']:.0%} within 5"
+    return out
+
+
+def expects_line(x: dict, which: str) -> str:
+    """expectation as a log line."""
+    by = ", ".join(f"from {k} for {v['right']:.1%} of its {v['lists']:,} lists" for k, v in x["first_by_set"].items())
+    return (f"ZINFER expects, list {which}, if the gate's probabilities are right: MRR@25 {x['mrr']:.3f} on this file (the answer first for "
+            f"{x['first']:.1%} of the molecules, second for {x['second']:.1%}, in the list for {x['in_the_list']:.1%}); a first place is right "
+            + (by or "nowhere"))
+
+
 def lines(info: dict) -> list[str]:
     lib, kw, pw, ln = info["library"], info["known_window"], info["pubchem_window"], info["list_length"]
     n = max(info["molecules"], 1)
-    out = [f"ZINFER {info['molecules']:,} molecules, {info['spectra']:,} spectra ({info['spectra_with_peaks']:,} with peaks); "
+    enc = info.get("encoder") or {}
+    out = [*([f"ZINFER encoders: {enc['encoders']} read as one ({_members(enc)}; steps up to {enc.get('step')})"] if enc.get("encoders") else []),
+           f"ZINFER {info['molecules']:,} molecules, {info['spectra']:,} spectra ({info['spectra_with_peaks']:,} with peaks); "
            f"{info['with_query']:,} molecules have a query, {info['more_than_max_spec']:,} more spectra than the encoder reads; collision "
            f"energy known for {info['energy_known']:.0%}; spectra with an adduct outside the test's ten: {info['other_adduct_spectra']:,}",
            "ZINFER adducts: " + ", ".join(f"{k} {v:,}" for k, v in sorted(info["adducts"].items(), key=lambda kv: -kv[1])[:12])
            + " | polarity: " + ", ".join(f"{k} {v:,}" for k, v in info["polarity"].items()),
            f"ZINFER windows: known structures median {kw['median']:.0f} ({kw['empty']:,} queries with none); "
-           + (f"PubChem median {pw['median']:.0f} ({pw['empty']:,} with none; {pw['read']:,} structures read)" if info["list"] == "main"
+           + (f"PubChem median {pw['median']:.0f} ({pw['empty']:,} with none; {pw['read']:,} structures read)" if info["list"] in GATED
               else f"PubChem is not read for the list {info['list']}"),
+           *([mass_line(info["masses"])] if info.get("masses") else []),
            f"ZINFER library: {lib['molecules_with_a_measured_candidate']:,} molecules have a candidate the training file measured "
            f"({lib['molecules_with_a_measured_candidate'] / n:.1%}); {lib['strong_match']:,} with a similarity of {lib['strong']} or more "
            f"({lib['strong_match'] / n:.1%}; the board's share of world A is read as {bench.QUOTA['A']:.0%}); {lib['copies_left_out']:,} pairs left "
            f"out as copies of a query spectrum",
            *([f"ZINFER fragments: {info['fragments']['with_value']:.1%} of the {info['fragments']['structures']:,} candidates have the "
-              f"evidence of their own pieces"] if info.get("fragments") else []),
-           f"ZINFER list {info['list']}: " + (f"K by its {info.get('K_by')}, P by its {info.get('P_by')}" if info["list"] == "main" else
+              f"evidence of their own pieces"
+              + ("" if not info.get("judge") else "; NO judge: its score is missing for every candidate" if "copy" not in info["judge"]
+                 else f"; the judge ({info['judge']['copy']} copy, step {info['judge'].get('step')}) scored {info['judge'].get('with_value', 0.0):.1%}")
+              + ("" if not info.get("sim") else "; NO simulator: its score is missing for every candidate" if "copy" not in info["sim"]
+                 else f"; the simulator ({info['sim']['copy']} copy, step {info['sim'].get('step')}) scored {info['sim'].get('with_value', 0.0):.1%}")]
+             if info.get("fragments") else []),
+           *([f"ZINFER lane 4: {l4['with_derivatives']:,} of {l4.get('asked', l4['queries']):,} queries have derivatives"
+              + (f", {l4['left']:,} more were not asked" if l4.get("left") else "") + f" (median {l4['derivatives_median']:,.0f} "
+              f"from {l4['parents_mean']} parents, chosen by {l4['choice']} among {l4['known']:,} known structures; {l4['core_seconds_per_query']} "
+              f"s of one core per query); {l4.get('in_the_set', 0):,} candidates K and P do not hold; with the set's prior of "
+              f"{l4.get('prior', 0.0):.4f}, {l4.get('lists_with_a_derivative', 0):,} lists hold a derivative, {l4.get('first_places', 0):,} in the "
+              f"first place, {l4.get('in_the_first_5', 0):,} derivatives are among the first 5"] if (l4 := info.get("lane4")) else []),
+           f"ZINFER list {info['list']}: " + (f"K by its {info.get('K_by')}, P by its {info.get('P_by')}"
+                                              + (f", D by its {info.get('D_by')}" if info.get("D_by") else
+                                                 ", NO derivatives" if info["list"] == "derived" else "") if info["list"] in GATED else
                                               f"K by its {info.get('K_by')}" if info["list"] == "known" else "by the library's similarity")
            + "; the first candidate comes from "
            + (", ".join(f"{k} {v:,} ({v / n:.1%})" for k, v in info["first_from"].items()) or "nowhere")
            + (f"; its probability under the board's shares: median {info['first_probability']['median']:.3f}, under 0.1 for "
               f"{info['first_probability']['under_0.1']:,}" if info.get("first_probability") and info["first_probability"]["median"] is not None
               else ""),
+           *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "
-           f"median length {ln['median']:.0f} | {info['seconds']:.0f} s on {info['device']}"]
+           f"median length {ln['median']:.0f} | {info['seconds']:.0f} s on {info['device']}",
+           *time_lines(info)]
     return out
 
 
@@ -642,8 +1130,9 @@ def cli(argv=None) -> None:
     ap.add_argument("--pubchem", default=None); ap.add_argument("--list", dest="which", choices=LISTS, default="main")
     ap.add_argument("--procs", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--errors", choices=ERRORS, default="molecule"); ap.add_argument("--device", default=None)
+    ap.add_argument("--hours", type=float, default=0.0, help="the time the run may take (0: all it needs)")
     a = ap.parse_args(argv)
-    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device)
+    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours)
 
 
 if __name__ == "__main__":

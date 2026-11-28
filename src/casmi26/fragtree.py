@@ -202,6 +202,8 @@ class Fragments:
     whole: np.ndarray  # composition of the molecule
     feat: np.ndarray | None = None  # (F, len(FEATURES)) float16: of the shallowest, cheapest route
     n_heavy: int = 0
+    atoms: np.ndarray | None = None  # (F, n_heavy) bool: the atoms of that route (fragments(atoms=True))
+    graph: dict | None = None  # the molecule's atoms and bonds as small integers (fragments(atoms=True))
 
     def __len__(self) -> int:
         return len(self.mass)
@@ -225,11 +227,35 @@ def _flood(start: int, adj: list[list[tuple[int, int]]], removed: set, n: int) -
     return seen
 
 
+GRAPH_ATOM = ("element", "degree", "hydrogens", "charge", "aromatic", "ring")
+GRAPH_BOND = ("order", "ring", "class")  # order: 0 single, 1 double, 2 triple, 3 aromatic
+
+
+def _graph(mol) -> dict:
+    """The molecule as small integers, atoms and bonds in RDKit's order (the order of Fragments.atoms):
+    atom [n, len(GRAPH_ATOM)] (element: its row in ELEMENTS; charge: formal charge + 2, clipped to 0..4),
+    bond [m, 2] (the two atoms), bond_feat [m, len(GRAPH_BOND)] (class: its row in BOND_CLASSES)."""
+    cls_index = {c: i for i, c in enumerate(BOND_CLASSES)}
+    atom = np.array([(EL_INDEX[a.GetSymbol()], min(a.GetDegree(), 6), min(a.GetTotalNumHs(), 4),
+                      min(max(a.GetFormalCharge() + 2, 0), 4), int(a.GetIsAromatic()), int(a.IsInRing()))
+                     for a in mol.GetAtoms()], np.int8).reshape(-1, len(GRAPH_ATOM))  # fmt: skip
+    bond, feat = [], []
+    for b in mol.GetBonds():
+        order = 3 if b.GetIsAromatic() else min(int(round(b.GetBondTypeAsDouble())), 3) - 1
+        bond.append((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+        feat.append((max(order, 0), int(b.IsInRing()), cls_index[_bond_class(b)]))
+    return {"atom": atom, "bond": np.array(bond, np.int32).reshape(-1, 2),
+            "bond_feat": np.array(feat, np.int8).reshape(-1, len(GRAPH_BOND)),
+            "hydrogens": np.array([a.GetTotalNumHs() for a in mol.GetAtoms()], np.int16)}  # fmt: skip
+
+
 @lru_cache(maxsize=2048)
-def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000) -> Fragments:
+def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000,
+              atoms: bool = False) -> Fragments:  # fmt: skip
     """Every fragment released by <= max_depth bridge cuts, ring fissions (+ one bridge cut), with
     depth, cost and additive features; one row per distinct composition (its shallowest, then
-    cheapest, route). EMPTY if the SMILES can't be read."""
+    cheapest, route). EMPTY if the SMILES can't be read. With `atoms`, also which atoms each kept
+    route holds (Fragments.atoms) and the molecule's graph (Fragments.graph); nothing else changes."""
     from rdkit import Chem, RDLogger
 
     RDLogger.DisableLog("rdApp.*")
@@ -272,6 +298,7 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
     bridges = [bd.GetIdx() for bd in mol.GetBonds() if not bd.IsInRing()]
     zero_b = np.zeros(nbd)
     rows = [np.r_[whole_row, zero_b]]
+    masks = [np.ones(n, bool)] if atoms else None  # one per row, in the order of `rows`
     depths, costs = [0.0], [0.0]
     pairs_rows: list[tuple[np.ndarray, np.ndarray]] = []
 
@@ -294,6 +321,8 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
         inter = side.astype(np.int32) @ side.T.astype(np.int32)
         inside = (inter == size[None, :]) & ~np.eye(nb, dtype=bool)  # inside[e, f]: side f in e
         rows += list(np.hstack([srow, bd_down])) + list(np.hstack([whole_row - srow, bd_up]))
+        if atoms:
+            masks += list(side) + list(~side)
         depths += [1.0] * (2 * nb)
         costs += list(bcost) * 2
         pairs_rows = [(srow[r, :ne], whole_row[:ne] - srow[r, :ne]) for r in range(nb)]
@@ -312,10 +341,14 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
                     continue  # depth 1: listed above
                 row = np.r_[srow[e] - srow[kids].sum(0), bd_down[e] + bd_up[kids].sum(0)]
                 rows.append(row)
+                if atoms:
+                    masks.append(side[e] & ~side[kids].any(0))
                 depths.append(1.0 + len(kids))
                 costs.append(bcost[e] + bcost[kids].sum())
             if len(tops) >= 2:  # the piece holding atom 0
                 rows.append(np.r_[whole_row - srow[tops].sum(0), bd_up[tops].sum(0)])
+                if atoms:
+                    masks.append(~side[tops].any(0))
                 depths.append(float(len(tops)))
                 costs.append(bcost[tops].sum())
 
@@ -334,6 +367,8 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
             bd = sum(bvec(bnd, x, ring=True) for bnd in (b1, b2) for x in ends[bnd] if p[x])
             prow = p.astype(np.float64) @ atom_row
             rows.append(np.r_[prow, bd])
+            if atoms:
+                masks.append(p.copy())
             depths.append(2.0)
             costs.append(rc)
             if nb and max_depth >= 3:  # a bridge inside this part splits it: keep the ring piece
@@ -347,6 +382,8 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
                     else:
                         hold, extra_b = p & ~side[r], bd_up[r]
                     rows.append(np.r_[hold.astype(np.float64) @ atom_row, bd + extra_b])
+                    if atoms:
+                        masks.append(hold.copy())
                     depths.append(3.0)
                     costs.append(rc + bcost[r])
 
@@ -372,8 +409,12 @@ def fragments(smiles: str, max_depth: int = MAX_DEPTH, max_triples: int = 20000)
 
     pairs = np.array([(row(a), row(b)) for a, b in pairs_rows], np.int64).reshape(-1, 2)
     pairs = pairs[(pairs >= 0).all(1)] if len(pairs) else pairs
-    return Fragments(out_comp, out_comp @ EL_MASS, depth[best].astype(np.int8), cost[best], pairs,
-                     whole_row[:ne], allrows[best, ne:].astype(np.float16), n)  # fmt: skip
+    out = Fragments(out_comp, out_comp @ EL_MASS, depth[best].astype(np.int8), cost[best], pairs,
+                    whole_row[:ne], allrows[best, ne:].astype(np.float16), n)  # fmt: skip
+    if atoms:
+        out.atoms = np.array(masks, bool).reshape(-1, n)[keep][best]
+        out.graph = _graph(mol)
+    return out
 
 
 # ---- explaining a spectrum ----------------------------------------------------------------------

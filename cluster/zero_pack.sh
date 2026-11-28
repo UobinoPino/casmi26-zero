@@ -3,11 +3,14 @@
 # bench, rehearsed on the visible test with this cluster's own PubChem table, then uploaded as private Kaggle datasets.
 #   needs  the encoder (zero_enc.sh: enc_all.pt), the bench (zero_bench.sh: bench.json), Phase 1 (zero_rank.sh: the two
 #          rankers and rank.json), the split, COCONUT and the PubChem table (zero_db.sh), the competition's test.parquet
+#          and, when the rankers read the judge, its all copy (zero_judge.sh: judge_all.pt); when they read the
+#          simulator, its all copy (zero_sim.sh: sim_all.pt)
 #   gives  $CASMI_RESULTS/zero/pack: enc_all.pt, rank_K.txt, rank_P.txt, rank.json, table.json, bench.json,
 #          molecules.parquet, coconut.parquet, the training spectra as the library reads them (meta.json, rows.parquet,
 #          mols.parquet, known.parquet, bank_mass.npy, spec_off.npy, spec_mz.npy, spec_it.npy), pack.json and the
 #          three lists of the rehearsal (rehearsal_main.csv, rehearsal_known.csv, rehearsal_library.csv), which the
-#          kernel compares with its own on the same file;
+#          kernel compares with its own on the same file; when Phase 1 ran with lane 4 (rank.json holds the set D),
+#          also rank_D.txt and a fourth list, rehearsal_derived.csv: the main list with the derivatives;
 #          $CASMI_RESULTS/zero/pack-check: the three lists of the rehearsal on the visible test (main, known, library)
 #          on Kaggle  <account>/casmi26-zero (the pack) and <account>/casmi26-zero-db (pubchem_smiles.parquet: uploaded
 #          when Kaggle does not have it yet, or again with ZPACK_DB=1)
@@ -15,7 +18,9 @@
 # goes to submit.sh; the job is queued on the node whose scratch holds the spectra and the PubChem table):
 #   bash cluster/zero_pack.sh --submit [--after JOBID]
 # ZPACK_UPLOAD=0 stops after the rehearsal. ZENC_RUN=name packs zero/enc-name, bench-name and rank-name into pack-name
-# (dataset casmi26-zero-name). The log ends with the lines to read (ZINFER of the rehearsal, then ZPACK).
+# (dataset casmi26-zero-name). The log ends with the lines to read: ZINFER of the rehearsal (ZINFER time: what each
+# step took here), then ZPACK (ZPACK time: about what each list will take on Kaggle's 4 cores, where the kernel holds
+# itself to 8 hours).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -43,6 +48,7 @@ source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; E="$CASMI_RESULTS/zero/enc${run:+-$run}"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"
+J="$CASMI_RESULTS/zero/judge"; S="$CASMI_RESULTS/zero/sim"
 R="$CASMI_RESULTS/zero/rank${run:+-$run}"; K="$CASMI_RESULTS/zero/pack${run:+-$run}"; T="$CASMI_RESULTS/zero/pack-check${run:+-$run}"
 C="${ZRANK_CACHE:-/scratch_local/$USER/zero-lib/cache}"
 P="${CASMI_CPUS:-16}"
@@ -65,12 +71,32 @@ echo "== 1 the training spectra"   # the cache of zero_rank.sh, kept when it is 
 "$ZPY" -m casmi26.zero.encdata --data "$comp" --folds "$F" --out "$C" --procs "$P" || { echo "ZPACK FAILED: the spectra cache"; exit 1; }
 
 echo "== 2 the pack"
-files=(enc_all.pt rank_K.txt rank_P.txt rank.json table.json bench.json molecules.parquet coconut.parquet meta.json rows.parquet mols.parquet
-       known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv rehearsal_library.csv)
+files=(enc_all.pt rank_K.txt rank_P.txt rank_D.txt rank.json table.json bench.json molecules.parquet coconut.parquet meta.json rows.parquet
+       mols.parquet known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv
+       rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt)
 for f in "${files[@]}"; do rm -f "$K/$f"; done   # an older pack's files, one by one: nothing else in the folder is touched
 put() { cp "$1" "$K/$2.tmp" && mv "$K/$2.tmp" "$K/$2" || { echo "ZPACK FAILED: $1 did not fit in $K ($(df -h "$K" | tail -1 | awk '{print $4}') free)"; exit 1; }; }
 put "$E/enc_all.pt" enc_all.pt
 for f in rank_K.txt rank_P.txt rank.json table.json; do [ -s "$R/$f" ] && put "$R/$f" "$f"; done
+lists=(main known library)
+if "$ZPY" -c "import json, sys; sys.exit(0 if 'D' in json.load(open(sys.argv[1]))['kaggle'] else 1)" "$R/rank.json"; then   # Phase 1 ran with lane 4
+  lists+=(derived)
+  if "$ZPY" -c "import json, sys; sys.exit(0 if json.load(open(sys.argv[1]))['kaggle']['D']['by'] == 'ranker' else 1)" "$R/rank.json"; then
+    [ -s "$R/rank_D.txt" ] || { echo "ZPACK FAILED: rank.json of $R lists the derivatives by their ranker and there is no rank_D.txt"; exit 2; }
+    put "$R/rank_D.txt" rank_D.txt
+  fi
+  echo "Phase 1 ran with lane 4: the pack also gives the list derived (the main list with the derivatives)"
+fi
+if "$ZPY" -c "import json, sys; sys.exit(0 if any(c in ('x', 'x_z') for v in json.load(open(sys.argv[1]))['features'].values() for c in v) else 1)" "$R/rank.json"; then
+  [ -s "$J/judge_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the judge and there is no judge_all.pt in $J (cluster/zero_judge.sh; or Phase 1 again with ZRANK_JUDGE=0)"; exit 2; }
+  put "$J/judge_all.pt" judge_all.pt
+  echo "the rankers read the judge: judge_all.pt is in the pack"
+fi
+if "$ZPY" -c "import json, sys; sys.exit(0 if any(c in ('s', 's_z') for v in json.load(open(sys.argv[1]))['features'].values() for c in v) else 1)" "$R/rank.json"; then
+  [ -s "$S/sim_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the simulator and there is no sim_all.pt in $S (cluster/zero_sim.sh; or Phase 1 again with ZRANK_SIM=0)"; exit 2; }
+  put "$S/sim_all.pt" sim_all.pt
+  echo "the rankers read the simulator: sim_all.pt is in the pack"
+fi
 put "$B/bench.json" bench.json
 put "$F/molecules.parquet" molecules.parquet
 put "$co" coconut.parquet
@@ -114,13 +140,13 @@ print("ZPACK lists the bench measured, on the board if the worlds' shares are ri
 PY
 ls -lh "$K"
 
-echo "== 3 rehearsal on the visible test: the three lists, with the code and the files Kaggle will run"
-for list in main known library; do
+echo "== 3 rehearsal on the visible test: the ${#lists[@]} lists, with the code and the files Kaggle will run"
+for list in "${lists[@]}"; do
   echo "-- list $list"
   "$ZPY" -m casmi26.zero.infer --test "$comp/test.parquet" --pack "$K" --pubchem "$pc" --out "$T/$list/submission.csv" --list "$list" \
     --procs "$P" --errors raise || { echo "ZPACK FAILED: the rehearsal of the list $list (nothing was uploaded)"; exit 1; }
 done
-"$ZPY" - "$T" <<'PY' || echo "ZPACK warning: the three lists could not be compared"
+"$ZPY" - "$T" "${lists[@]}" <<'PY' || echo "ZPACK warning: the lists could not be compared"
 import sys
 from pathlib import Path
 
@@ -133,8 +159,24 @@ n = len(subs["main"])
 print(f"ZPACK rehearsal: {n:,} molecules; the first structure is the same in main and known for {(first['main'] == first['known']).mean():.1%}, "
       f"in main and library for {(first['main'] == first['library']).mean():.1%}; molecules without a library list: "
       f"{(subs['library'] == 'C').mean():.1%}; without any list: {(subs['main'] == 'C').mean():.1%}")
+if "derived" in sys.argv[2:]:
+    d = pd.read_csv(root / "derived" / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
+    print(f"ZPACK rehearsal, the list with lane 4: the first structure is the same as in main for {(d.str.split(';').str[0] == first['main']).mean():.1%}, "
+          f"the whole list for {(d == subs['main']).mean():.1%}")
+try:  # what the kernel will take on Kaggle's 4 cores, from what each step took here
+    import json
+
+    from casmi26.zero.infer import on_cores, span
+
+    took = {name: json.loads((root / name / "zinfer.json").read_text()) for name in sys.argv[2:]}
+    one = next(iter(took.values()))
+    print(f"ZPACK time on Kaggle's 4 cores, estimated from this node's {one['time']['procs']} for the {one['molecules']:,} molecules of the visible "
+          "test: " + ", ".join(f"{name} about {span(on_cores(info['time'], 4))} (here {span(info['seconds'])})" for name, info in took.items())
+          + "; the kernel holds itself to 8 h (kaggle/zero/zero.py) and the scoring run reads a hidden file, possibly several times as large")
+except Exception as err:  # noqa: BLE001
+    print(f"ZPACK warning: the time on Kaggle could not be estimated ({type(err).__name__}: {err})")
 PY
-for list in main known library; do put "$T/$list/submission.csv" "rehearsal_$list.csv"; done   # the kernel compares its lists with these
+for list in "${lists[@]}"; do put "$T/$list/submission.csv" "rehearsal_$list.csv"; done   # the kernel compares its lists with these
 
 if [ "${ZPACK_UPLOAD:-1}" != 1 ]; then
   echo "ZPACK pack ready in $K, not uploaded (ZPACK_UPLOAD=0)"
@@ -161,5 +203,5 @@ if [ "${ZPACK_DB:-0}" = 1 ] || ! uv run --group dev kaggle datasets status "$own
 else
   echo "ZPACK casmi26-zero-db is already on Kaggle: kept (ZPACK_DB=1 uploads the table again)"
 fi
-echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh \"MESSAGE\""
+echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh ${run:+--run $run }\"MESSAGE\"$([[ " ${lists[*]} " == *" derived "* ]] && echo " (the list with lane 4: bash scripts/ship_zero.sh ${run:+--run $run }--list derived \"MESSAGE\")")"
 echo "[$(date -Is)] zero_pack done"

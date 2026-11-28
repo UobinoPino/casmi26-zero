@@ -3,7 +3,8 @@
 Panel molecules are asked again through a query file made of the very spectra that play their query on the bench, with
 the same encoder. Every step must then give what the bench's files hold: the tokens, the encoder's outputs, the two
 sets of candidates, the columns of the evidence table. The one difference is wanted: on a real query the library hides
-nothing, so a molecule the training file measured finds its own spectra.
+nothing, so a molecule the training file measured finds its own spectra. The list with lane 4 is the main list with
+the derivatives the bench gave the same molecule, as a third set.
 """
 import json
 import shutil
@@ -19,7 +20,7 @@ pytest.importorskip("lightgbm")
 torch = pytest.importorskip("torch")
 
 from casmi26.metric import metric_key
-from casmi26.zero import bench, encdata, encoder, infer, lanes, libev, rank, table
+from casmi26.zero import bench, encdata, encoder, infer, lane4, lanes, libev, rank, table
 import test_zero_encoder
 from test_zero_encoder import world
 from test_zero_rank import FEW
@@ -170,6 +171,27 @@ def test_the_rankers_read_on_a_query_what_they_read_on_the_bench(kaggle):
     assert saved["library"]["molecules_with_a_measured_candidate"] > 0.5 * len(sub) and saved["list_length"]["empty"] == 0
     assert saved["first_from"].get("K", 0) > saved["first_from"].get("P", 0)
 
+    # ---- what the file says of itself: what the list expects to score, and its masses (two lines, no list changed)
+    ex, ms = info["expects"], info["masses"]
+    assert 0 < ex["second"] < ex["first"] <= ex["mrr"] <= ex["in_the_list"] <= pri["K"] + pri["P"] + 1e-6
+    firsts = got[got["r"] == 1]
+    assert ex["first"] >= firsts["prob"].sum() / len(sub) - 1e-4           # a structure's chance: its drawings' together
+    assert set(ex["first_by_set"]) <= {"K", "P"} and sum(v["lists"] for v in ex["first_by_set"].values()) == len(sub)
+    assert ex["first_by_set"]["K"]["lists"] == saved["first_from"]["K"] and 0 < ex["first_by_set"]["K"]["right"] <= pri["K"] + 1e-6
+    assert "error" not in ms and ms["molecules"] == len(sub) == ms["first"]["n"] and abs(ms["first"]["p50"]) < 5 and "candidates" not in ms
+    assert 0 < ms["strong"]["n"] <= ms["first"]["n"] and ms["strong"]["p05"] <= ms["strong"]["p50"] <= ms["strong"]["p95"]
+    one = firsts.iloc[0]                                                     # the first structure's mass against the query's, by hand
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+
+    from casmi26.zero.keys import parent_mol
+
+    ppm = (Descriptors.ExactMolWt(parent_mol(Chem.MolFromSmiles(one["smiles"]))) / float(one["q_mass"]) - 1) * 1e6
+    assert abs(ppm) < 10.5 and ms["first"]["p05"] - 1e-3 <= ms["first"]["p50"] <= ms["first"]["p95"] + 1e-3
+    said = infer.lines(info)
+    assert sum(x.startswith("ZINFER masses, ppm:") for x in said) == 1 and sum(x.startswith("ZINFER expects, list main,") for x in said) == 1
+    assert saved["expects"] == ex and saved["masses"] == ms
+
 
 def test_the_two_calibration_lists_and_the_fallbacks(kaggle):
     tmp, pack = kaggle["tmp"], kaggle["pack"]
@@ -179,6 +201,12 @@ def test_the_two_calibration_lists_and_the_fallbacks(kaggle):
     lib = infer.run(kaggle["test"], pack, tmp / "library" / "submission.csv", which="library", procs=2, errors="raise", device="cpu")
     got = pd.read_parquet(tmp / "library" / "zinfer_candidates.parquet")
     assert got["lib_best"].notna().all() and (got["final"] == got["lib_best"]).all()            # only what has a reference, by similarity
+    pri = json.loads((pack / "rank.json").read_text())["kaggle"]["priors"]
+    for other in (known, lib):                                               # what each expects to score: the gate's chances of what it lists
+        assert "error" not in other["masses"] and any(x.startswith(f"ZINFER expects, list {other['list']},") for x in infer.lines(other))
+        assert set(other["expects"]["first_by_set"]) == {"K"} and 0 < other["expects"]["mrr"] <= other["expects"]["in_the_list"] <= pri["K"] + 1e-6
+    assert lib["expects"]["in_the_list"] <= known["expects"]["in_the_list"] + 1e-6           # the library's list holds fewer of them
+    assert lib["masses"]["first"]["n"] == lib["masses"]["strong"]["n"] + int((got[got["r"] == 1]["lib_best"] < infer.STRONG).sum())
     assert lib["list_length"]["empty"] == len(kaggle["asked"]) - got["molecule_id"].nunique()
     sub = pd.read_csv(tmp / "library" / "submission.csv")
     assert (sub.loc[~sub["molecule_id"].isin(got["molecule_id"]), "smiles"] == "C").all()
@@ -208,9 +236,18 @@ def test_the_two_calibration_lists_and_the_fallbacks(kaggle):
     sub = pd.read_csv(tmp / "odd" / "submission.csv")
     assert sub["molecule_id"].tolist() == kaggle["asked"][:6] + ["nothing_to_read"] and sub["smiles"].iloc[-1] == "C"
     assert info["with_query"] == 6 and info["list_length"]["empty"] == 1 and (sub["smiles"].iloc[:6] != "C").all()
-    limited = infer.run(test, pack, tmp / "limit" / "submission.csv", pubchem=kaggle["w"]["pubchem"], procs=1, limit=3, errors="raise",
-                        device="cpu")
+    assert info["masses"]["first"]["n"] == 6 and info["masses"]["molecules"] == 7 and sum(v["lists"] for v in info["expects"]["first_by_set"].values()) == 6
+
+    def broken_look(*args, **kwargs):
+        raise RuntimeError("no masses today")
+
+    with pytest.MonkeyPatch.context() as patch:                             # a look at the lists that breaks stops nothing: they are written
+        patch.setattr(infer, "mass_facts", broken_look)
+        limited = infer.run(test, pack, tmp / "limit" / "submission.csv", pubchem=kaggle["w"]["pubchem"], procs=1, limit=3, errors="raise",
+                            device="cpu")
     assert limited["molecules"] == 3 and len(pd.read_csv(tmp / "limit" / "submission.csv")) == 3
+    assert limited["masses"] == {"error": "RuntimeError: no masses today"} and limited["expects"]["first"] > 0
+    assert any(x.startswith("ZINFER masses: not looked at (RuntimeError: no masses today)") for x in infer.lines(limited))
 
 
 def test_a_molecule_that_breaks_a_step_costs_that_molecule_only(kaggle, monkeypatch):
@@ -234,3 +271,168 @@ def test_a_molecule_that_breaks_a_step_costs_that_molecule_only(kaggle, monkeypa
     with pytest.raises(RuntimeError, match="nobody can read"):
         infer.run(kaggle["test"], kaggle["pack"], tmp / "flaky2" / "submission.csv", pubchem=kaggle["w"]["pubchem"], procs=1, errors="raise",
                   device="cpu")
+
+
+def test_the_list_with_the_derivatives_is_the_main_list_plus_lane_4(kaggle):
+    w, tmp, pack, enc, asked = kaggle["w"], kaggle["tmp"], kaggle["pack"], kaggle["enc"], kaggle["asked"]
+    pubchem = w["pubchem"]
+    with pytest.raises(KeyError, match="no set D"):                          # a pack made without lane 4 has no such list
+        infer.run(kaggle["test"], pack, tmp / "none" / "submission.csv", pubchem=pubchem, which="derived", procs=1, errors="raise", device="cpu")
+
+    # ---- the bench with lane 4 on the molecules asked, Phase 1 again, the pack
+    lane4.run(w["folds"], enc / "panel_pred_fold.npz", tmp / "lane4", coconut=w["coconut"], ckpt=enc / "enc_fold.pt", worlds=("B", "C", "D"),
+              choices=("mix",), procs=2, only=asked)
+    t = table.build(w["folds"], tmp / "bench", tmp / "rank", kaggle["cache"], tmp / "rank4", lane4=tmp / "lane4")
+    res = rank.run(tmp / "rank4", w["folds"], tmp / "bench", tmp / "rank4", procs=2, rounds=30)
+    assert t.attrs["info"]["lane4"]["molecules"] == len(asked) and t.attrs["info"]["lane4"]["order"] == "logit"
+    pack4 = tmp / "pack4"
+    pack4.mkdir()
+    for p in pack.iterdir():
+        if not p.name.startswith("rank"):
+            (pack4 / p.name).symlink_to(p)
+    for name in ("rank.json", "rank_K.txt", "rank_P.txt", "rank_D.txt"):
+        if (tmp / "rank4" / name).exists():
+            shutil.copy(tmp / "rank4" / name, pack4 / name)
+
+    out = tmp / "derived" / "submission.csv"
+    info = infer.run(kaggle["test"], pack4, out, pubchem=pubchem, which="derived", procs=2, errors="raise", device="cpu")
+    assert info["fallbacks"] == [] and info["failed"] == [] and info["D_by"] == res["kaggle"]["D"]["by"] and info["list"] == "derived"
+    got = pd.read_parquet(out.with_name("zinfer_candidates.parquet"))
+    got["mol"] = got["molecule_id"]
+    ref = t[(t["world"] == "B") & t["mol"].isin(asked)]
+    both = ref.merge(got, on=["mol", "set", "key14"], how="outer", suffixes=("", "_q"), indicator=True)
+    kp = (both["set"] != "D").to_numpy()
+    assert (both.loc[kp, "_merge"] == "both").all() and kp.sum() > 100                          # K and P: the bench's, candidate by candidate
+    dd = both[~kp]
+    found = (dd["_merge"] == "both").to_numpy()
+    assert len(dd) > 500 and found.mean() > 0.9, (len(dd), found.mean())                        # the bench's derivatives, up to near ties of parents
+    same = dd[found]
+    assert (same["smiles"] == same["smiles_q"]).all() and (same["lane_q"] == 4).all()
+    assert np.array_equal(same["d_steps"].to_numpy(), same["d_steps_q"].to_numpy())
+    for c in ("d_votes", "d_prank", "d_like", "g_n"):
+        assert (np.abs(same[c] - same[f"{c}_q"]) < 1e-6).mean() > 0.9, c
+    for c in ("fp", "emb", "logit", "d_pscore", "d_gain"):                                      # half precision of z and e: near, not equal
+        assert (np.abs(same[c] - same[f"{c}_q"]) < 0.05 + 0.01 * np.abs(same[c])).mean() > 0.9, c
+    assert got.loc[got["set"] != "D", table.DER].isna().all().all() and got.loc[got["set"] == "D", infer.LIB].isna().all().all()
+    assert set(table.FEATURES["D"]) <= set(got.columns)
+
+    # ---- the list: the three sets through one gate; the other two are the main list's
+    pri = json.loads((pack4 / "rank.json").read_text())["kaggle"]["priors"]
+    prob = got.groupby(["molecule_id", "set"])["prob"].sum().unstack()
+    assert pri["D"] > 0 and all(np.allclose(prob[kind].dropna(), pri[kind], atol=1e-6) for kind in ("K", "P", "D"))
+    assert got.groupby("molecule_id")["final"].apply(lambda x: x.is_monotonic_decreasing).all()
+    sub = pd.read_csv(out)
+    assert sub["molecule_id"].tolist() == asked
+    for text in sub["smiles"]:
+        keys = [metric_key(x) for x in text.split(";")]
+        assert len(keys) <= 25 and None not in keys and len(set(keys)) == len(keys)
+    main = infer.run(kaggle["test"], pack4, tmp / "main4" / "submission.csv", pubchem=pubchem, procs=2, errors="raise", device="cpu")
+    alone = pd.read_parquet(tmp / "main4" / "zinfer_candidates.parquet")
+    assert "lane4" not in main and "D_by" not in main and set(alone["set"]) == {"K", "P"} and "d_steps" not in alone
+    by = ["molecule_id", "set", "key14"]
+    a, b = alone.set_index(by)["prob"].sort_index(), got[got["set"] != "D"].set_index(by)["prob"].sort_index()
+    assert a.index.equals(b.index) and np.allclose(a.to_numpy(), b.to_numpy(), rtol=1e-6)        # lane 4 changes no other candidate's chance
+    l4 = info["lane4"]
+    assert l4["queries"] == len(asked) and 0 < l4["with_derivatives"] <= len(asked) and l4["choice"] == "mix" and l4["order"] == "logit"
+    assert l4["in_the_set"] == int((got["set"] == "D").sum()) and l4["prior"] == pytest.approx(pri["D"])
+    firsts = got[got["r"] == 1]
+    assert l4["first_places"] <= int((firsts["set"] == "D").sum()) and l4["lists_with_a_derivative"] <= len(asked)
+    assert any(line.startswith("ZINFER lane 4:") for line in infer.lines(info)) and any(", D by its " in line for line in infer.lines(info))
+    ex = info["expects"]                                                     # the three sets in what the list expects
+    assert set(ex["first_by_set"]) <= {"K", "P", "D"} and ex["first"] <= ex["mrr"] <= ex["in_the_list"] <= pri["K"] + pri["P"] + pri["D"] + 1e-6
+    assert ex["mrr"] >= main["expects"]["mrr"] - 0.005 and "error" not in info["masses"]   # by its own lights a third set cannot cost
+    assert set(main["expects"]["first_by_set"]) <= {"K", "P"}
+    assert not any("lane 4" in line or "D by its" in line for line in infer.lines(main))
+
+    # ---- the set by its ranker, whatever the bench chose here: rank_D.txt reads the columns the bench's table holds
+    note = json.loads((pack4 / "rank.json").read_text())
+    feats = note["features"]["D"]
+    for name, files in (("pack4r", ("rank_D.txt",)), ("pack4n", ())):
+        (tmp / name).mkdir()
+        for p in pack4.iterdir():
+            if p.name not in ("rank.json", "rank_D.txt"):
+                (tmp / name / p.name).symlink_to(p.resolve())
+        for f in files:
+            shutil.copy(tmp / "rank4" / f, tmp / name / f)
+        note["kaggle"]["D"] = {"by": "ranker", "temperature": 1.3}
+        (tmp / name / "rank.json").write_text(json.dumps(note))
+    ranked = infer.run(kaggle["test"], tmp / "pack4r", tmp / "ranked" / "submission.csv", pubchem=pubchem, which="derived", procs=1, limit=12,
+                       errors="raise", device="cpu")
+    assert ranked["D_by"] == "ranker" and ranked["D_temperature"] == 1.3 and ranked["molecules"] == 12
+    cand = pd.read_parquet(tmp / "ranked" / "zinfer_candidates.parquet")
+    mine = cand[cand["set"] == "D"]
+    import lightgbm as lgb
+
+    model = lgb.Booster(model_file=str(tmp / "pack4r" / "rank_D.txt"))
+    assert model.feature_name() == feats and len(mine) > 100 and np.allclose(mine["score"], model.predict(mine[feats].to_numpy(np.float32)), atol=1e-6)
+    first = got[got["molecule_id"].isin(set(cand["molecule_id"])) & (got["set"] != "D")].set_index(by)["prob"].sort_index()
+    assert np.allclose(cand[cand["set"] != "D"].set_index(by)["prob"].sort_index().to_numpy(), first.to_numpy(), rtol=1e-6)
+    with pytest.raises(Exception, match="rank_D.txt"):                       # a pack that lost the ranker its rank.json names
+        infer.run(kaggle["test"], tmp / "pack4n", tmp / "lost" / "submission.csv", pubchem=pubchem, which="derived", procs=1, limit=12, device="cpu")
+
+    # ---- a lane that breaks: as a whole it stops the run or, by stages, leaves the main list; one molecule costs that molecule
+    stage = infer.run(kaggle["test"], pack, tmp / "stage" / "submission.csv", pubchem=pubchem, which="derived", procs=1, errors="stage",
+                      device="cpu")
+    assert stage["fallbacks"] == ["lane 4 (the table of the parents)"] and "D_by" not in stage
+    assert any("NO derivatives" in line for line in infer.lines(stage))
+    assert set(pd.read_parquet(tmp / "stage" / "zinfer_candidates.parquet")["set"]) == {"K", "P"}
+    real, calls = lane4.parents_of, {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("a parent nobody can read")
+        return real(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(lane4, "parents_of", flaky)
+        odd = infer.run(kaggle["test"], pack4, tmp / "odd4" / "submission.csv", pubchem=pubchem, which="derived", procs=1, device="cpu")
+    assert len(odd["failed"]) == 1 and odd["failed"][0]["step"] == "derivatives" and "nobody can read" in odd["failed"][0]["error"]
+    lost = pd.read_parquet(tmp / "odd4" / "zinfer_candidates.parquet")
+    assert set(lost.loc[lost["molecule_id"] == odd["failed"][0]["molecule"], "set"]) <= {"K", "P"} and (lost["set"] == "D").any()
+
+
+    # ---- the time a run may take: the main list is whole before any derivative is asked for, and lane 4 has what time is left
+    said = infer.lines(info)
+    assert info["time"]["hours"] is None and info["time"]["short"] == {} and any(x.startswith("ZINFER time:") and "no limit given" in x for x in said)
+    assert list(info["time"]["steps"]) == ["queries", "known", "pubchem", "library", "pieces", "lane4", "pieces_d", "rankers", "keys", "files"]
+    assert infer.on_cores(info["time"], 1) >= sum(info["time"]["steps"].values()) >= infer.on_cores(info["time"], 64) - 1e-9
+    timed = infer.run(kaggle["test"], pack4, tmp / "t_all" / "submission.csv", pubchem=pubchem, which="derived", procs=2, errors="raise",
+                      device="cpu", hours=5.0)                              # all the time it needs: nothing changes
+    assert timed["time"]["hours"] == 5.0 and timed["time"]["short"] == {} and timed["lane4"]["left"] == 0
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp / "t_all" / "zinfer_candidates.parquet"), pd.read_parquet(out.with_name("zinfer_candidates.parquet")))
+    assert (tmp / "t_all" / "submission.csv").read_bytes() == out.read_bytes()
+    assert any(x.startswith("ZINFER time:") and "every step had its time" in x for x in infer.lines(timed))
+    assert not any("TIME SHORT" in x for x in infer.lines(timed) + said)
+    none = infer.run(kaggle["test"], pack4, tmp / "t_none" / "submission.csv", pubchem=pubchem, which="derived", procs=2, errors="raise",
+                     device="cpu", hours=1e-9)                              # none: the list is the main list, and the log says what is missing
+    assert none["lane4"]["asked"] == 0 and none["time"]["short"] == {"lane 4": {"left": len(asked), "of": len(asked)}} and none["D_by"]
+    cut = pd.read_parquet(tmp / "t_none" / "zinfer_candidates.parquet")
+    assert set(cut["set"]) == {"K", "P"} and cut[table.DER].isna().all().all() and none["failed"] == [] and none["fallbacks"] == []
+    assert (tmp / "t_none" / "submission.csv").read_bytes() == (tmp / "main4" / "submission.csv").read_bytes()
+    assert any(x.startswith("ZINFER TIME SHORT") and f"lane 4: {len(asked)} of {len(asked)} queries not reached" in x for x in infer.lines(none))
+    ticks = {"n": 0.0}
+
+    def tick() -> float:                                                    # a clock that moves one second every time it is read
+        ticks["n"] += 1.0
+        return ticks["n"]
+
+    with pytest.MonkeyPatch.context() as patch:                             # room for three queries (three readings each)
+        patch.setattr(lane4, "time", type("clock", (), {"time": staticmethod(tick)}))
+        patch.setattr(infer.Clock, "room", lambda self: 10.0)
+        some = infer.run(kaggle["test"], pack4, tmp / "t_some" / "submission.csv", pubchem=pubchem, which="derived", procs=1, errors="raise",
+                         device="cpu", hours=5.0)
+    assert some["lane4"]["asked"] == 3 and some["lane4"]["left"] == len(asked) - 3 and some["lane4"]["queries"] == len(asked)
+    assert some["time"]["short"] == {"lane 4": {"left": len(asked) - 3, "of": len(asked)}}
+    part = pd.read_parquet(tmp / "t_some" / "zinfer_candidates.parquet")
+    with_d = set(part.loc[part["set"] == "D", "molecule_id"])
+    assert 1 <= len(with_d) <= 3
+    whole = got.drop(columns="mol")
+    for frame in (part, whole):
+        frame.sort_values(["molecule_id", "set", "key14"], inplace=True)
+    same = whole[(whole["set"] != "D") | whole["molecule_id"].isin(with_d)]
+    assert len(part) == len(same) and (part[["molecule_id", "set", "key14"]].to_numpy() == same[["molecule_id", "set", "key14"]].to_numpy()).all()
+    assert np.allclose(part["prob"].to_numpy(), same["prob"].to_numpy(), rtol=1e-6)      # the queries it asked: as with all the time; the others: main
+    lines_some = infer.lines(some)
+    assert any(x.startswith("ZINFER lane 4:") and f"{len(asked) - 3} more were not asked" in x for x in lines_some)
+    assert any(x.startswith("ZINFER TIME SHORT") for x in lines_some)

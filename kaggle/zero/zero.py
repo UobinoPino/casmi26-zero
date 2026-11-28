@@ -6,15 +6,21 @@ Attached through the kernel's metadata, which scripts/ship_zero.sh writes:
   casmi26-wheels    rdkit, built for this image's Python
   casmi26-zero      the pack of cluster/zero_pack.sh: the encoder, the two rankers, the known structures, the training
                     spectra the library compares with, and the lists the cluster made of the visible test
-  casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the main list only)
+  casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the lists main and derived only)
 LIST says which list is written: main (the gate over the known structures and PubChem), known (the known structures
-alone, by their ranker) or library (only the candidates with a reference spectrum, by its similarity). PACK is the
-pack's dataset. scripts/ship_zero.sh sets both.
+alone, by their ranker), library (only the candidates with a reference spectrum, by its similarity) or derived (main
+with the derivatives of known structures, lane 4, as a third set of the gate). PACK is the pack's dataset.
+scripts/ship_zero.sh sets both.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
 worth. No other pipeline stands behind this one. On the visible test the lists are compared with the ones the cluster
 made of the same file with the same pack: there they must be the same.
+
+Kaggle stops a notebook at nine hours and gives no score. The run is held to HOURS, counted from the kernel's first
+line: when that is short, the candidates' pieces and lane 4 are stopped where they are (casmi26.zero.infer says what
+is cut first), the molecules not reached are listed without that step, and the log says so (ZINFER TIME SHORT). On
+the visible test nothing may be cut: scripts/ship_zero.sh refuses a run that was.
 """
 
 import hashlib
@@ -23,11 +29,14 @@ import json
 import os
 import subprocess
 import sys
+import time
 from importlib.metadata import version
 from pathlib import Path
 
+T0 = time.time()
 LIST = "main"
 PACK = "casmi26-zero"
+HOURS = float(os.environ.get("ZERO_HOURS", 8.0))                            # (the variable: a rehearsal of a run that is short of time)
 INPUT = Path(os.environ.get("ZERO_INPUT", "/kaggle/input"))                 # (the two variables: a rehearsal off Kaggle)
 OUT = Path(os.environ.get("ZERO_OUT", "/kaggle/working")) / "submission.csv"
 
@@ -72,9 +81,9 @@ print(f"ZINFER pack {PACK} of {note.get('made')} (commit {note.get('commit') or 
       f"the cluster wrote", flush=True)
 
 pubchem = sorted(p for folder in under("casmi26-zero-db") for p in folder.rglob("pubchem_smiles*.parquet"))
-if LIST == "main":
+if LIST in ("main", "derived"):
     if not pubchem:
-        raise RuntimeError("no pubchem_smiles.parquet under casmi26-zero-db: the main list needs it")
+        raise RuntimeError(f"no pubchem_smiles.parquet under casmi26-zero-db: the list {LIST} needs it")
     rows, want = pq.ParquetFile(pubchem[0]).metadata.num_rows, (note.get("pubchem") or {}).get("rows")
     print(f"ZINFER PubChem table: {rows:,} structures, " + ("the bench's table" if rows == want else f"NOT the bench's table ({want})"),
           flush=True)
@@ -84,7 +93,8 @@ from casmi26.zero import infer  # noqa: E402
 
 test = data_dir() / "test.parquet"
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if os.getenv('KAGGLE_IS_COMPETITION_RERUN') else 'no'}", flush=True)
-info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=LIST, procs=os.cpu_count() or 4, errors="molecule")
+info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=LIST, procs=os.cpu_count() or 4, errors="molecule",
+                 hours=max(HOURS - (time.time() - T0) / 3600.0, 0.001))
 
 try:  # the submission is written: nothing below may stop a scoring run
     there = pack / f"rehearsal_{LIST}.csv"

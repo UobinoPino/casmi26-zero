@@ -2,12 +2,14 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
-#               are the two lists that say, on the board, how much of the test each lane holds. Each list has a kernel
-#               of its own: casmi26-zero, casmi26-zero-known, casmi26-zero-library.
+#               are the two lists that say, on the board, how much of the test each lane holds. derived is main with
+#               lane 4's derivatives as a third set (a pack made after Phase 1 ran with lane 4): next to main, it says
+#               what lane 4 is worth on the board. Each list has a kernel of its own: casmi26-zero, casmi26-zero-known,
+#               casmi26-zero-library, casmi26-zero-derived.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
 #   --no-wheel  the wheel on Kaggle is already this working tree's (a second list right after the first)
 #   --resume V  version V of the kernel is already running or done: wait for it, check it, submit it
@@ -16,15 +18,18 @@
 # casmi26-wheels. The account is the one of kaggle/code-dataset/dataset-metadata.json.
 #
 # A kernel is submitted only if its log shows: the code of the wheel built here (a fingerprint of every module), the
-# pack as the cluster wrote it, the PubChem table the bench ranked, the encoder's all copy, the list asked for, no
-# molecule that broke a step, no step that fell back, and the same lists the cluster made of the same file with the
-# same pack. The log (log.txt) and what the kernel wrote (submission.csv, zinfer.json, zinfer_candidates.parquet) land
-# in kout-zero[-known|-library]/ (not committed). The lines to read are printed at the end (ZINFER).
+# pack as the cluster wrote it, the PubChem table the bench ranked, the encoder's all copy (in a pack of several
+# encoders read as one, cluster/zero_ens.sh: every encoder named with its copy), the list asked for, no molecule that
+# broke a step, no step that fell back, no step cut short by the kernel's own limit of time (kaggle/zero/zero.py:
+# HOURS; a note says how long the run took and what a hidden file three times as large would take), and the same
+# lists the cluster made of the same file with the same pack. The
+# log (log.txt) and what the kernel wrote (submission.csv, zinfer.json, zinfer_candidates.parquet) land in
+# kout-zero[-known|-library]/ (not committed). The lines to read are printed at the end (ZINFER).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -37,7 +42,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
 done
 [[ $# == 1 && -n "$1" ]] || { echo "$usage"; exit 2; }
 MSG="$1"
-case "$LIST" in main|known|library) ;; *) echo "--list is main, known or library, not '$LIST'"; exit 2 ;; esac
+case "$LIST" in main|known|library|derived) ;; *) echo "--list is main, known, library or derived, not '$LIST'"; exit 2 ;; esac
+GATED=0; case "$LIST" in main|derived) GATED=1 ;; esac   # the lists that read the PubChem table
 [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || { echo "--resume takes the kernel's version, a number"; exit 2; }
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
@@ -66,7 +72,7 @@ from pathlib import Path
 
 wheel = zipfile.ZipFile(sys.argv[1])
 names = sorted(n for n in wheel.namelist() if n.startswith("casmi26/") and n.endswith(".py"))
-need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp")]
+need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp", "lane4", "derive", "ensemble")]
 need += [f"casmi26/{n}.py" for n in ("data", "spectra", "databases", "metric", "submission", "paths")]
 missing = [n for n in need if n not in names]
 if missing:
@@ -95,7 +101,7 @@ fi
 if [[ -z "$RESUME" ]]; then
   say "what the kernel attaches"
   need=("$PACK" casmi26-wheels)
-  if [[ "$LIST" == main ]]; then need+=(casmi26-zero-db); fi
+  if (( GATED )); then need+=(casmi26-zero-db); fi
   for d in "${need[@]}"; do
     status=$(uv run kaggle datasets status "$OWNER/$d" 2>&1 || true)
     if [[ "$status" != *ready* ]]; then
@@ -120,7 +126,7 @@ import sys
 
 folder, owner, kernel, pack, which, comp, image = sys.argv[1:8]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
-data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which == "main" else [])
+data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived") else [])
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": False, "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -199,8 +205,15 @@ expect() { if grep -qF -- "$2" "$TXT"; then echo "  ok    $1"; else echo "  FAIL
 refuse() { if grep -qF -- "$2" "$TXT"; then echo "  FAIL  $1 (found: $2)"; ok=1; else echo "  ok    $1"; fi; }
 expect "the code of the wheel built here" "ZINFER code $CODE "
 expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
-if [[ "$LIST" == main ]]; then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
-expect "the encoder's all copy" "encoder all copy"
+if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
+if [[ "$LIST" == derived ]]; then expect "the derivatives are in the list" ", D by its "; fi
+if grep -qF "ZINFER encoders: " "$TXT"; then   # a pack of several encoders read as one (cluster/zero_ens.sh): each is named with its copy
+  expect "the pack's encoders, read as one" " encoders read as one ("
+  folds="$(grep -m1 -F "ZINFER encoders: " "$TXT" | grep -oE "[A-Za-z0-9_]+ fold" | sed 's/ fold$//' | tr '\n' ' ' || true)"
+  [[ -z "$folds" ]] || echo "  note  fold copies in the pack, of ${folds% }: no all copy of them was trained (cluster/zero_all.sh trains it)"
+else
+  expect "the encoder's all copy" "encoder all copy"
+fi
 expect "the list asked for" "ZINFER list $LIST "
 expect "submission written" "ZINFER SUBMISSION written"
 expect "no molecule broke a step, no step fell back" "ZINFER molecules that broke a step: 0 | steps that fell back: 0"
@@ -209,8 +222,28 @@ refuse "the lists are the cluster's" "DIFFERENT"
 expect "the run reached its end" "ZINFER DONE list $LIST"
 refuse "no failed step" "FAILED"
 refuse "no fallback" "FALLBACK"
+refuse "every step had its time" "TIME SHORT"
 refuse "no error" "Traceback"
 [[ -s "$OUTDIR/submission.csv" ]] || { echo "  FAIL  no submission.csv among the kernel's output"; ok=1; }
+uv run python - "$OUTDIR/zinfer.json" <<'EOF' || true   # how long it took, against the time the kernel gives itself
+import json
+import sys
+
+def span(seconds):
+    return f"{seconds / 3600:.2f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min" if seconds >= 120 else f"{seconds:.0f} s"
+
+
+try:
+    info = json.load(open(sys.argv[1]))
+    took, limit = float(info["seconds"]), 3600.0 * float((info.get("time") or {}).get("hours") or 0.0)
+    if limit:
+        late = 3 * took > 0.85 * limit   # (casmi26.zero.infer keeps the last 15% for the steps it cannot cut)
+        print(f"  note  the run took {span(took)} for the {info['molecules']:,} molecules of the visible test; the kernel gives itself "
+              f"{span(limit)}. The scoring run reads a hidden file: one three times as large would take about {span(3 * took)}"
+              + (", and the kernel would then leave lane 4 and the pieces out for part of its molecules" if late else ""))
+except Exception:
+    pass
+EOF
 
 say "$KERNEL v$VER: what it did"
 show

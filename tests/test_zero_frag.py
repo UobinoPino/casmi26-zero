@@ -7,6 +7,8 @@ job gives one row per structure as written, the same on one core as on two; and 
 way on the bench and on a query file, where they are worth what the page says.
 """
 import json
+import multiprocessing
+import os
 import shutil
 
 import numpy as np
@@ -105,6 +107,18 @@ def test_the_structure_of_a_spectrum_explains_it_better_than_its_isomer():
     q = frag.query_codes([a, b], [spec, only])
     assert q.shape == (2, len(d1) + 1 + 2) and (q[0, : len(d1)] == 2).all() and q[0, len(d1)] == 1 and q[1, len(d1)] == 1
     assert frag.query_codes([a], []).shape == (1, 0)
+    # computed once per spectrum, they give the same columns (a peak's code does not depend on the peaks next to it)
+    got = frag.spectrum_codes([a, b], [spec, only, spec])
+    assert [g.shape for g in got] == [(2, len(d1) + 1), (2, 2), (2, len(d1) + 1)] and (frag.query_codes([a, b], [], got)[:, : q.shape[1]] == q).all()
+    assert np.array_equal(frag.columns([a, b], [spec, only, spec], got), both)
+    # the judge's score: the sum over the peaks of the value of the code; nothing for what cannot be read
+    values = np.random.default_rng(0).normal(size=(q.shape[1], frag.N_CODES)).astype(np.float32)
+    frs = [a, b, frag.pieces("not a structure")]
+    x = frag.judged(frs, frag.spectrum_codes(frs, [spec, only]), values)
+    assert x.dtype == np.float32 and np.isnan(x[2]) and np.allclose(x[:2], [sum(values[j, q[i, j]] for j in range(q.shape[1])) for i in range(2)], atol=1e-5)
+    assert np.isnan(frag.judged(frs, frag.spectrum_codes(frs, [spec, only]), None)).all() and np.isnan(frag.judged(frs, [], values)).all()
+    with pytest.raises(ValueError, match="peaks"):
+        frag.judged(frs, frag.spectrum_codes(frs, [spec]), values)
 
 
 @pytest.fixture(scope="module")
@@ -121,7 +135,7 @@ def chain(tmp_path_factory):
     return {"w": w, "tmp": tmp, "panel": panel}
 
 
-def test_the_bench_gets_one_row_per_structure_as_written(chain):
+def test_the_bench_gets_one_row_per_structure_as_written(chain, monkeypatch):
     w, tmp, panel = chain["w"], chain["tmp"], chain["panel"]
     info = frag.run(w["cache"], w["folds"], tmp / "bench", tmp / "frag2", procs=2)
     t = pd.read_parquet(tmp / "frag2" / "frag_rows.parquet")
@@ -153,12 +167,45 @@ def test_the_bench_gets_one_row_per_structure_as_written(chain):
     spectra = frag.spectra_of(data, data.query_rows({m: i for i, m in enumerate(data.mols["mol"])}[mol], frag.MAX_SPEC))
     again = frag.columns([frag.pieces(s) for s in g["smiles"]], spectra)
     assert np.allclose(again, g[list(frag.COLUMNS)].to_numpy(), equal_nan=True)
+    # a molecule that breaks loses its own values and is counted; when many break, the job fails instead of going on
+    real, calls = frag.columns, {"n": 0}
+
+    def broken(frs, spectra, got=None):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise ZeroDivisionError("no pieces today")
+        return real(frs, spectra, got)
+
+    monkeypatch.setattr(frag, "columns", broken)
+    hurt = frag.run(w["cache"], w["folds"], tmp / "bench", tmp / "frag3", procs=1)
+    lost = pd.read_parquet(tmp / "frag3" / "frag_rows.parquet")
+    bad = lost["mol"] == sorted(set(t["mol"]))[2]
+    assert hurt["broken"] == 1 and "no pieces today" in hurt["broken_first"][0] and lost.loc[bad, list(frag.COLUMNS)].isna().all().all()
+    assert lost.loc[bad, "cand_mass"].isna().all() and any(line.startswith("ZFRAG warning") for line in frag.lines(hurt))
+    pd.testing.assert_frame_equal(lost[~bad].reset_index(drop=True), t[~bad.to_numpy()].reset_index(drop=True))
+    monkeypatch.setattr(frag, "columns", lambda *a, **k: 1 / 0)
+    with pytest.raises(RuntimeError, match="molecules broke"):
+        frag.run(w["cache"], w["folds"], tmp / "bench", tmp / "frag4", procs=1)
 
 
 # ---- from the bench to a query file ---------------------------------------------------------------------
+_PHASE: dict = {}
+
+
+def build_phase(tmp_path_factory) -> dict:
+    """A world of fragment spectra, a small encoder, the lanes, Phase 1 with the fragments' columns, the pack, a query
+    file. Built once per run: the judge's tests (test_zero_judge) go on from it."""
+    if not _PHASE:
+        _PHASE.update(_build_phase(tmp_path_factory))
+    return _PHASE
+
+
 @pytest.fixture(scope="module")
 def phase(tmp_path_factory):
-    """A world of fragment spectra, a small encoder, the lanes, Phase 1 with the fragments' columns, the pack, a query file."""
+    return build_phase(tmp_path_factory)
+
+
+def _build_phase(tmp_path_factory) -> dict:
     pytest.importorskip("lightgbm")
     pytest.importorskip("torch")
     from casmi26.zero import encoder, libev, rank, table
@@ -199,7 +246,7 @@ def phase(tmp_path_factory):
             rows += file_row[q].tolist()
             ids += [m] * len(q)
     test = query_file(tmp / "test.parquet", w["data"] / "train.parquet", np.array(rows), ids)
-    return {"w": w, "tmp": tmp, "pack": pack, "table": t, "rank": res, "asked": asked, "test": test}
+    return {"w": w, "tmp": tmp, "pack": pack, "table": t, "rank": res, "asked": asked, "test": test, "enc": enc}
 
 
 def test_the_rankers_read_the_fragments_and_say_what_they_are_worth(phase):
@@ -257,11 +304,11 @@ def test_a_query_file_gets_the_fragments_of_the_bench(phase, monkeypatch):
     real = infer.zfrag.columns
     calls = {"n": 0}
 
-    def broken(frs, spectra):
+    def broken(frs, spectra, got=None):
         calls["n"] += 1
         if calls["n"] == 2:
             raise ValueError("no pieces today")
-        return real(frs, spectra)
+        return real(frs, spectra, got)
 
     monkeypatch.setattr(infer.zfrag, "columns", broken)
     again = infer.run(phase["test"], phase["pack"], phase["tmp"] / "one" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, device="cpu")
@@ -285,3 +332,84 @@ def test_a_query_file_gets_the_fragments_of_the_bench(phase, monkeypatch):
     plain = infer.run(phase["test"], old, phase["tmp"] / "old" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, errors="stage", device="cpu")
     assert "fragments" not in plain and "frag_pars" not in pd.read_parquet(phase["tmp"] / "old" / "zinfer_candidates.parquet").columns
     assert plain["fallbacks"] == ["the K ranker", "the P ranker"]          # those rankers were trained with the pieces: said, not hidden
+
+
+def test_a_run_short_of_time_leaves_out_the_pieces_it_did_not_reach(phase):
+    from casmi26.zero import infer
+
+    tmp, kw = phase["tmp"], dict(pubchem=phase["w"]["pubchem"], errors="raise", device="cpu")
+    for procs in (1, 2):                                                    # all the time it needs: nothing changes, on one core or two
+        free = infer.run(phase["test"], phase["pack"], tmp / f"free{procs}" / "submission.csv", procs=procs, **kw)
+        timed = infer.run(phase["test"], phase["pack"], tmp / f"timed{procs}" / "submission.csv", procs=procs, hours=4.0, **kw)
+        assert free["time"]["hours"] is None and timed["time"]["hours"] == 4.0 and free["time"]["short"] == timed["time"]["short"] == {}
+        pd.testing.assert_frame_equal(pd.read_parquet(tmp / f"timed{procs}" / "zinfer_candidates.parquet"),
+                                      pd.read_parquet(tmp / f"free{procs}" / "zinfer_candidates.parquet"))
+        assert (tmp / f"timed{procs}" / "submission.csv").read_bytes() == (tmp / f"free{procs}" / "submission.csv").read_bytes()
+        assert list(timed["time"]["steps"]) == ["queries", "known", "pubchem", "library", "pieces", "rankers", "keys", "files"]
+    ref = pd.read_parquet(tmp / "free1" / "zinfer_candidates.parquet")
+    n = ref["molecule_id"].nunique()
+
+    none = infer.run(phase["test"], phase["pack"], tmp / "t_none" / "submission.csv", procs=2, hours=1e-9, **kw)     # no time: no pieces
+    assert none["time"]["short"] == {"the pieces of K and P": {"left": n, "of": n}} and none["fragments"]["with_value"] == 0.0
+    cut = pd.read_parquet(tmp / "t_none" / "zinfer_candidates.parquet")
+    assert len(cut) == len(ref) and cut["frag_pars"].isna().all() and cut["cand_mass"].isna().all() and none["failed"] == []
+    assert pd.read_csv(tmp / "t_none" / "submission.csv")["molecule_id"].tolist() == phase["asked"]                   # every list is written all the same
+    assert any(x.startswith("ZINFER TIME SHORT") and f"the pieces of K and P: {n} of {n} queries not reached" in x for x in infer.lines(none))
+
+    ticks = {"n": 0.0}
+
+    def tick() -> float:                                                    # a clock that moves one second every time it is read
+        ticks["n"] += 1.0
+        return ticks["n"]
+
+    with pytest.MonkeyPatch.context() as patch:                             # room for three molecules (the clock is read once before each)
+        patch.setattr(infer, "time", type("clock", (), {"time": staticmethod(tick)}))
+        patch.setattr(infer.Clock, "room", lambda self: 3.5)
+        some = infer.run(phase["test"], phase["pack"], tmp / "t_some" / "submission.csv", procs=1, hours=4.0, **kw)
+    assert some["time"]["short"] == {"the pieces of K and P": {"left": n - 3, "of": n}}
+    part = pd.read_parquet(tmp / "t_some" / "zinfer_candidates.parquet")
+    reached = part.groupby("molecule_id")["cand_mass"].apply(lambda x: x.notna().any())
+    assert int(reached.sum()) == 3 and len(part) == len(ref)
+    by = ["molecule_id", "set", "key14"]
+    a = part[part["molecule_id"].isin(reached[reached].index)].sort_values(by).reset_index(drop=True)
+    b = ref[ref["molecule_id"].isin(reached[reached].index)].sort_values(by).reset_index(drop=True)
+    for c in ("frag_pars", "frag_one", "frag_cut", "frag_z", "cand_mass", "mass_ppm"):
+        assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c    # the molecules reached: as with all the time
+    assert part.loc[~part["molecule_id"].isin(reached[reached].index), "frag_pars"].isna().all()
+
+
+_REAL: dict = {}
+
+
+def _dies_on_one(job):
+    """casmi26.zero.infer._frag_one in a worker the system kills on one molecule (as it kills one that asks for too much memory)."""
+    if job[0] == _REAL["victim"] and multiprocessing.current_process().name != "MainProcess":
+        os._exit(1)
+    return _REAL["frag_one"](job)
+
+
+def test_a_worker_that_dies_does_not_hold_a_run_that_has_a_time_limit(phase, monkeypatch, capsys):
+    from casmi26.zero import infer
+
+    tmp, kw = phase["tmp"], dict(pubchem=phase["w"]["pubchem"], errors="raise", device="cpu")
+    ref = pd.read_parquet(tmp / "main" / "zinfer_candidates.parquet") if (tmp / "main" / "zinfer_candidates.parquet").exists() else None
+    if ref is None:
+        infer.run(phase["test"], phase["pack"], tmp / "main" / "submission.csv", procs=2, **kw)
+        ref = pd.read_parquet(tmp / "main" / "zinfer_candidates.parquet")
+    n = ref["molecule_id"].nunique()
+    _REAL.update(frag_one=infer._frag_one, victim=2)
+    monkeypatch.setattr(infer, "_frag_one", _dies_on_one)
+    monkeypatch.setattr(infer, "STALL", 12.0)
+    info = infer.run(phase["test"], phase["pack"], tmp / "dead" / "submission.csv", procs=2, hours=4.0, **kw)       # it ends, and says so
+    assert info["time"]["short"] == {"the pieces of K and P": {"left": 1, "of": n}} and info["failed"] == [] and info["fallbacks"] == []
+    said = capsys.readouterr().out
+    assert "the pieces STALLED: no answer for " in said and " s, 1 molecules are left out" in said
+    got = pd.read_parquet(tmp / "dead" / "zinfer_candidates.parquet")
+    lost = got["mol"] == 2
+    assert lost.any() and got.loc[lost, "cand_mass"].isna().all() and len(got) == len(ref)
+    by = ["molecule_id", "set", "key14"]
+    a, b = got[~lost].sort_values(by).reset_index(drop=True), ref[ref["mol"] != 2].sort_values(by).reset_index(drop=True)
+    for c in ("frag_pars", "frag_one", "frag_cut", "frag_z", "cand_mass"):
+        assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c                                # the others: as ever
+    assert pd.read_csv(tmp / "dead" / "submission.csv")["molecule_id"].tolist() == phase["asked"]
+    assert any(x.startswith("ZINFER TIME SHORT") for x in infer.lines(info))

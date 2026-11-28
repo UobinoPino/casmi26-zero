@@ -2,7 +2,9 @@
 
 What must hold: a molecule finds its own spectra only in world A and never the library that plays the query; no column
 tells where a candidate comes from; the listwise loss gives honest probabilities; the harness scores chance on noise;
-and with a mediocre encoder the library puts the answer first where the library holds it.
+and with a mediocre encoder the library puts the answer first where the library holds it. With lane 4, the derivatives
+are a third set that leaves the other two as they were, wins only in the world without a database answer and costs
+nothing it is not charged for.
 """
 import json
 
@@ -13,7 +15,7 @@ import pytest
 pytest.importorskip("rdkit")
 pytest.importorskip("lightgbm")
 
-from casmi26.zero import bench, encdata, lanes, libev, rank, table
+from casmi26.zero import bench, encdata, lane4, lanes, libev, rank, table
 from casmi26.zero import fp as zfp
 from casmi26.zero.encoder import Data
 import test_zero_encoder
@@ -200,3 +202,84 @@ def test_rankers_and_gate_out_of_fold(chain):
     assert (lists.groupby(["mol", "world"])["final"].apply(lambda s: s.is_monotonic_decreasing)).all()
     oof = pd.read_parquet(out / "oof.parquet")
     assert len(oof) == len(chain["table"]) and set(oof["set"]) == {"K", "P"}
+
+    # ---- what a gate that read the sets could add: never less than the list, and only where the answer is in a set
+    head, pres = res["headroom"]["oracle"], res["headroom"]["presence"]
+    assert set(head) == {"K and P"} and set(pres) == {"K", "P"} and "headroom" in saved and not any("headroom" in name for name in v)
+    for role in ("every", "gold"):
+        c = head["K and P"][role]
+        assert all(x >= -1e-9 for x in c["worlds"].values()) and c["worlds"]["D"] == 0 and c["board"] >= 0
+    assert head["K and P"]["every"]["worlds"]["C"] > 0                       # PubChem's answers stand behind known structures
+    assert 0.5 < pres["K"]["ranker"] <= 1 and 0.5 < pres["K"]["library"] <= 1 and all(0 <= x <= 1 for x in pres["P"].values())
+    k = rank.Sets(chain["table"], "K")
+    assert rank.tells(k, k.has.astype(float)[np.repeat(np.arange(len(k.sizes)), k.sizes)], ("A", "B"), ("C",)) == 1.0
+    assert rank.tells(k, np.zeros(len(k.t)), ("A", "B"), ("C",)) == 0.5 and rank.tells(k, np.zeros(len(k.t)), ("E",), ("C",)) is None
+    one = rank.gated([(k, np.zeros(len(k.t)), 1.0)], {"K": 0.49})
+    per = rank.gated([(k, np.zeros(len(k.t)), 1.0)], {"K": np.full(len(k.sizes), 0.49)})
+    pd.testing.assert_frame_equal(one, per)                                  # one prior per set: the same gate
+    some = rank.gated([(k, np.zeros(len(k.t)), 1.0)], {"K": k.has.astype(float)})
+    assert 0 < len(some) < len(one) and set(zip(some["mol"], some["world"])) == set(zip(k.t["mol"].to_numpy()[k.starts[k.has]], k.world[k.has]))
+
+
+def test_the_derivatives_are_a_third_set_with_a_ranker_of_their_own(chain):
+    w, tmp, base = chain["w"], chain["tmp"], chain["table"]
+    n = 100
+    lane4.run(w["folds"], tmp / "panel_pred_fold.npz", tmp / "lane4", coconut=w["coconut"], worlds=("B", "C", "D"), choices=("mix",), procs=2,
+              limit=n)
+    t = table.build(w["folds"], tmp / "bench", tmp / "rank", chain["cache"], tmp / "rank4", lane4=tmp / "lane4")
+    info, d = t.attrs["info"], (t["set"] == "D").to_numpy()
+    same = ["mol", "world", "set", "key14", "smiles", *table.FEATURES["K"]]
+    pd.testing.assert_frame_equal(t.loc[~d, same].reset_index(drop=True), base[same])               # K and P are what they were without it
+    assert set(t["set"]) == {"K", "P", "D"} and not t.duplicated(["mol", "world", "key14"]).any()    # D leaves out what K and P hold
+    assert t.loc[d, table.DER].notna().all().all() and t.loc[~d, table.DER].isna().all().all() and "d_steps" not in base
+    assert t.loc[d, table.LIB].isna().all().all() and (t.loc[d, "lane"] == 4).all() and t.loc[d, "mol"].nunique() <= n
+    assert set(t.loc[d, "d_steps"]) <= {1.0, 2.0} and (t.loc[d, "d_votes"] >= np.log(2) - 1e-6).all() and (t.loc[d, "d_prank"] >= 0).all()
+    assert np.allclose(t.loc[d, "d_gain"], t.loc[d, "fp"] - t.loc[d, "d_pscore"], atol=1e-4)        # this encoder has the fingerprint score only
+    held = {name: v["hold_the_answer"] for name, v in info["sets"].items()}
+    assert held["DD"] > 5 and held["BD"] == held["CD"] == held.get("AD", 0) == 0 and held["CP"] == len(chain["panel"])
+    made = info["lane4"]
+    assert made["molecules"] == n and made["choice"] == "mix" and made["worlds_missing"] == [] and made["order"] == "fp"
+    assert any("lane 4: 100 of" in line for line in table.lines(info)) and all(line.startswith("ZTABLE") for line in table.lines(info))
+    assert table.features("D", t.columns) == table.FEATURES["D"] and table.monotone(table.DER) == [-1, 1, -1, 0, 0, 0]
+    assert not set(table.FEATURES["D"]) & ({"lane", "set", "parent", "path", "p_rank"} | set(table.LIB))
+    cols = table.derived_columns([1, 2], [1, 3], [1, 4], [2.0, 1.0], [3.0, 0.5], ["methyl", "hydroxy>+hexose"])
+    assert cols["d_steps"].tolist() == [1, 2] and cols["d_votes"].tolist() == pytest.approx([np.log(2), np.log(4)])
+    assert cols["d_prank"].tolist() == pytest.approx([0, np.log(4)]) and cols["d_gain"].tolist() == [1.0, -0.5] and cols["d_like"].tolist() == [0, 3]
+    rows = pd.DataFrame({"mol": ["a", "a", "a", "b"], "key14": ["k1", "k1", "k2", "k1"], "v": [1, 2, 3, 4]})
+    left = table.derived_set(rows, pd.DataFrame({"mol": ["a", "b"], "key14": ["k2", "k9"]}), ["mol", "key14"])
+    assert left["v"].tolist() == [1, 4]                                                             # one per key, what the others hold left out
+
+    out = tmp / "rank4"
+    res = rank.run(out, w["folds"], tmp / "bench", out, procs=2, rounds=40)
+    v = res["variants"]
+    assert {"lane 4 by the encoder", "lane 4 by its ranker", "lane 4, measured prior", "ranker K and P", "control (noise columns)"} <= set(v)
+    mrr = lambda name, world_, role="every": v[name]["worlds"][world_][role]["mrr"]   # noqa: E731
+    assert mrr("ranker K and P", "D") == mrr("encoder + gate", "D") == 0 < mrr("lane 4 by the encoder", "D") and mrr("lane 4 by its ranker", "D") > 0
+    assert all(k == 0 for leak in res["leaks"].values() for k in leak.values()) and "lane 4 by its ranker" in res["leaks"]
+    before = tmp / "rank" / "rank.json"
+    if before.exists():                                       # the lists without the derivatives score what they scored without the lane
+        old = json.loads(before.read_text())["variants"]
+        assert all(abs(v[name]["board"]["every"] - old[name]["board"]["every"]) < 0.01 for name in ("ranker K and P", "encoder + gate"))
+    l4, share = res["lane4"], held["DD"] / n
+    assert l4["prior"]["derivatives_hold_the_answer"] == {"D": pytest.approx(share, abs=1e-4)} and l4["by"] in ("ranker", "encoder")
+    assert l4["prior"]["D_measured"] == pytest.approx(bench.QUOTA["D"] * share) and l4["prior"]["D"] == pytest.approx(rank.DISCOUNT * bench.QUOTA["D"] * share)
+    for name in ("lane 4 by its ranker", "lane 4, measured prior"):
+        c = l4["changes"][name]["every"]
+        assert c["worlds"]["D"] > 0 and all(c["worlds"][x] <= 1e-9 for x in "ABC")                  # it wins where no database has the answer
+        assert c["board"] == pytest.approx(sum(bench.QUOTA[x] * y for x, y in c["worlds"].items()), abs=2e-4) and c["board_calibrated"] < c["board"]
+    saved = json.loads((out / "rank.json").read_text())
+    kag = saved["kaggle"]
+    assert kag["D"]["by"] == l4["by"] and kag["priors"]["D"] == pytest.approx(l4["prior"]["D"]) and kag["priors"]["K"] == pytest.approx(0.49)
+    assert kag["lane4"] == {"choice": "mix", "share": {"1": 14, "3": 6, "2": 10}, "top": 300, "per_parent": 300, "ppm": 10.0, "order": "fp"}
+    assert saved["features"]["D"] == table.FEATURES["D"] and saved["features"]["K"] == table.FEATURES["K"]
+    import lightgbm as lgb
+
+    assert lgb.Booster(model_file=str(out / "rank_D.txt")).feature_name() == table.FEATURES["D"]
+    lists = pd.read_parquet(out / "lists_rank4.parquet")
+    assert lists["lanes"].astype(str).str.contains("4").any() and not pd.read_parquet(out / "lists_rank.parquet")["lanes"].astype(str).str.contains("4").any()
+    oof = pd.read_parquet(out / "oof.parquet")
+    assert len(oof) == len(t) and set(oof["set"]) == {"K", "P", "D"}
+    head, pres = res["headroom"]["oracle"], res["headroom"]["presence"]     # the derivatives too behind a gate that knows
+    assert set(head) == {"K and P", "K, P and D"} and set(pres) == {"K", "P", "D"}
+    c = head["K, P and D"]["every"]
+    assert c["worlds"]["D"] > 0 and all(x >= -1e-9 for x in c["worlds"].values()) and all(0 <= x <= 1 for x in pres["D"].values())

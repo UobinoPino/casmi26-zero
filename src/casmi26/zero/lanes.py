@@ -60,18 +60,31 @@ def fp_scores(fps: np.ndarray, z: np.ndarray) -> np.ndarray:
 
 class Tower:
     """The encoder's molecule tower (fingerprint -> embedding of unit length) on packed fingerprints, with the scales
-    the encoder learnt for its two scores. The first layer is a sum over the bits that are on."""
+    the encoder learnt for its two scores. The first layer is a sum over the bits that are on. A checkpoint that
+    holds several encoders (casmi26.zero.ensemble) gives their towers side by side, each weighted so that the scores
+    of the whole are the mean of the members' scores: still one embedding of unit length and two scales."""
 
-    def __init__(self, ckpt, device: str | None = None):
+    def __init__(self, ckpt, device: str | None = None, state: dict | None = None):
         import torch
 
         from casmi26.zero.encoder import Config, build_model
 
-        state = torch.load(ckpt, map_location="cpu", weights_only=False)
-        model = build_model(Config(**state["cfg"]))
-        model.load_state_dict(state["model"])
+        if state is None:
+            state = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.torch = torch
         self.dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.members: list = []
+        if "ensemble" in state:
+            from casmi26.zero import ensemble
+
+            self.members = [Tower(None, device, one) for one in ensemble.leaves(state)]
+            mix = ensemble.mix([t.scale_fp for t in self.members], [t.scale_emb for t in self.members])
+            self.scale_fp, self.scale_emb, self.share = mix["a"], mix["b"], mix["we"]
+            self.size = int(sum(t.size for t in self.members))
+            self.step = int(max(t.step for t in self.members))
+            return
+        model = build_model(Config(**state["cfg"]))
+        model.load_state_dict(state["model"])
         mol = model.mol.to(self.dev).eval()
         self.weight = mol[0].weight.detach().t().contiguous()            # [bits, hidden]
         self.bias = mol[0].bias.detach()
@@ -82,6 +95,13 @@ class Tower:
         self.step = int(state.get("step", 0))
 
     def __call__(self, fps: np.ndarray, block: int = 16384) -> np.ndarray:
+        if self.members:
+            out = np.zeros((len(fps), self.size), np.float32)
+            at = 0
+            for share, tower in zip(self.share, self.members):
+                out[:, at : at + tower.size] = share * tower(fps, block)
+                at += tower.size
+            return out
         torch, F = self.torch, self.torch.nn.functional
         out = np.zeros((len(fps), self.size), np.float32)
         with torch.no_grad():
@@ -220,7 +240,8 @@ def run(folds, pred, out, coconut=None, pubchem=None, ckpt=None, worlds=("B", "C
     if ckpt and Path(ckpt).exists():
         try:
             tower = Tower(ckpt, device)
-            _log(f"molecule tower of {ckpt} (step {tower.step:,}) on {tower.dev}: scales fp {tower.scale_fp:.3g}, emb {tower.scale_emb:.3g}", start)
+            _log(f"molecule tower of {ckpt} (step {tower.step:,}) on {tower.dev}: scales fp {tower.scale_fp:.3g}, emb {tower.scale_emb:.3g}"
+                 + (f"; {len(tower.members)} encoders read as one" if tower.members else ""), start)
         except Exception as err:  # noqa: BLE001  no torch on this node, or a checkpoint it cannot read: fp still measures
             _log(f"the molecule tower of {ckpt} could not be loaded ({type(err).__name__}: {err}): the fingerprint score only", start)
     if tower is None and order != "fp":

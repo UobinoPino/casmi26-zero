@@ -17,11 +17,24 @@ Checks   the same harness run on columns replaced by noise must score what a ran
          `chance`); the encoder's own order goes through the same gate, so a gain is the ranker's, not the gate's.
 Columns  the rankers read the table's base columns and every optional group the table holds (casmi26.zero.table.OPTIONAL:
          the fragments' evidence); each group is also left out once (`ranker without NAME`), so its worth is on the page.
+Lane 4   when the table holds the set D (the derivatives of known structures, casmi26.zero.lane4), a third ranker
+         trains on world D, where the answer is in no database, and the same gate takes the set with
+             P(D) = DISCOUNT x (the share of world D x how often the derivatives hold the answer there, and E's alike).
+         The variants above stay as they are, K and P alone; the ones with the derivatives come after them, with what
+         they change in every world: a derivative can only win where the databases have nothing, and costs a place
+         wherever they have the answer. DISCOUNT is September's lesson: the bench's world D is made of molecules
+         whose relatives are known, and a generator that reached 68% of them reached none on the board.
+Headroom the gate's priors are constants: they do not read whether a set looks as if it held the answer. Two lines say
+         what such a reading could add, before anyone builds it: the same rankers through a gate that knows which set
+         holds the answer (the most any reading can give, by world), and how well the best score of a set alone
+         tells whether the set holds the answer (ZRANK headroom, ZRANK presence). They are no variant: no list of
+         theirs can be written.
 
     python -m casmi26.zero.rank --table TABLE --folds SPLIT --lanes BENCH --out OUT [--procs 28]
 Writes OUT/rank.json (every variant by world and role, rounds, temperatures, priors, columns by gain), rank_K.txt and
-rank_P.txt (the models for Kaggle), lists_rank.parquet (the lists of the main variant), oof.parquet (every candidate's
-out-of-fold score). The log ends with the lines to read (ZRANK).
+rank_P.txt (the models for Kaggle; rank_D.txt with lane 4), lists_rank.parquet (the lists of the main variant;
+lists_rank4.parquet the ones with lane 4), oof.parquet (every candidate's out-of-fold score). The log ends with the
+lines to read (ZRANK).
 """
 
 from __future__ import annotations
@@ -41,7 +54,9 @@ PARAMS = {"learning_rate": 0.05, "num_leaves": 15, "min_data_in_leaf": 30, "feat
           "force_row_wise": True, "monotone_constraints_method": "intermediate"}
 ROUNDS, PATIENCE = 800, 50
 ROLE_WEIGHT = {"gold": 3.0, "silver": 1.0, "bronze": 0.5}     # per molecule: the nearer to the test, the more it counts
-TRAIN_WORLDS = {"K": ("A", "B"), "P": ("C",)}
+TRAIN_WORLDS = {"K": ("A", "B"), "P": ("C",), "D": ("D", "E")}
+NOWHERE = ("D", "E")                                          # the worlds whose answer no database holds: lane 4's
+DISCOUNT, COST = 0.34, 1.95                                   # September on the board: a gain there was 0.34 of the bench's, a cost 1.95
 SHORT = 50                                                    # candidates per list whose metric key is computed
 CONTROL_DRAWS = 3
 FOLDS = 5
@@ -169,6 +184,28 @@ def gate_priors(sets_p: Sets, eligible_c: set) -> dict:
     return {"K": bench.QUOTA["A"] + bench.QUOTA["B"], "P": bench.QUOTA["C"] * held, "pubchem_set_holds_the_answer": round(held, 4)}
 
 
+def derived_prior(sets_d: Sets, molecules: int) -> dict:
+    """P(the answer is in the set D): for each world without a database answer, its share of the board times how often
+    the derivatives hold the answer there (over the `molecules` lane 4 ran on), times DISCOUNT."""
+    held = {}
+    for w in NOWHERE:
+        sel = sets_d.world == w
+        if sel.any():
+            held[w] = float(sets_d.has[sel].sum() / max(molecules, 1))
+    measured = float(sum(bench.QUOTA[w] * v for w, v in held.items()))
+    return {"D": DISCOUNT * measured, "D_measured": measured, "derivatives_hold_the_answer": {w: round(v, 4) for w, v in held.items()}}
+
+
+def change(new: dict, old: dict, role: str = "every") -> dict:
+    """What a variant changes against another, by world and on the board: as the bench measures it, and as September
+    says the board pays it (a gain DISCOUNT of the bench's, a cost COST times)."""
+    by = {w: round(new["worlds"][w][role]["mrr"] - old["worlds"][w][role]["mrr"], 4) for w in new["worlds"]
+          if role in new["worlds"][w] and role in old["worlds"].get(w, {})}
+    raw = sum(bench.QUOTA[w] * v for w, v in by.items())
+    cal = sum(bench.QUOTA[w] * v * (DISCOUNT if v > 0 else COST) for w, v in by.items())
+    return {"worlds": by, "board": round(raw, 4), "board_calibrated": round(cal, 4)}
+
+
 def shortlist(parts: list) -> pd.DataFrame:
     """parts: (Sets, the value a candidate is listed by; NaN leaves it out) -> the first SHORT candidates of every list."""
     frames = []
@@ -184,13 +221,35 @@ def shortlist(parts: list) -> pd.DataFrame:
 
 def gated(parts: list, priors: dict) -> pd.DataFrame:
     """parts: (Sets, scores, temperature) per kind -> the candidates by log P(candidate) = log prior of the set + log
-    softmax inside it."""
+    softmax inside it. A prior is one number for a kind of set or, for a gate that reads the sets, one per set (in the
+    sets' order; a set with none is left out)."""
     out = []
     for sets, score, temp in parts:
-        if len(sets.t) and priors.get(sets.kind, 0) > 0:
+        prior = priors.get(sets.kind, 0)
+        if not len(sets.t):
+            continue
+        if np.ndim(prior):
+            p = softmax(np.asarray(score, np.float64) / temp, sets.starts, sets.sizes)
+            with np.errstate(divide="ignore"):
+                out.append((sets, np.log(np.repeat(np.asarray(prior, np.float64), sets.sizes)) + np.log(np.maximum(p, 1e-300))))
+        elif prior > 0:
             p = softmax(np.asarray(score, np.float64) / temp, sets.starts, sets.sizes)
             out.append((sets, np.log(priors[sets.kind]) + np.log(np.maximum(p, 1e-300))))
     return shortlist(out)
+
+
+def tells(sets: Sets, score, yes, no) -> float | None:
+    """How well the best score of a set alone tells whether the set holds the answer: the chance that a set of the
+    worlds `yes` that holds it has a higher best score than a set of the worlds `no` that does not (0.5: it tells
+    nothing; None: the table has no such sets)."""
+    if not len(sets.starts):
+        return None
+    top = np.maximum.reduceat(np.asarray(score, np.float64), sets.starts)
+    a, b = top[sets.has & np.isin(sets.world, yes)], top[~sets.has & np.isin(sets.world, no)]
+    if not len(a) or not len(b):
+        return None
+    r = pd.Series(np.r_[a, b]).rank().to_numpy()
+    return round(float((r[: len(a)].sum() - len(a) * (len(a) + 1) / 2) / (len(a) * len(b))), 4)
 
 
 def stacked(parts: list) -> pd.DataFrame:
@@ -255,11 +314,22 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
     out.mkdir(parents=True, exist_ok=True)
     t = pd.read_parquet(Path(table_dir) / "table.parquet")
     k, p = Sets(t, "K"), Sets(t, "P")
+    d = Sets(t, "D") if (t["set"] == "D").any() else None               # the table was built with lane 4
     judge = Judge(folds, lanes, t, procs)
     priors = gate_priors(p, judge.in_pubchem)
     _log(f"table: {len(t):,} rows; K trains on {int(k.use.sum()):,} sets (" + ", ".join(f"{w} {int((k.use & (k.world == w)).sum()):,}"
          for w in TRAIN_WORLDS["K"]) + f"), P on {int(p.use.sum()):,} (C); gate priors K {priors['K']:.3f}, P {priors['P']:.3f} "
          f"(the PubChem set holds the answer of {priors['pubchem_set_holds_the_answer']:.1%} of world C)", start)
+    made, prior_d = {}, {}
+    if d is not None:
+        path = Path(table_dir) / "table.json"
+        made = (json.loads(path.read_text()).get("lane4") or {}) if path.exists() else {}
+        ran = int(made.get("molecules") or 0) or int(pd.unique(d.t["mol"]).size)
+        prior_d = derived_prior(d, ran)
+        _log(f"lane 4: D trains on {int(d.use.sum()):,} sets (" + ", ".join(f"{w} {int((d.use & (d.world == w)).sum()):,}" for w in NOWHERE)
+             + f"); the derivatives hold the answer of " + ", ".join(f"{v:.1%} of world {w}" for w, v in
+                                                                       prior_d["derivatives_hold_the_answer"].items())
+             + f" ({ran:,} molecules); gate prior D {prior_d['D']:.4f} ({DISCOUNT} of the {prior_d['D_measured']:.4f} measured)", start)
     rng = np.random.default_rng(seed)
     res = {"variants": {}, "priors": priors, "rounds": {}, "temperature": {}, "nll": {}}
     scores: dict = {}
@@ -278,7 +348,7 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         return temp
 
     print("ZRANK MRR@25 out of fold by role and world, then what the list would score on the board if the worlds' shares are right "
-          "(D and E count 0)", flush=True)
+          + ("(D and E count 0)" if d is None else "(E counts 0, D what lane 4 reaches on the bench)"), flush=True)
     # ---- the encoder's own order through the same gate: what the gate alone gives
     base = "logit" if np.isfinite(t["logit"]).any() else "fp"
     enc = {s.kind: np.nan_to_num(s.t[base].to_numpy(np.float64), nan=-50.0) for s in (k, p)}
@@ -315,6 +385,44 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
     measure("ranker, K only", shortlist([(k, s_k)]))
     measure("library only", shortlist([(k, k.t["lib_best"].to_numpy(np.float64))]))    # the candidates with a reference, by similarity
 
+    # ---- lane 4: the same list with the derivatives as a third set
+    best_d, d_by, feats_d, with_d, changes = None, None, [], None, {}
+    if d is not None:
+        feats_d = table.features("D", t.columns)
+        enc["D"] = np.nan_to_num(d.t[base].to_numpy(np.float64), nan=-50.0)
+        t_enc["D"] = tempered(d, enc["D"], "encoder_D")
+        s_d, t_d = ranker(d, feats_d, "D")
+        _log(f"D ranker: rounds {res['rounds']['D']}, temperature {t_d:.2f}", start)
+        d_by = "ranker" if d.use.any() and (res["nll"]["D"] or np.inf) < (res["nll"]["encoder_D"] or np.inf) else "encoder"
+        best_d = (d, s_d, t_d) if d_by == "ranker" else (d, enc["D"], t_enc["D"])
+        both = {**priors, "D": prior_d["D"]}
+        got = {"lane 4 by the encoder": measure("lane 4 by the encoder", gated([(k, s_k, t_k), best_p, (d, enc["D"], t_enc["D"])], both)),
+               "lane 4 by its ranker": measure("lane 4 by its ranker", gated([(k, s_k, t_k), best_p, (d, s_d, t_d)], both)),
+               "lane 4, measured prior": measure("lane 4, measured prior", gated([(k, s_k, t_k), best_p, best_d],
+                                                                                         {**priors, "D": prior_d["D_measured"]}))}
+        with_d = got[f"lane 4 by {'its ranker' if d_by == 'ranker' else 'the encoder'}"]
+        changes = {name: {role: change(r, main, role) for role in ("every", "gold")} for name, r in got.items()}
+
+    # ---- what a gate that read the sets could add: the same rankers, a gate that knows which set holds the answer
+    head, presence = {}, {}
+    try:                                                      # a look aside: it may not cost the run its rankers
+        know = {"K": k.has.astype(np.float64), "P": p.has.astype(np.float64)}
+        head["K and P"] = {role: change(judge(gated([(k, s_k, t_k), best_p], know)), main, role) for role in ("every", "gold")}
+        no_k = ("C",) if "C" in judge.worlds else NOWHERE
+        presence["K"] = {"ranker": tells(k, s_k, TRAIN_WORLDS["K"], no_k), "encoder": tells(k, enc["K"], TRAIN_WORLDS["K"], no_k),
+                         "library": tells(k, np.nan_to_num(k.t["lib_best"].to_numpy(np.float64), nan=-1.0), TRAIN_WORLDS["K"], no_k)}
+        presence["P"] = {"ranker": tells(p, s_p, TRAIN_WORLDS["P"], TRAIN_WORLDS["K"]), "encoder": tells(p, enc["P"], TRAIN_WORLDS["P"], TRAIN_WORLDS["K"])}
+        if d is not None:
+            know4 = judge(gated([(k, s_k, t_k), best_p, best_d], {**know, "D": d.has.astype(np.float64)}))
+            head["K, P and D"] = {role: change(know4, with_d, role) for role in ("every", "gold")}
+            elsewhere = (*TRAIN_WORLDS["K"], *TRAIN_WORLDS["P"])
+            presence["D"] = {"ranker": tells(d, s_d, NOWHERE, elsewhere), "encoder": tells(d, enc["D"], NOWHERE, elsewhere)}
+        res["headroom"] = {"oracle": head, "presence": presence}
+    except Exception as err:  # noqa: BLE001
+        head, presence = {}, {}
+        res["headroom"] = {"error": f"{type(err).__name__}: {err}"}
+        print(f"ZRANK headroom: not measured ({res['headroom']['error'][:200]})", flush=True)
+
     # ---- the harness on noise, and a random order: three draws of each, their means side by side
     names = [f"noise{j}" for j in range(6)]
     draws = {"control (noise columns)": [], "chance (random order)": []}
@@ -330,8 +438,8 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
 
     # ---- the models for Kaggle, the files
     final_rounds, gain = {}, {}
-    for sets, feats, name in ((k, feats_k, "K"), (p, feats_p, "P")):
-        if not sets.use.any():
+    for sets, feats, name in ((k, feats_k, "K"), (p, feats_p, "P"), (d, feats_d, "D")):
+        if sets is None or not sets.use.any():
             continue
         final_rounds[name] = int(np.median(res["rounds"][name])) if res["rounds"][name] else 100
         model = sets.final(feats, final_rounds[name], procs)
@@ -340,18 +448,29 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         gain[name] = {f: round(float(v / max(g.sum(), 1e-12)), 4) for f, v in sorted(zip(feats, g), key=lambda fv: -fv[1])}
     lists = judge.lists(gated([(k, s_k, t_k), best_p], priors))
     lists.to_parquet(out / "lists_rank.parquet", index=False)
-    oof = pd.concat([k.t[["mol", "world", "set", "key14", "y", "fold"]].assign(score=s_k, encoder=enc["K"]),
-                     p.t[["mol", "world", "set", "key14", "y", "fold"]].assign(score=s_p, encoder=enc["P"])], ignore_index=True)
-    oof.to_parquet(out / "oof.parquet", index=False)
+    oof = [k.t[["mol", "world", "set", "key14", "y", "fold"]].assign(score=s_k, encoder=enc["K"]),
+           p.t[["mol", "world", "set", "key14", "y", "fold"]].assign(score=s_p, encoder=enc["P"])]
+    if d is not None:
+        judge.lists(gated([(k, s_k, t_k), best_p, best_d], {**priors, "D": prior_d["D"]})).to_parquet(out / "lists_rank4.parquet", index=False)
+        oof.append(d.t[["mol", "world", "set", "key14", "y", "fold"]].assign(score=s_d, encoder=enc["D"]))
+    pd.concat(oof, ignore_index=True).to_parquet(out / "oof.parquet", index=False)
     judge.cache.save()
-    res.update(final_rounds=final_rounds, gain=gain, leaks=judge.leaks, features={"K": feats_k, "P": feats_p}, optional=optional,
-               kaggle={"K": {"by": "ranker", "temperature": res["temperature"].get("K")},
-                       "P": {"by": p_by, "temperature": res["temperature"].get("P" if p_by == "ranker" else "encoder_P")},
-                       "encoder_column": base, "priors": {"K": priors["K"], "P": priors["P"]}},
+    kaggle = {"K": {"by": "ranker", "temperature": res["temperature"].get("K")},
+              "P": {"by": p_by, "temperature": res["temperature"].get("P" if p_by == "ranker" else "encoder_P")},
+              "encoder_column": base, "priors": {"K": priors["K"], "P": priors["P"]}}
+    features = {"K": feats_k, "P": feats_p}
+    if d is not None:                                         # what the list `derived` of casmi26.zero.infer needs
+        kaggle["D"] = {"by": d_by if "D" in final_rounds else "encoder",
+                       "temperature": res["temperature"].get("D" if d_by == "ranker" and "D" in final_rounds else "encoder_D")}
+        kaggle["priors"]["D"] = prior_d["D"]
+        kaggle["lane4"] = {name: made.get(name) for name in ("choice", "share", "top", "per_parent", "ppm", "order") if made.get(name) is not None}
+        features["D"] = feats_d
+        res.update(lane4={"prior": prior_d, "by": d_by, "changes": changes, "run": made, "discount": DISCOUNT, "cost": COST})
+    res.update(final_rounds=final_rounds, gain=gain, leaks=judge.leaks, features=features, optional=optional, kaggle=kaggle,
                role_weight=ROLE_WEIGHT, quota=bench.QUOTA, params={k_: v for k_, v in PARAMS.items()}, table=str(table_dir),
                seconds=round(time.time() - start, 1))
     (out / "rank.json").write_text(json.dumps(res, indent=1) + "\n")
-    for name in ("K", "P"):
+    for name in ("K", "P", "D"):
         if name in gain:
             top = list(gain[name].items())[:8]
             print(f"ZRANK {name}: rounds by fold {res['rounds'][name]}, for Kaggle {final_rounds[name]}; temperature "
@@ -363,7 +482,30 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
           flush=True)
     print(f"ZRANK the list for Kaggle: K by its ranker, P by its {p_by}; on the board if the shares are right: "
           + ", ".join(f"{role} {v:.3f}" for role, v in main["board"].items()), flush=True)
-    print("ZRANK json", json.dumps({"board": main["board"], "priors": priors, "leaks": worst, "P_by": p_by}), flush=True)
+    if d is not None:
+        held = ", ".join(f"{v:.1%} of world {w}" for w, v in prior_d["derivatives_hold_the_answer"].items())
+        print(f"ZRANK lane 4: the derivatives hold the answer of {held or 'no world'}; prior of the set {prior_d['D']:.4f} ({DISCOUNT} of the "
+              f"{prior_d['D_measured']:.4f} measured" + ("" if "E" in prior_d["derivatives_hold_the_answer"] else "; world E is not on this bench")
+              + f"); D by its {d_by}", flush=True)
+        for name, by_role in changes.items():
+            for role, c in by_role.items():
+                print(f"ZRANK {name}, against the list without it, {role}: " + " ".join(f"{w} {v:+.4f}" for w, v in c["worlds"].items())
+                      + f" > on the board {c['board']:+.4f} as the bench measures it, {c['board_calibrated']:+.4f} as September paid it "
+                      f"(gains x {DISCOUNT}, costs x {COST})", flush=True)
+        print(f"ZRANK the list with lane 4 for Kaggle (--list derived): D by its {kaggle['D']['by']}; on the board if the shares are right: "
+              + ", ".join(f"{role} {v:.3f}" for role, v in with_d["board"].items()), flush=True)
+    for name, by_role in head.items():
+        print(f"ZRANK headroom, sets {name}: the same rankers through a gate that knew which set holds the answer, against the list for "
+              "Kaggle (the most a gate that reads the sets can add): "
+              + " | ".join(f"{role}: " + " ".join(f"{w} {v:+.4f}" for w, v in c["worlds"].items()) + f" > on the board {c['board']:+.4f}"
+                           for role, c in by_role.items()), flush=True)
+    if presence:
+        print("ZRANK presence, how well a set's best score alone tells that the set holds the answer (0.5: nothing, 1: always): "
+              + " | ".join(f"{kind} " + ", ".join(f"by its {by} {v:.3f}" if by == "ranker" else f"by the {by} {v:.3f}"
+                                                    for by, v in d_.items() if v is not None) for kind, d_ in presence.items()), flush=True)
+    print("ZRANK json", json.dumps({"board": main["board"], "priors": priors, "leaks": worst, "P_by": p_by,
+                                    **({"lane4": {"board": with_d["board"], "prior": prior_d["D"], "by": d_by}} if d is not None else {})}),
+          flush=True)
     return res
 
 
