@@ -18,6 +18,12 @@
 #          logs/shard<g>.log; the log ends with the lines to read (ZPUB)
 # From the login node (every option after --submit goes to submit.sh):
 #   bash cluster/zero_pub.sh --submit [--after JOBID]
+#   bash cluster/zero_pub.sh --fetch      what the GPU node may not be able to take by itself, taken from the login node
+#                                         into $CASMI_RESULTS/zero/pub (cluster/zero_pub_fetch.sh says what and from
+#                                         where: three wheels of ms-pred's environment and the checkpoint's archive)
+# The environment is ms-pred's own (uv sync, as its README says). When the node cannot open one of the two pages of
+# wheels that are not PyPI (data.dgl.ai, data.pyg.org) and --fetch left those wheels in zero/pub/wheels, the job reads
+# them from that folder instead; when uv fails for another reason it tries three times, then says what the node opens.
 # ZPUB_HOURS the job's wall time (default 10) | ZPUB_CE=20,40,60 | ZPUB_LIMIT=N the first N structures only (a trial)
 # ZPUB_GPUS, ZPUB_CPUS (default 2 and 36) | ZPUB_WORK the scratch folder | ZPUB_FETCH=0 never download: stop instead
 # The energies: the competition's spectra are filed as measured at 20, 40 and 60 eV together, on a QTOF.
@@ -34,9 +40,23 @@ if [ "${1:-}" = "--submit" ]; then
     --hours "${ZPUB_HOURS:-10}" --no-stage "$@" -- env ${keep[@]+"${keep[@]}"} bash cluster/zero_pub.sh
 fi
 
+SITES=(https://data.dgl.ai/wheels/torch-2.6/cu124/repo.html "https://data.pyg.org/whl/torch-2.6.0+cu124.html"
+       https://download.pytorch.org/whl/cu124/torch/ https://pypi.org/simple/pip/ https://github.com/coleygroup/ms-pred https://www.dropbox.com/)
+reach() {   # what this machine opens of the sites the environment and the checkpoint are taken from
+  local u c
+  for u in "${SITES[@]}"; do
+    c="$(curl -sS -o /dev/null -w 'answers %{http_code}' --connect-timeout 15 --max-time 40 "$u" 2>&1 | tr '\n' ' ' | cut -c1-150)"
+    printf '   %-58s %s\n' "$u" "$c"
+  done
+}
+if [ "${1:-}" = "--fetch" ]; then   # on the login node
+  shift
+  echo "ZPUB what $(hostname -s) opens:"; reach
+  exec bash "$here/zero_pub_fetch.sh" "$CASMI_RESULTS/zero/pub" "$@"
+fi
+
 ZPUB_COMMIT="${ZPUB_COMMIT:-e2fc3a95022b585bc372f4e5b63ae3a2ca3b97c6}"   # ms-pred's main of 28 November 2026: pubsim.py follows its predict_smis_joint
-# the folder "GLACIER trained on the MassSpecGym dataset" of ms-pred's README, as an archive (dl=1)
-ZPUB_URL="${ZPUB_URL:-https://www.dropbox.com/scl/fo/r82eluc6qhm48h9b4xgze/AK_SVKXUOcJlGk8TnC6na9I?rlkey=c4upk39c21h6go4rbzxfmd9jo&st=ej5jyzdp&dl=1}"
+# (the checkpoint's link, the folder "GLACIER trained on the MassSpecGym dataset" of ms-pred's README: cluster/zero_pub_fetch.sh)
 source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 T0="$(date +%s)"
@@ -62,10 +82,39 @@ else
     || { echo "ZPUB FAILED: the commit $ZPUB_COMMIT of ms-pred could not be checked out in $M"; exit 1; }
   if [ "$(cat "$M/.venv/.zero_ok" 2>/dev/null)" != "$ZPUB_COMMIT" ]; then
     echo "[$(date -Is)] building ms-pred's environment in $M/.venv (about 10 minutes)"
-    # its own environment: env.sh's UV_FROZEN and UV_PROJECT_ENVIRONMENT belong to this repository's
-    ( cd "$M" && env -u UV_FROZEN -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="$M/.venv" uv sync --python 3.11 --extra cu124 \
-        && echo "$ZPUB_COMMIT" > .venv/.zero_ok ) > "$J/logs/env.log" 2>&1 \
-      || { tail -30 "$J/logs/env.log"; echo "ZPUB FAILED: ms-pred's environment could not be built (whole output: $J/logs/env.log)"; exit 1; }
+    WH="$J/wheels"; : > "$J/logs/env.log"; tries=0; again=0; pointed=""
+    ( cd "$M" && git checkout -q -- pyproject.toml ) || true   # as its authors wrote it
+    while :; do
+      tries=$((tries + 1))
+      # its own environment: env.sh's UV_FROZEN and UV_PROJECT_ENVIRONMENT belong to this repository's
+      ( cd "$M" && env -u UV_FROZEN -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT="$M/.venv" uv sync --python 3.11 --extra cu124 ) > "$J/logs/env.try" 2>&1
+      rc=$?; { echo "== attempt $tries, $(date -Is), exit $rc"; cat "$J/logs/env.try"; } >> "$J/logs/env.log"
+      [ "$rc" = 0 ] && { echo "$ZPUB_COMMIT" > "$M/.venv/.zero_ok"; break; }
+      # the site uv could not read, when the error names one; the two pages of wheels have a folder that stands for them
+      site="$(grep -oE 'Failed to (read|fetch)[^h]*https://[^/` ]+' "$J/logs/env.try" | head -1 | sed -E 's#.*https://##')"
+      case "$site" in
+        data.dgl.ai) need=("dgl-*.whl") ;;
+        data.pyg.org) need=("torch_scatter-*.whl" "torch_sparse-*.whl") ;;
+        *) need=() ;;
+      esac
+      have=1; [ "${#need[@]}" -gt 0 ] || have=0
+      for w in ${need[@]+"${need[@]}"}; do [ -n "$(find "$WH" -maxdepth 1 -type f -name "$w" 2>/dev/null | head -1)" ] || have=0; done
+      if [ "$have" = 1 ] && [[ " $pointed " != *" $site "* ]]; then
+        sed -i -E "s#^url = \"https://${site//./\\.}/[^\"]*\"#url = \"$WH\"#" "$M/pyproject.toml"
+        pointed="$pointed $site"
+        echo "[$(date -Is)] attempt $tries: this node cannot open $site; its wheels are read from $WH ($(cd "$WH" && ls ${need[@]} 2>/dev/null | tr '\n' ' '))"
+        continue
+      fi
+      again=$((again + 1))
+      if [ "$again" -lt 3 ]; then
+        echo "[$(date -Is)] attempt $tries failed${site:+ ($site could not be opened)}: once more in 45 s"
+        sleep "${ZPUB_PAUSE:-45}"; continue
+      fi
+      tail -30 "$J/logs/env.try"
+      echo "what $(hostname -s) opens:"; reach
+      [ "${#need[@]}" -eq 0 ] || echo "ZPUB next: from the login node, bash cluster/zero_pub.sh --fetch (it takes the wheels of $site to $WH), then bash cluster/zero_pubq.sh; if the login node cannot open the site either, on the laptop: bash cluster/zero_pub_fetch.sh --to-cluster"
+      echo "ZPUB FAILED: ms-pred's environment could not be built${site:+: $site could not be opened} (whole output: $J/logs/env.log)"; exit 1
+    done
   fi
   MPY="$M/.venv/bin/python"; commit="ms-pred $(cd "$M" && git rev-parse --short=12 HEAD)"
 fi
@@ -92,21 +141,20 @@ if [ -z "$ckpt" ]; then
   ckpt="$(find "$K" -type f -name best.ckpt 2>/dev/null | head -1)"; [ -n "$ckpt" ] || ckpt="$(pick)"
 fi
 if [ -z "$ckpt" ]; then
-  [ "${ZPUB_FETCH:-1}" = 1 ] || { echo "ZPUB FAILED: no .ckpt in $K and ZPUB_FETCH=0: put GLACIER's MassSpecGym checkpoint there (link in ms-pred's README)"; exit 2; }
-  echo "[$(date -Is)] no checkpoint in $K: downloading the authors' folder (GLACIER trained on MassSpecGym)"
-  echo "   $ZPUB_URL"
   z="$K/glacier_msg.zip"
-  if curl -sSfL --connect-timeout 30 --retry 3 --max-time 7200 -o "$z.part" "$ZPUB_URL" && "$ZPY" -c 'import sys, zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$z.part"; then
-    mv "$z.part" "$z"
-    echo "downloaded: $(du -h "$z" | cut -f1)"
-    "$ZPY" -m zipfile -e "$z" "$K/glacier_msg" || { echo "ZPUB FAILED: the archive $z could not be opened"; exit 1; }
-    ( cd "$K/glacier_msg" && find . -type f -printf '   %s\t%p\n' | head -40 )
+  if [ -s "$z" ]; then
+    echo "the archive $z is there already (cluster/zero_pub.sh --fetch)"
   else
-    echo "what the site sent: $(ls -l "$z.part" 2>/dev/null | awk '{print $5}') bytes, $(head -c 200 "$z.part" 2>/dev/null | tr -c '[:print:]' ' ' | cut -c1-120)"
-    rm -f "$z.part"
-    echo "ZPUB FAILED: the checkpoint could not be downloaded from this node. By hand: open the link of GLACIER's MassSpecGym checkpoint in ms-pred's README, download the folder, and put its .ckpt file in $K (scp to the login node); then launch again"
-    exit 2
+    [ "${ZPUB_FETCH:-1}" = 1 ] || { echo "ZPUB FAILED: no .ckpt in $K and ZPUB_FETCH=0: put GLACIER's MassSpecGym checkpoint there (link in ms-pred's README)"; exit 2; }
+    echo "[$(date -Is)] no checkpoint in $K: downloading the authors' folder (GLACIER trained on MassSpecGym)"
+    ZPUB_URL="${ZPUB_URL:-}" bash "$here/zero_pub_fetch.sh" "$J" --ckpt || {
+      echo "what $(hostname -s) opens:"; reach
+      echo "ZPUB FAILED: the checkpoint could not be downloaded from this node. From the login node: bash cluster/zero_pub.sh --fetch, then bash cluster/zero_pubq.sh; if the login node cannot either, on the laptop: bash cluster/zero_pub_fetch.sh --to-cluster. By hand: the folder of GLACIER's MassSpecGym checkpoint in ms-pred's README, its .ckpt file in $K"
+      exit 2; }
   fi
+  "$ZPY" -c 'import sys, zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$z" && "$ZPY" -m zipfile -e "$z" "$K/glacier_msg" \
+    || { echo "ZPUB FAILED: the archive $z could not be opened (take it away and launch again: it is downloaded anew)"; exit 1; }
+  ( cd "$K/glacier_msg" && find . -type f -printf '   %s\t%p\n' | head -40 )
   ckpt="$(find "$K" -type f -name best.ckpt 2>/dev/null | head -1)"; [ -n "$ckpt" ] || ckpt="$(pick)"
   [ -n "$ckpt" ] || { echo "ZPUB FAILED: the folder downloaded holds no .ckpt file (its files are listed above): ZPUB_CKPT=/the/file names it"; exit 2; }
 fi

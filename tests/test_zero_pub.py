@@ -204,3 +204,56 @@ def test_the_structures_listed_are_the_known_table_s(tmp_path, capsys):
     again = pub.read_structs(tmp_path / "o" / "structs.tsv")
     pub.list_structs(tmp_path / "f", tmp_path / "co.parquet", tmp_path / "o2")
     assert again.equals(pub.read_structs(tmp_path / "o2" / "structs.tsv"))               # the order is fixed
+
+
+def test_the_fetch_takes_the_newest_wheel_for_that_python_and_keeps_what_is_there(tmp_path):
+    """cluster/zero_pub_fetch.sh against a stand-in for the two pages of wheels and the checkpoint's link."""
+    import functools
+    import http.server
+    import os
+    import shutil
+    import subprocess
+    import threading
+    import zipfile
+
+    if not (shutil.which("bash") and shutil.which("curl")):
+        pytest.skip("bash and curl are what the fetch needs")
+    site = tmp_path / "site"
+    (site / "dgl").mkdir(parents=True)
+    (site / "pyg" / "sub").mkdir(parents=True)
+
+    def wheel(path: Path) -> str:
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("x.txt", path.name)
+        return path.name.replace("+", "%2B")
+
+    dgl = [wheel(site / "dgl" / f"dgl-{v}+cu124-{py}-{py}-{plat}.whl") for v in ("2.4.0", "2.5.0", "2.6.0a1") for py in ("cp310", "cp311")
+           for plat in ("manylinux2014_x86_64", "win_amd64")]
+    (site / "dgl" / "repo.html").write_text("".join(f'<a href="{n}">{n}</a><br>\n' for n in dgl))
+    pyg = [wheel(site / "pyg" / "sub" / f"{p}-{v}+pt26cu124-{py}-{py}-linux_x86_64.whl") for p, v in (("torch_scatter", "2.1.2"), ("torch_sparse", "0.6.18"))
+           for py in ("cp311", "cp312")]
+    (site / "pyg" / "page.html").write_text("".join(f"<a href='sub/{n}#sha256=0'>{n}</a>\n" for n in pyg))
+    with zipfile.ZipFile(site / "folder.zip", "w") as z:
+        z.writestr("glacier/best.ckpt", "weights")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(site))
+    handler.log_message = lambda *a, **k: None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    at = f"http://127.0.0.1:{server.server_address[1]}"
+    env = dict(os.environ, ZPUB_DGL_PAGE=f"{at}/dgl/repo.html", ZPUB_PYG_PAGE=f"{at}/pyg/page.html", ZPUB_URL=f"{at}/folder.zip",
+               NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+    script = str(Path(__file__).resolve().parents[1] / "cluster" / "zero_pub_fetch.sh")
+    out = tmp_path / "out"
+    try:
+        first = subprocess.run(["bash", script, str(out)], env=env, capture_output=True, text=True, timeout=120)
+        again = subprocess.run(["bash", script, str(out)], env=env, capture_output=True, text=True, timeout=120)
+        gone = subprocess.run(["bash", script, str(tmp_path / "none"), "--wheels"], env=dict(env, ZPUB_DGL_PAGE=f"{at}/no.html"), capture_output=True, text=True, timeout=120)
+    finally:
+        server.shutdown()
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert sorted(p.name for p in (out / "wheels").iterdir()) == [
+        "dgl-2.5.0+cu124-cp311-cp311-manylinux2014_x86_64.whl",            # not the preview, not Windows, not another Python
+        "torch_scatter-2.1.2+pt26cu124-cp311-cp311-linux_x86_64.whl", "torch_sparse-0.6.18+pt26cu124-cp311-cp311-linux_x86_64.whl"]
+    assert zipfile.is_zipfile(out / "ckpt" / "glacier_msg.zip") and "ZPUBFETCH 4 files" in first.stdout
+    assert again.returncode == 0 and again.stdout.count("kept: ") == 4 and "downloading" not in again.stdout
+    assert gone.returncode == 1 and "cannot open" in gone.stdout and sorted(p.name[:9] for p in (tmp_path / "none" / "wheels").iterdir()) == ["torch_sca", "torch_spa"]
