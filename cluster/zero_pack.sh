@@ -11,6 +11,8 @@
 #          three lists of the rehearsal (rehearsal_main.csv, rehearsal_known.csv, rehearsal_library.csv), which the
 #          kernel compares with its own on the same file; when Phase 1 ran with lane 4 (rank.json holds the set D),
 #          also rank_D.txt and a fourth list, rehearsal_derived.csv: the main list with the derivatives;
+#          with ZPACK_GATE, also gate.json and the files of one chain of the gate's lab (see below), and the lists
+#          that follow it: rehearsal_chain.csv and, with lane 4, rehearsal_chain4.csv;
 #          $CASMI_RESULTS/zero/pack-check: the three lists of the rehearsal on the visible test (main, known, library)
 #          on Kaggle  <account>/casmi26-zero (the pack) and <account>/casmi26-zero-db (pubchem_smiles.parquet: uploaded
 #          when Kaggle does not have it yet, or again with ZPACK_DB=1)
@@ -18,7 +20,13 @@
 # goes to submit.sh; the job is queued on the node whose scratch holds the spectra and the PubChem table):
 #   bash cluster/zero_pack.sh --submit [--after JOBID]
 # ZPACK_UPLOAD=0 stops after the rehearsal. ZENC_RUN=name packs zero/enc-name, bench-name and rank-name into pack-name
-# (dataset casmi26-zero-name). The log ends with the lines to read: ZINFER of the rehearsal (ZINFER time: what each
+# (dataset casmi26-zero-name).
+# ZPACK_GATE=BY:STRENGTH (columns:0.5, rankers:1, ...) puts in the pack the chain BY of the gate's lab
+# (cluster/zero_gate.sh, which must have run on this Phase 1: zero/gate, or gate-name) and the strength the lists chain
+# and chain4 follow it with. The lists main and derived of such a pack are the ones they would be without it; every
+# list that goes through the gate says what the chain reads of the file (ZINFER gate). Without ZPACK_GATE the pack holds
+# no chain, as before.
+# The log ends with the lines to read: ZINFER of the rehearsal (ZINFER time: what each
 # step took here), then ZPACK (ZPACK time: about what each list will take on Kaggle's 4 cores, where the kernel holds
 # itself to 8 hours).
 set -uo pipefail
@@ -39,7 +47,7 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the spectra and the PubChem table are on $node: the pack is queued there"; }
-  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB ZPACK_GATE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zpack --cpus 28 --mem 48 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_pack.sh
 fi
@@ -50,6 +58,7 @@ run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; E="$CASMI_RESULTS/zero/enc${run:+-$run}"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"
 J="$CASMI_RESULTS/zero/judge"; S="$CASMI_RESULTS/zero/sim"
 R="$CASMI_RESULTS/zero/rank${run:+-$run}"; K="$CASMI_RESULTS/zero/pack${run:+-$run}"; T="$CASMI_RESULTS/zero/pack-check${run:+-$run}"
+G="$CASMI_RESULTS/zero/gate${run:+-$run}"; gate="${ZPACK_GATE:-}"
 C="${ZRANK_CACHE:-/scratch_local/$USER/zero-lib/cache}"
 P="${CASMI_CPUS:-16}"
 comp="$CASMI_MASTER/competition"
@@ -61,6 +70,11 @@ echo "[$(date -Is)] zero_pack on $(hostname): $P cores, pack $K, spectra $C"
 [ -s "$E/enc_all.pt" ] || { echo "ZPACK FAILED: no enc_all.pt in $E: the encoder's all copy did not finish (grep -h ZENC $CASMI_RESULTS/logs/zenc.*.log)"; exit 2; }
 [ -s "$B/bench.json" ] || { echo "ZPACK FAILED: no bench.json in $B: the bench did not finish"; exit 2; }
 [ -s "$R/rank.json" ] && [ -s "$R/rank_K.txt" ] || { echo "ZPACK FAILED: no rankers in $R: Phase 1 did not finish (grep -hE 'ZRANK|FAILED' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
+if [ -n "$gate" ]; then   # asked for before an hour of work: the form, and the lab's results
+  [[ "$gate" =~ ^(columns|rankers):(1|1\.0+|0?\.[0-9]+)$ ]] && awk -v s="${gate#*:}" 'BEGIN { exit !(s + 0 > 0) }' \
+    || { echo "ZPACK FAILED: ZPACK_GATE is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1 (columns:0.5), not '$gate'"; exit 2; }
+  [ -s "$G/gate.json" ] || { echo "ZPACK FAILED: ZPACK_GATE=$gate and no gate.json in $G: the gate's lab did not run (bash cluster/zero_gate.sh --submit; grep -hE 'ZGATE|FAILED' $CASMI_RESULTS/logs/zgate.*.log)"; exit 2; }
+fi
 co=""; for f in "$DBW/coconut.parquet" "$DBS/coconut.parquet" "/scratch_local/$USER/zero-enc/coconut.parquet" "$HOME/casmi-db/coconut.parquet"; do [ -s "$f" ] && { co="$f"; break; }; done
 pc=""; for f in "$DBW/pubchem_smiles.parquet" "$DBS/pubchem_smiles.parquet"; do [ -s "$f" ] && { pc="$f"; break; }; done
 [ -n "$co" ] || { echo "ZPACK FAILED: no COCONUT table visible from $(hostname): the bench had one, the pack must hold the same"; exit 2; }
@@ -73,7 +87,8 @@ echo "== 1 the training spectra"   # the cache of zero_rank.sh, kept when it is 
 echo "== 2 the pack"
 files=(enc_all.pt rank_K.txt rank_P.txt rank_D.txt rank.json table.json bench.json molecules.parquet coconut.parquet meta.json rows.parquet
        mols.parquet known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv
-       rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt)
+       rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt gate.json rehearsal_chain.csv rehearsal_chain4.csv)
+for l in main derived; do for b in columns rankers; do for k in K P D; do files+=("gate_${l}_${b}_${k}.txt"); done; done; done
 for f in "${files[@]}"; do rm -f "$K/$f"; done   # an older pack's files, one by one: nothing else in the folder is touched
 put() { cp "$1" "$K/$2.tmp" && mv "$K/$2.tmp" "$K/$2" || { echo "ZPACK FAILED: $1 did not fit in $K ($(df -h "$K" | tail -1 | awk '{print $4}') free)"; exit 1; }; }
 put "$E/enc_all.pt" enc_all.pt
@@ -96,6 +111,14 @@ if "$ZPY" -c "import json, sys; sys.exit(0 if any(c in ('s', 's_z') for v in jso
   [ -s "$S/sim_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the simulator and there is no sim_all.pt in $S (cluster/zero_sim.sh; or Phase 1 again with ZRANK_SIM=0)"; exit 2; }
   put "$S/sim_all.pt" sim_all.pt
   echo "the rankers read the simulator: sim_all.pt is in the pack"
+fi
+if [ -n "$gate" ]; then   # the chain of the gate's lab, with the strength the lists that follow it use
+  # (by the rankers, the chain reads every set in its ranker's order: the derivatives' too, where the list goes by the encoder's)
+  [ "${gate%%:*}" = rankers ] && [ -s "$R/rank_D.txt" ] && [ ! -s "$K/rank_D.txt" ] && [[ " ${lists[*]} " == *" derived "* ]] && put "$R/rank_D.txt" rank_D.txt
+  "$ZPY" -m casmi26.zero.gate --out "$G" --pack "$K" --by "${gate%%:*}" --strength "${gate#*:}" || { echo "ZPACK FAILED: the gate's chain (ZPACK_GATE=$gate)"; exit 1; }
+  chains=(chain); [[ " ${lists[*]} " == *" derived "* ]] && "$ZPY" -c "import json, sys; sys.exit(0 if 'derived' in json.load(open(sys.argv[1]))['lists'] else 1)" "$K/gate.json" && chains+=(chain4)
+  lists+=("${chains[@]}")
+  echo "the pack holds a chain of the gate's lab: it also gives the lists ${chains[*]} (main and derived keep the constants)"
 fi
 put "$B/bench.json" bench.json
 put "$F/molecules.parquet" molecules.parquet
@@ -163,6 +186,12 @@ if "derived" in sys.argv[2:]:
     d = pd.read_csv(root / "derived" / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
     print(f"ZPACK rehearsal, the list with lane 4: the first structure is the same as in main for {(d.str.split(';').str[0] == first['main']).mean():.1%}, "
           f"the whole list for {(d == subs['main']).mean():.1%}")
+for name, like in (("chain", "main"), ("chain4", "derived")):   # the lists that follow the gate's chain, against the ones that keep the constants
+    if name in sys.argv[2:]:
+        c = pd.read_csv(root / name / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
+        o = pd.read_csv(root / like / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
+        print(f"ZPACK rehearsal, the list {name} (the gate reads the sets): the first structure is the same as in {like} for "
+              f"{(c.str.split(';').str[0] == o.str.split(';').str[0]).mean():.1%}, the whole list for {(c == o).mean():.1%}")
 try:  # what the kernel will take on Kaggle's 4 cores, from what each step took here
     import json
 
@@ -203,5 +232,5 @@ if [ "${ZPACK_DB:-0}" = 1 ] || ! uv run --group dev kaggle datasets status "$own
 else
   echo "ZPACK casmi26-zero-db is already on Kaggle: kept (ZPACK_DB=1 uploads the table again)"
 fi
-echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh ${run:+--run $run }\"MESSAGE\"$([[ " ${lists[*]} " == *" derived "* ]] && echo " (the list with lane 4: bash scripts/ship_zero.sh ${run:+--run $run }--list derived \"MESSAGE\")")"
+echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh ${run:+--run $run }\"MESSAGE\"$([[ " ${lists[*]} " == *" derived "* ]] && echo " (the list with lane 4: bash scripts/ship_zero.sh ${run:+--run $run }--list derived \"MESSAGE\")")$([[ " ${lists[*]} " == *" chain "* ]] && echo " (the list that follows the gate's chain: bash scripts/ship_zero.sh ${run:+--run $run }--list chain \"MESSAGE\")")"
 echo "[$(date -Is)] zero_pack done"

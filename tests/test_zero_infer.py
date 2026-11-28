@@ -4,7 +4,9 @@ Panel molecules are asked again through a query file made of the very spectra th
 the same encoder. Every step must then give what the bench's files hold: the tokens, the encoder's outputs, the two
 sets of candidates, the columns of the evidence table. The one difference is wanted: on a real query the library hides
 nothing, so a molecule the training file measured finds its own spectra. The list with lane 4 is the main list with
-the derivatives the bench gave the same molecule, as a third set.
+the derivatives the bench gave the same molecule, as a third set. A pack that holds a chain of the gate's lab changes no
+list that was there: main and derived only say what the chain reads; chain and chain4 are the same candidates with the
+same chances inside their sets, and the sets' chances as the chain says them, query by query.
 """
 import json
 import shutil
@@ -20,7 +22,7 @@ pytest.importorskip("lightgbm")
 torch = pytest.importorskip("torch")
 
 from casmi26.metric import metric_key
-from casmi26.zero import bench, encdata, encoder, infer, lane4, lanes, libev, rank, table
+from casmi26.zero import bench, encdata, encoder, gate, infer, lane4, lanes, libev, rank, table
 import test_zero_encoder
 from test_zero_encoder import world
 from test_zero_rank import FEW
@@ -250,6 +252,120 @@ def test_the_two_calibration_lists_and_the_fallbacks(kaggle):
     assert any(x.startswith("ZINFER masses: not looked at (RuntimeError: no masses today)") for x in infer.lines(limited))
 
 
+def _linked(pack, to, without=()):
+    """A pack made of another's files (links), some left out."""
+    to.mkdir()
+    for p in pack.iterdir():
+        if p.name not in without:
+            (to / p.name).symlink_to(p.resolve())
+    return to
+
+
+def test_the_lists_that_follow_the_gates_chain(kaggle):
+    w, tmp, pack, asked = kaggle["w"], kaggle["tmp"], kaggle["pack"], kaggle["asked"]
+    test, pubchem = kaggle["test"], kaggle["w"]["pubchem"]
+    few = dict(pubchem=pubchem, procs=1, limit=6, device="cpu")
+    for errors in ("raise", "molecule"):                                     # a pack without a chain has no such list: said at once
+        with pytest.raises(FileNotFoundError, match="gate.json: the pack holds no chain"):
+            infer.run(test, pack, tmp / "c_none" / "submission.csv", which="chain", errors=errors, **few)
+    assert not (tmp / "c_none").exists() or not list((tmp / "c_none").iterdir())
+    small = infer.run(test, pack, tmp / "c_small" / "submission.csv", errors="raise", **few)
+    stage = infer.run(test, pack, tmp / "c_stage" / "submission.csv", which="chain", errors="stage", **few)
+    assert stage["fallbacks"] == ["the gate's chain"] and "gate" not in stage and "gate" not in small     # by stages: the main list
+    assert (tmp / "c_stage" / "submission.csv").read_bytes() == (tmp / "c_small" / "submission.csv").read_bytes()
+    plain = infer.run(test, pack, tmp / "c_plain" / "submission.csv", pubchem=pubchem, procs=2, errors="raise", device="cpu")
+    assert not any(x.startswith("ZINFER gate") for x in infer.lines(plain))
+
+    # ---- the lab on the bench's Phase 1, and one of its chains in a copy of the pack
+    res = gate.run(tmp / "rank", w["folds"], tmp / "bench", tmp / "gate", procs=2, rounds=30)
+    assert res["lists"]["main"]["check"]["same"]
+    pack_c, pack_r = _linked(pack, tmp / "pack_c"), _linked(pack, tmp / "pack_r")
+    use = gate.pack(tmp / "gate", pack_c, "columns", 0.5)
+    gate.pack(tmp / "gate", pack_r, "rankers", 1.0)
+    note = json.loads((pack / "rank.json").read_text())
+    pri = note["kaggle"]["priors"]
+
+    # ---- main with the chain in its pack: the list it was, and what the chain reads of the file
+    main = infer.run(test, pack_c, tmp / "c_main" / "submission.csv", pubchem=pubchem, procs=2, errors="raise", device="cpu")
+    assert (tmp / "c_main" / "submission.csv").read_bytes() == (tmp / "c_plain" / "submission.csv").read_bytes()
+    a = pd.read_parquet(tmp / "c_main" / "zinfer_candidates.parquet")
+    pd.testing.assert_frame_equal(a, pd.read_parquet(tmp / "c_plain" / "zinfer_candidates.parquet"))
+    assert main["expects"] == plain["expects"] and main["first_from"] == plain["first_from"] and "belief" not in a.columns
+    g = main["gate"]
+    assert g["follows"] is False and g["chain"] == "main" and g["by"] == "columns" and g["strength"] == 0.5 and g["queries"] == len(asked)
+    assert g["learnt"] == {k: i["by"] for k, i in use["lists"]["main"]["sets"].items()} and g["learnt"]["K"] == "model"
+    assert g["constants"] == {k: round(pri[k], 4) for k in ("K", "P")} and g["bench"] == use["lists"]["main"]["bench"]
+    whole = g["as_a_whole"]
+    assert whole["K"] + whole["P"] + whole["nowhere"] == pytest.approx(1.0, abs=2e-4)
+    # the file is made of molecules the training file measured: the chain sees more of them among the known structures than the constants say
+    assert g["one_by_one"]["K"] > pri["K"] and whole["K"] > pri["K"], g
+    said = [x for x in infer.lines(main) if x.startswith("ZINFER gate")]              # what it read, then what the list does with it
+    assert len(said) == 2 and all(len(x) <= 400 for x in said), said               # (the ship script shows 400 characters of a line)
+    assert said[0].startswith("ZINFER gate reads, by the columns, where the answers of this file's molecules are: among the known structures for ")
+    assert "read as a whole" in said[0] and " | in PubChem's set for " in said[0] and "the constants say " in said[0]
+    assert said[1].startswith("ZINFER gate: the list main keeps the constants; at strength 0.5 the first structure would be another for ")
+    assert "on the bench the chain was worth " in said[1] and json.loads((tmp / "c_main" / "zinfer.json").read_text())["gate"] == g
+
+    # ---- chain: the same candidates, the same chances inside a set, the set's chance as the chain says it
+    by = ["molecule_id", "set", "key14"]
+    out = tmp / "c_chain" / "submission.csv"
+    info = infer.run(test, pack_c, out, pubchem=pubchem, which="chain", procs=2, errors="raise", device="cpu")
+    got = pd.read_parquet(out.with_name("zinfer_candidates.parquet"))
+    assert info["list"] == "chain" and info["fallbacks"] == [] and info["failed"] == [] and info["K_by"] == main["K_by"] and info["P_by"] == main["P_by"]
+    assert {k: v for k, v in info["gate"].items() if k != "follows"} == {k: v for k, v in g.items() if k != "follows"} and info["gate"]["follows"] is True
+    both = got.merge(a, on=by, suffixes=("", "_main"))
+    assert len(both) == len(got) == len(a) and np.allclose(both["score"], both["score_main"])
+    sums = both.groupby(["molecule_id", "set"])[["prob", "belief", "prob_main"]].sum()
+    const = sums.index.get_level_values("set").map(pri).to_numpy(np.float64)
+    assert np.allclose(sums["prob_main"], const, atol=1e-6)
+    assert np.allclose(sums["prob"], np.sqrt(const * sums["belief"]), rtol=1e-6)               # half strength: the geometric mean
+    inside, inside_main = both["prob"] / both.groupby(["molecule_id", "set"])["prob"].transform("sum"), both["prob_main"] / both.groupby(
+        ["molecule_id", "set"])["prob_main"].transform("sum")
+    assert np.allclose(inside, inside_main, rtol=1e-6, atol=1e-12)
+    said_k = sums["belief"].unstack()                                                          # the chain's own word, query by query
+    assert said_k["K"].nunique() > len(asked) // 2 and (said_k.fillna(0.0).sum(axis=1) <= 1 + 1e-6).all()
+    assert float(said_k["K"].fillna(0.0).sum() / len(asked)) == pytest.approx(g["one_by_one"]["K"], abs=2e-4)
+    assert float(said_k["P"].fillna(0.0).sum() / len(asked)) == pytest.approx(g["one_by_one"]["P"], abs=2e-4)
+    assert got.groupby("molecule_id")["final"].apply(lambda x: x.is_monotonic_decreasing).all() and (got["final"] == np.log(got["prob"])).all()
+    first_main, first = a[a["r"] == 1].set_index("molecule_id")["key14"], got[got["r"] == 1].set_index("molecule_id")["key14"]
+    f = info["gate"]["firsts"]
+    assert f["of"] == len(asked) and f["other"] == int((first_main != first.reindex(first_main.index)).sum())
+    assert f["other"] == sum(v for k, v in f.items() if ">" in k) and all(k in ("K>P", "P>K", "K>K", "P>P") for k in f if ">" in k)
+    ex = info["expects"]                                                     # counted with the chain's own word, not with its mean with the constants
+    assert 0 < ex["first"] <= ex["mrr"] <= ex["in_the_list"] <= 1 + 1e-6 and info["first_probability"]["median"] == pytest.approx(
+        float(got[got["r"] == 1]["belief"].median()))
+    sub = pd.read_csv(out)
+    assert sub["molecule_id"].tolist() == asked and (sub["smiles"] != "C").all()
+    lines = infer.lines(info)
+    assert sum(x.startswith("ZINFER gate:") and "the list chain follows it at strength 0.5: its first structure is another than the constants' for "
+               in x for x in lines) == 1
+    assert any(x.startswith("ZINFER list chain: K by its ") and "its probability under the chain: median" in x for x in lines)
+    assert any(x.startswith("ZINFER expects, list chain,") for x in lines) and any("its probability under the board's shares" in x for x in infer.lines(main))
+
+    # ---- the chain by the rankers at full strength: the list's chances are the chain's own
+    full = infer.run(test, pack_r, tmp / "c_full" / "submission.csv", pubchem=pubchem, which="chain", procs=2, errors="raise", device="cpu")
+    got_r = pd.read_parquet(tmp / "c_full" / "zinfer_candidates.parquet")
+    assert full["gate"]["by"] == "rankers" and full["gate"]["strength"] == 1.0 and np.allclose(got_r["prob"], got_r["belief"])
+    assert got_r.set_index(by).index.sort_values().equals(a.set_index(by).index.sort_values())
+    assert (got_r.groupby("molecule_id")["prob"].sum() <= 1 + 1e-6).all() and full["gate"]["one_by_one"] != g["one_by_one"]
+
+    # ---- a chain that cannot be read: the list that follows it stops (by stages: the main list); main says so and is written
+    lost = _linked(pack_c, tmp / "pack_lost", without=("gate_main_columns_K.txt",))
+    for errors in ("raise", "molecule"):
+        with pytest.raises(Exception, match="gate_main_columns_K.txt"):
+            infer.run(test, lost, tmp / "c_lost" / "submission.csv", which="chain", errors=errors, **few)
+    stage = infer.run(test, lost, tmp / "c_lost_stage" / "submission.csv", which="chain", errors="stage", **few)
+    assert stage["fallbacks"] == ["the gate's chain"] and "gate_main_columns_K.txt" in stage["gate"]["error"]
+    kept = infer.run(test, lost, tmp / "c_lost_main" / "submission.csv", errors="raise", **few)
+    assert kept["fallbacks"] == [] and "gate_main_columns_K.txt" in kept["gate"]["error"]
+    for name in ("c_lost_stage", "c_lost_main"):
+        assert (tmp / name / "submission.csv").read_bytes() == (tmp / "c_small" / "submission.csv").read_bytes()
+        assert "belief" not in pd.read_parquet(tmp / name / "zinfer_candidates.parquet").columns
+    assert any(x.startswith("ZINFER gate: the pack's chain was not read (") and "the list main keeps the constants" in x for x in infer.lines(kept))
+    known = infer.run(test, pack_c, tmp / "c_known" / "submission.csv", which="known", errors="raise", **few)
+    assert "gate" not in known                                               # a list that goes through no gate has nothing to say of it
+
+
 def test_a_molecule_that_breaks_a_step_costs_that_molecule_only(kaggle, monkeypatch):
     tmp, calls = kaggle["tmp"], {"n": 0}
     pick = libev.Library.pick
@@ -436,3 +552,34 @@ def test_the_list_with_the_derivatives_is_the_main_list_plus_lane_4(kaggle):
     lines_some = infer.lines(some)
     assert any(x.startswith("ZINFER lane 4:") and f"{len(asked) - 3} more were not asked" in x for x in lines_some)
     assert any(x.startswith("ZINFER TIME SHORT") for x in lines_some)
+
+    # ---- the three sets through the gate that reads them: the lab on this Phase 1, its chain in a copy of the pack
+    lab = gate.run(tmp / "rank4", w["folds"], tmp / "bench", tmp / "gate4", procs=2, rounds=20)
+    assert set(lab["lists"]) == {"main", "derived"}
+    pack4g = _linked(pack4, tmp / "pack4g")
+    use = gate.pack(tmp / "gate4", pack4g, "columns", 1.0)
+    assert set(use["lists"]) == {"main", "derived"} and use["lists"]["derived"]["kinds"] == ["K", "P", "D"]
+    assert any(n.startswith("D_") for n in use["lists"]["derived"]["features"]) and not any(n.startswith("D_") for n in use["lists"]["main"]["features"])
+    same = infer.run(kaggle["test"], pack4g, tmp / "derived_g" / "submission.csv", pubchem=pubchem, which="derived", procs=2, errors="raise", device="cpu")
+    assert (tmp / "derived_g" / "submission.csv").read_bytes() == out.read_bytes()             # derived is the list it was
+    assert same["gate"]["chain"] == "derived" and same["gate"]["follows"] is False and set(same["gate"]["one_by_one"]) == {"K", "P", "D"}
+    c4 = infer.run(kaggle["test"], pack4g, tmp / "chain4" / "submission.csv", pubchem=pubchem, which="chain4", procs=2, errors="raise", device="cpu")
+    g4 = pd.read_parquet(tmp / "chain4" / "zinfer_candidates.parquet")
+    assert c4["list"] == "chain4" and c4["gate"]["chain"] == "derived" and c4["gate"]["follows"] is True and c4["D_by"] == info["D_by"]
+    assert c4["fallbacks"] == [] and c4["failed"] == [] and c4["lane4"]["in_the_set"] == l4["in_the_set"]
+    key = ["molecule_id", "set", "key14"]
+    assert g4.set_index(key).index.sort_values().equals(got.set_index(key).index.sort_values())  # the candidates of derived, all three sets
+    held = g4.groupby(["molecule_id", "set"])["prob"].sum().unstack().fillna(0.0)
+    assert np.allclose(g4["prob"], g4["belief"]) and (held["K"] + held["P"] + held["D"] / rank.DISCOUNT <= 1 + 1e-6).all()
+    assert held["K"].nunique() > len(asked) // 2 and float(held["D"].sum() / len(asked)) == pytest.approx(c4["gate"]["one_by_one"]["D"], abs=2e-4)
+    said4 = infer.lines(c4)
+    assert any(x.startswith("ZINFER list chain4: ") and ", D by its " in x for x in said4) and any(x.startswith("ZINFER lane 4:") for x in said4)
+    assert sum(x.startswith("ZINFER gate: the list chain4 follows it at strength 1") for x in said4) == 1
+    assert sum(x.startswith("ZINFER gate reads, by the ") and " | among the derivatives for " in x and len(x) <= 400 for x in said4) == 1
+    two = infer.run(kaggle["test"], pack4g, tmp / "chain_g" / "submission.csv", pubchem=pubchem, which="chain", procs=2, limit=12, errors="raise",
+                    device="cpu")                                           # the list chain of the same pack: the chain of the two sets
+    assert two["gate"]["chain"] == "main" and "lane4" not in two and set(pd.read_parquet(tmp / "chain_g" / "zinfer_candidates.parquet")["set"]) == {"K", "P"}
+    stage4 = infer.run(kaggle["test"], pack, tmp / "stage4" / "submission.csv", pubchem=pubchem, which="chain4", procs=1, limit=12, errors="stage",
+                       device="cpu")                                        # neither a chain nor lane 4 in the pack: by stages, the main list
+    assert stage4["fallbacks"] == ["the gate's chain", "lane 4 (the table of the parents)"] and "gate" not in stage4
+    assert any("NO derivatives" in line for line in infer.lines(stage4))

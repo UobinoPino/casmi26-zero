@@ -24,9 +24,14 @@ similarity: the two lists that tell, on the board, how much of the test each lan
   D        the derivatives of the known structures nearest to the query (lane 4, casmi26.zero.lane4, with the parents
            chosen as the bench chose them), what K and P hold left out, by rank_D.txt
 so that a submission of `derived` next to one of `main` says what lane 4 is worth on the board.
+--list chain is the main list through a gate that reads the sets, when the pack holds a chain of casmi26.zero.gate
+(cluster/zero_pack.sh with ZPACK_GATE): P(the answer is in the set) is then what the chain says of that query's sets,
+at the pack's strength (the geometric mean with the constants), instead of the same constant for every query. --list
+chain4 is `derived` through that gate. A pack that holds a chain makes every list that goes through the gate say what
+the chain reads of the file (ZINFER gate); main and derived keep the constants, and are the lists they were.
 
     python -m casmi26.zero.infer --test test.parquet --pack PACK --out submission.csv [--pubchem pubchem_smiles.parquet]
-        [--list main|known|library|derived] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
+        [--list main|known|library|derived|chain|chain4] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
 --hours is the time the run may take (Kaggle stops a notebook at nine hours and gives no score). The two steps that
 cost a query at a time are then held to it: the candidates' pieces, and lane 4 with the pieces of its derivatives,
 which come last so that the main list is whole before any derivative is asked for. When the time is short, the
@@ -37,7 +42,8 @@ molecule with it, and would hold the run to the end. Without it nothing is cut. 
 with or without it.
 PACK (cluster/zero_pack.sh): enc_all.pt, rank_K.txt, rank_P.txt, rank.json, bench.json, molecules.parquet (the split's),
 coconut.parquet, the training spectra (the cache of casmi26.zero.encdata, in PACK itself or in PACK/lib) and, when the
-rankers read the judge, judge_all.pt; when they read the simulator, sim_all.pt; for the list derived, rank_D.txt.
+rankers read the judge, judge_all.pt; when they read the simulator, sim_all.pt; for the list derived, rank_D.txt; for
+the lists chain and chain4, gate.json and the chain's models (gate_LIST_BY_SET.txt).
 --errors says what an error may cost. molecule (the default, Kaggle's): a molecule that breaks a step loses that step
 and is counted, a step that breaks as a whole stops the run, because a list that silently lacks a lane would be read on
 the board as that lane's worth. raise: the first error stops the run. stage: a step that fails falls back on what the
@@ -68,8 +74,9 @@ from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, CLEAN, instrument_family
 
-LISTS = ("main", "known", "library", "derived")
-GATED = ("main", "derived")                                  # the lists that read PubChem and go through the gate
+LISTS = ("main", "known", "library", "derived", "chain", "chain4")
+GATED = ("main", "derived", "chain", "chain4")               # the lists that read PubChem and go through the gate
+FOLLOWS = {"chain": "main", "chain4": "derived"}             # the lists that follow the pack's chain, and the list whose sets each has
 ERRORS = ("molecule", "raise", "stage")
 PPM, TOP, SHORT, GUESSES = 10.0, 300, 50, 25
 TAIL = 0.15         # the share of a run's time kept for what follows the steps that may be cut
@@ -577,6 +584,9 @@ def read_pack(pack: Path) -> dict:
         out["temperature"] = r.get("temperature", {})
         out["bench_board"] = {name: v.get("board") for name, v in (r.get("variants") or {}).items()}
         out["found"].append("rank.json")
+    if (pack / "gate.json").exists():                         # a chain of casmi26.zero.gate: the gate that reads the sets
+        out["gate"] = json.loads((pack / "gate.json").read_text())
+        out["found"].append("gate.json")
     return out
 
 
@@ -684,6 +694,10 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
     cfgp = read_pack(pack)
     kag, order = cfgp["kaggle"], cfgp["order"]
+    like = FOLLOWS.get(which, which)                          # the list whose lanes and sets this one has
+    if which in FOLLOWS and not cfgp.get("gate"):             # said before any lane runs: on Kaggle that is hours
+        fallback("the gate's chain", FileNotFoundError(f"{pack / 'gate.json'}: the pack holds no chain (cluster/zero_pack.sh with ZPACK_GATE)"),
+                 f"the constants: the list is {like}")
     for name in ("bench.json", "rank.json"):
         if name not in cfgp["found"]:
             fallback(f"{name} of the pack", FileNotFoundError(str(pack / name)), "the code's defaults")
@@ -722,7 +736,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     if not len(todo):
         raise RuntimeError(f"no molecule of {test} has a spectrum the encoder can read")
     whole, emb = None, None
-    if which == "derived":                                    # lane 4 chooses its parents among every known structure
+    if like == "derived":                                     # lane 4 chooses its parents among every known structure
         try:
             if "D" not in kag:
                 raise KeyError("rank.json has no set D: the bench ran without lane 4 (cluster/zero_lane4.sh, then cluster/zero_rank.sh)")
@@ -895,19 +909,24 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     base = kag.get("encoder_column", "logit")
     t["score"] = np.nan_to_num(t[base].to_numpy(np.float64), nan=-50.0)       # the encoder's own order, until a ranker speaks
     t["final"], t["prob"] = np.nan, np.nan
-    by = {}
+    by, within = {}, {}
+
+    def ranked(kind: str, sel: np.ndarray) -> np.ndarray:
+        """What the pack's ranker of a set gives the set's candidates."""
+        import lightgbm as lgb
+
+        booster = lgb.Booster(model_file=str(pack / f"rank_{kind}.txt"))
+        feats = list(cfgp["features"][kind])
+        if booster.feature_name() != feats:
+            raise ValueError(f"rank_{kind}.txt reads {booster.feature_name()}, rank.json says {feats}")
+        return booster.predict(t.loc[sel, feats].to_numpy(np.float32), num_threads=max(1, procs))
+
     for kind in kinds:
         sel = (t["set"] == kind).to_numpy()
         by[kind], temp = "encoder", float((cfgp.get("temperature") or {}).get(f"encoder_{kind}", 1.0) or 1.0)
         if sel.any() and kag[kind]["by"] == "ranker":
             try:
-                import lightgbm as lgb
-
-                booster = lgb.Booster(model_file=str(pack / f"rank_{kind}.txt"))
-                feats = list(cfgp["features"][kind])
-                if booster.feature_name() != feats:
-                    raise ValueError(f"rank_{kind}.txt reads {booster.feature_name()}, rank.json says {feats}")
-                t.loc[sel, "score"] = booster.predict(t.loc[sel, feats].to_numpy(np.float32), num_threads=max(1, procs))
+                t.loc[sel, "score"] = ranked(kind, sel)
                 by[kind], temp = "ranker", float(kag[kind]["temperature"] or 1.0)
             except Exception as err:  # noqa: BLE001
                 fallback(f"the {kind} ranker", err, "the encoder's order in that set")
@@ -917,7 +936,47 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             starts, sizes = table.groups(t.loc[sel, "gid"].to_numpy())
             p = _softmax(t.loc[sel, "score"].to_numpy(np.float64) / temp, starts, sizes)
             t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
+            within[kind] = (sel, sizes, p)                    # the candidates' chances inside their set
         info[f"{kind}_by"], info[f"{kind}_temperature"] = by[kind], temp
+
+    # ---- the gate that reads the sets, when the pack holds a chain of the lab (casmi26.zero.gate): every list that goes
+    # through the gate says what the chain reads of the file; chain and chain4 follow it, the others keep the constants
+    chain = cfgp.get("gate") if which in GATED else None
+    follows = which in FOLLOWS and bool(chain)
+    if chain:
+        try:
+            from casmi26.zero import gate as zgate
+
+            def listed_by(kind: str) -> np.ndarray:           # what the chain summarises a set by: as the lab did
+                sel = (t["set"] == kind).to_numpy()
+                if chain.get("by") != "rankers":
+                    return np.nan_to_num(t.loc[sel, base].to_numpy(np.float64), nan=-50.0)
+                return t.loc[sel, "score"].to_numpy(np.float64) if by[kind] == "ranker" or not sel.any() else ranked(kind, sel)
+
+            post, told, where, read_ = zgate.read_file(chain, pack, t, kinds, {kind: listed_by(kind) for kind in kinds}, kag["priors"], procs)
+
+            def through(prior: dict) -> np.ndarray:           # every candidate's chance with these chances of the sets
+                out = t["prob"].to_numpy(np.float64).copy()
+                for kind, (sel, sizes, p) in within.items():
+                    out[sel] = np.repeat(np.asarray(prior[kind], np.float64)[where[kind]], sizes) * p
+                return out
+
+            mol, kind_of = t["mol"].to_numpy(), t["set"].to_numpy()
+            new = through(told)
+            first0 = pd.Series(t["prob"].to_numpy(np.float64)).groupby(mol).idxmax().to_numpy()
+            first1 = pd.Series(new).groupby(mol).idxmax().to_numpy()
+            other = first0 != first1
+            read_.update(follows=follows, firsts={"other": int(other.sum()), "of": int(len(first0)), **{
+                str(k): int(v) for k, v in pd.Series([f"{a}>{b}" for a, b in zip(kind_of[first0[other]], kind_of[first1[other]])],
+                                                     dtype=object).value_counts().items()}})
+            belief = through(post) if follows else None
+            info["gate"] = read_
+            if follows:                                       # the list's order: the chain at the pack's strength; what it expects: the chain's own word
+                t["prob"], t["belief"] = new, belief
+        except Exception as err:  # noqa: BLE001
+            info["gate"] = {"error": f"{type(err).__name__}: {err}"}
+            if follows:
+                fallback("the gate's chain", err, f"the constants: the list is {like}")
     if which in GATED:
         t["final"] = np.log(np.maximum(t["prob"].to_numpy(np.float64), 1e-300))
     elif which == "known":
@@ -933,12 +992,13 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     cache.seed(known["smiles"], known["metric_key"])
     total = rows.groupby("mol").size().to_dict()
     lists, need = {}, set(total)
+    said = "belief" if "belief" in rows.columns else "prob"   # a candidate's chance as the gate says it (a list that follows the chain: the chain's)
     for depth in (SHORT, 4 * SHORT, None):
         part = rows[rows["mol"].isin(need)] if depth is None else rows[rows["mol"].isin(need) & (rows["r"] <= depth)]
         part = part.assign(metric_key=cache.get(part["smiles"], procs))
         part = part[part["metric_key"].notna()]
         # a structure's chance is that of every drawing of it among the candidates looked at (the list keeps the first)
-        part = part.assign(chance=part.groupby(["mol", "metric_key"], sort=False)["prob"].transform("sum") if len(part) else np.float64(0.0))
+        part = part.assign(chance=part.groupby(["mol", "metric_key"], sort=False)[said].transform("sum") if len(part) else np.float64(0.0))
         for i, g in part.drop_duplicates(["mol", "metric_key"]).groupby("mol", sort=False):
             if len(g) >= GUESSES or depth is None or total[i] <= depth:
                 lists[int(i)] = g.head(GUESSES)
@@ -976,8 +1036,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         library={"molecules_with_a_measured_candidate": int((measured > 0).sum()), "strong_match": int((top_lib >= STRONG).sum()),
                  "strong": STRONG, "copies_left_out": int(copies)},
         first_from={str(k): int(v) for k, v in best["set"].value_counts().items()},
-        first_probability={"median": float(best["prob"].median()) if len(best) else None,
-                           "under_0.1": int((best["prob"] < 0.1).sum())} if which in GATED else None,
+        first_probability={"median": float(best[said].median()) if len(best) else None,
+                           "under_0.1": int((best[said] < 0.1).sum())} if which in GATED else None,
         list_length={"full": int((length == GUESSES).sum()), "empty": int((length == 0).sum()), "median": float(np.median(length)) if n else 0.0},
         priors=kag["priors"], pack=pack.name, pubchem=pubchem.name if n_read else None, seconds=round(time.time() - start, 1),
         failed=[{"molecule": str(names[i]), "step": step, "error": text} for i, step, text in (failed or [])])
@@ -1069,6 +1129,29 @@ def mass_line(m: dict) -> str:
     return out
 
 
+def gate_lines(g: dict, which: str) -> list[str]:
+    """What the pack's chain read of the file, then what the list does with it (two lines: scripts/ship_zero.sh shows
+    400 characters of each)."""
+    if "error" in g:
+        return [f"ZINFER gate: the pack's chain was not read ({g['error'][:200]}): the list {which} keeps the constants"]
+    name = {"K": "among the known structures", "P": "in PubChem's set", "D": "among the derivatives"}
+    cells = []
+    for k, v in g["one_by_one"].items():
+        whole = g["as_a_whole"].get(k, 0.0) * (g.get("discount", 1.0) if k == "D" else 1.0)
+        cells.append(f"{name.get(k, k)} for {v:.1%} read one by one, {whole:.1%} read as a whole"
+                     + (f" (within {g['spread'][k]:.0%})" if g.get("spread", {}).get(k) else "") + f", the constants say {g['constants'].get(k, 0.0):.1%}")
+    flat = [k for k, v in g["learnt"].items() if v != "model"]
+    f, b = g["firsts"], (g.get("bench") or {}).get("change")
+    moves = ", ".join(f"{k} {v:,}" for k, v in f.items() if ">" in k)
+    return [f"ZINFER gate reads, by the {g['by']}, where the answers of this file's molecules are: " + " | ".join(cells),
+            "ZINFER gate: "
+            + (f"the list {which} follows it at strength {g['strength']:g}: its first structure is another than the constants' for "
+               if g.get("follows") else f"the list {which} keeps the constants; at strength {g['strength']:g} the first structure would be another for ")
+            + f"{f['other']:,} of {f['of']:,} molecules" + (f" ({moves})" if moves else "")
+            + (f"; on the bench the chain was worth {b['board']:+.4f} ({b['board_calibrated']:+.4f} as September paid it)" if b else "")
+            + (f"; no model for {', '.join(flat)}: the share of the bench stands for it" if flat else "")]
+
+
 def expects_line(x: dict, which: str) -> str:
     """expectation as a log line."""
     by = ", ".join(f"from {k} for {v['right']:.1%} of its {v['lists']:,} lists" for k, v in x["first_by_set"].items())
@@ -1081,6 +1164,7 @@ def lines(info: dict) -> list[str]:
     lib, kw, pw, ln = info["library"], info["known_window"], info["pubchem_window"], info["list_length"]
     n = max(info["molecules"], 1)
     enc = info.get("encoder") or {}
+    under = "the chain" if info["list"] in FOLLOWS else "the board's shares"
     out = [*([f"ZINFER encoders: {enc['encoders']} read as one ({_members(enc)}; steps up to {enc.get('step')})"] if enc.get("encoders") else []),
            f"ZINFER {info['molecules']:,} molecules, {info['spectra']:,} spectra ({info['spectra_with_peaks']:,} with peaks); "
            f"{info['with_query']:,} molecules have a query, {info['more_than_max_spec']:,} more spectra than the encoder reads; collision "
@@ -1110,13 +1194,15 @@ def lines(info: dict) -> list[str]:
               f"first place, {l4.get('in_the_first_5', 0):,} derivatives are among the first 5"] if (l4 := info.get("lane4")) else []),
            f"ZINFER list {info['list']}: " + (f"K by its {info.get('K_by')}, P by its {info.get('P_by')}"
                                               + (f", D by its {info.get('D_by')}" if info.get("D_by") else
-                                                 ", NO derivatives" if info["list"] == "derived" else "") if info["list"] in GATED else
+                                                 ", NO derivatives" if FOLLOWS.get(info["list"], info["list"]) == "derived" else "")
+                                              if info["list"] in GATED else
                                               f"K by its {info.get('K_by')}" if info["list"] == "known" else "by the library's similarity")
            + "; the first candidate comes from "
            + (", ".join(f"{k} {v:,} ({v / n:.1%})" for k, v in info["first_from"].items()) or "nowhere")
-           + (f"; its probability under the board's shares: median {info['first_probability']['median']:.3f}, under 0.1 for "
+           + (f"; its probability under {under}: median {info['first_probability']['median']:.3f}, under 0.1 for "
               f"{info['first_probability']['under_0.1']:,}" if info.get("first_probability") and info["first_probability"]["median"] is not None
               else ""),
+           *(gate_lines(info["gate"], info["list"]) if info.get("gate") else []),
            *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "
            f"median length {ln['median']:.0f} | {info['seconds']:.0f} s on {info['device']}",

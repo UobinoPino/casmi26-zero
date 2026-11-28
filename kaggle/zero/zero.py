@@ -6,11 +6,12 @@ Attached through the kernel's metadata, which scripts/ship_zero.sh writes:
   casmi26-wheels    rdkit, built for this image's Python
   casmi26-zero      the pack of cluster/zero_pack.sh: the encoder, the two rankers, the known structures, the training
                     spectra the library compares with, and the lists the cluster made of the visible test
-  casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the lists main and derived only)
+  casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the lists main, derived, chain and chain4)
 LIST says which list is written: main (the gate over the known structures and PubChem), known (the known structures
 alone, by their ranker), library (only the candidates with a reference spectrum, by its similarity) or derived (main
-with the derivatives of known structures, lane 4, as a third set of the gate). PACK is the pack's dataset.
-scripts/ship_zero.sh sets both.
+with the derivatives of known structures, lane 4, as a third set of the gate); chain and chain4 are main and derived
+through the gate that reads the sets, for a pack that holds a chain (cluster/zero_pack.sh with ZPACK_GATE). PACK is the
+pack's dataset. scripts/ship_zero.sh sets both.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -81,7 +82,7 @@ print(f"ZINFER pack {PACK} of {note.get('made')} (commit {note.get('commit') or 
       f"the cluster wrote", flush=True)
 
 pubchem = sorted(p for folder in under("casmi26-zero-db") for p in folder.rglob("pubchem_smiles*.parquet"))
-if LIST in ("main", "derived"):
+if LIST in ("main", "derived", "chain", "chain4"):
     if not pubchem:
         raise RuntimeError(f"no pubchem_smiles.parquet under casmi26-zero-db: the list {LIST} needs it")
     rows, want = pq.ParquetFile(pubchem[0]).metadata.num_rows, (note.get("pubchem") or {}).get("rows")

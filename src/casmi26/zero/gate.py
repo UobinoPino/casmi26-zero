@@ -35,24 +35,39 @@ Besides  two looks at the constant gate itself. Inside a set that holds the answ
          And the constants with PubChem's share halved, doubled, quadrupled: the crudest gate there is after the
          constants. Where a tilt gains, the softmaxes already say something of which set holds the answer (a flat one
          holds it less often) that constants cannot use; a chain is worth its models by what it adds to the best tilt.
+Shares   a chain also says what a file is made of: the share of its queries whose set holds the answer, read from the
+         mean of what it says of them, placed between what it says on the bench of a set that holds the answer and of
+         one that does not. That is the file's share as far as a set looks in the file as its kind does on the bench.
+         The lab checks the reading where it knows the answer: the panel weighed again so that a set holds the answer
+         of fewer or of more queries, what the chain reads then (each fold against the others' means), and how far the
+         reading of a file of 400 queries goes by chance (ZGATE ..., what a file is made of).
+Kernel   --pack copies one chain (BY) into a pack of cluster/zero_pack.sh: gate.json, the models' files and the strength
+         the lists `chain` and `chain4` of casmi26.zero.infer follow it with. Every list of such a pack that goes
+         through the gate says what the chain reads of its file (ZINFER gate); the lists main and derived keep the
+         constants. A chain is of one Phase 1: a pack whose rank.json is of another is refused.
 
     python -m casmi26.zero.gate --rank RANK --folds SPLIT --lanes BENCH --out OUT [--procs 28]
+    python -m casmi26.zero.gate --out OUT --pack PACK --by columns|rankers --strength 0.5
 RANK is the folder of casmi26.zero.rank (table.parquet, oof.parquet, rank.json). Writes OUT/gate.json and the chains fit
-on every fold (gate_LIST_BY_SET.txt: LIST main or derived, BY columns or rankers), which no kernel reads yet. The log
-ends with the lines to read (ZGATE).
+on every fold (gate_LIST_BY_SET.txt: LIST main or derived, BY columns or rankers), which a kernel reads only from a pack
+they were copied into. The log ends with the lines to read (ZGATE).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
-from casmi26.zero import bench, rank
+from casmi26.zero import bench, rank, table
 
 PARAMS = {"objective": "binary", "learning_rate": 0.05, "num_leaves": 7, "min_data_in_leaf": 40, "feature_fraction": 0.8, "lambda_l2": 1.0,
           "max_bin": 63, "verbosity": -1, "seed": 0, "deterministic": True, "force_row_wise": True,
@@ -69,6 +84,8 @@ CLIP = 1e-6
 MARGIN = 0.005                                                # a model is kept when its loss out of fold is this much under its share's
 TILTS = (0.5, 2.0, 4.0)                                       # the constants again, with PubChem's share times these
 NOISE = 6
+FILE, DRAWS = 400, 200                                        # the size of the file the shares' reading is checked for, and its draws
+SAID = {"K": "K", "P": "P where K does not hold it", "D": "D where neither does"}   # what each model of the chain is asked
 
 
 def _log(message: str, start: float) -> None:
@@ -133,22 +150,43 @@ def weights(q: pd.DataFrame, worlds) -> np.ndarray:
     return w / w[w > 0].mean() if (w > 0).any() else w
 
 
-def features(q: pd.DataFrame, where: dict, sets: dict, scores: dict, temps: dict) -> tuple[np.ndarray, list]:
+def features(q: pd.DataFrame, where: dict, sets: dict, scores: dict, temps: dict, names=None) -> tuple[np.ndarray, list]:
     """The chain's columns, one row per query: the summary of each of its sets (NaN where it has none) and the query's
-    own facts. scores, temps: {kind: what the set's candidates are listed by, its temperature}."""
-    names, cols = [], []
+    own facts. scores, temps: {kind: what the set's candidates are listed by, its temperature}. names: the columns a
+    saved chain reads, in its order (one the table cannot give is an error); None: every column the table has a value
+    for, as the lab fits a chain."""
+    got = {}
     for kind, s in sets.items():
         ev = {c: s.t[c].to_numpy(np.float64) for c in [*EVIDENCE, *MADE.get(kind, [])] if c in s.t.columns}
-        ev = {c: v for c, v in ev.items() if np.isfinite(v).any()}
+        if names is None:
+            ev = {c: v for c, v in ev.items() if np.isfinite(v).any()}
         for name, v in summary(scores[kind], s.starts, s.sizes, temps[kind], ev).items():
             full = np.full(len(q), np.nan)
             full[where[kind]] = v
-            names.append(f"{kind}_{name}")
-            cols.append(full)
+            got[f"{kind}_{name}"] = full
     for c in ABOUT:
-        names.append(c)
-        cols.append(q[c].to_numpy(np.float64))
-    return np.column_stack(cols).astype(np.float32), names
+        got[c] = q[c].to_numpy(np.float64)
+    names = list(got) if names is None else list(names)
+    missing = [n for n in names if n not in got]
+    if missing:
+        raise KeyError(f"the chain reads {missing}, which the table of this file does not hold: the pack's rankers and its gate "
+                       "are not of the same Phase 1")
+    return np.column_stack([got[n] for n in names]).astype(np.float32), names
+
+
+def file_sets(t: pd.DataFrame, kinds) -> tuple[pd.DataFrame, dict, dict]:
+    """The sets of a query file's table (casmi26.zero.infer: one query per molecule, the rows of a set together, the
+    sets numbered by gid) as `features` takes them: the queries (one row per molecule that has a set), {kind: the query
+    of every set, in the sets' order} and {kind: the set's rows with their starts and sizes}."""
+    q = t.drop_duplicates("mol")[["mol", *ABOUT]].sort_values("mol", kind="stable").reset_index(drop=True)
+    at = q["mol"].to_numpy()
+    where, sets = {}, {}
+    for kind in kinds:
+        rows = t[t["set"] == kind]
+        starts, sizes = table.groups(rows["gid"].to_numpy())
+        sets[kind] = SimpleNamespace(kind=kind, t=rows, starts=starts, sizes=sizes)
+        where[kind] = np.searchsorted(at, rows["mol"].to_numpy()[starts]).astype(np.int64)
+    return q, where, sets
 
 
 # ---- the chain ----------------------------------------------------------------------------------------
@@ -244,6 +282,13 @@ def chain(q: pd.DataFrame, x: np.ndarray, names: list, kinds, rounds: int = 0, p
             g = models[kind].feature_importance("gain")
             info[kind].update(final_rounds=n, gain={f: round(float(v / max(g.sum(), 1e-12)), 4)
                                                     for f, v in sorted(zip(names, g), key=lambda fv: -fv[1]) if v > 0})
+            # what the model says on the bench of a set that holds the answer and of one that does not (p: its answers
+            # out of fold), and how well a file's share is read from that
+            try:
+                info[kind].update(means=means(p, y, w, train), shift=reading_check(p, y, w, fold, train))
+            except Exception as err:  # noqa: BLE001  (a look aside: the chain and its measure stand without it)
+                info[kind].update(means=None, shift=None)
+                print(f"ZGATE warning: what a file is made of could not be read for the set {kind} ({type(err).__name__}: {err})", flush=True)
         free = free & ~(y > 0)
     return out, info, models
 
@@ -261,6 +306,85 @@ def posterior(p: dict, kinds) -> dict:
 def blend(post: dict, priors: dict, strength: float) -> dict:
     """The geometric mean of the constants and the chain's probabilities: strength 1 is the chain, 0 the constants."""
     return {kind: np.where(v > 0, float(priors.get(kind, 0.0)) ** (1.0 - strength) * v ** strength, 0.0) for kind, v in post.items()}
+
+
+# ---- what a file is made of ---------------------------------------------------------------------------
+def means(p, y, w, rows) -> dict | None:
+    """What a model of the chain says on average of the sets that hold the answer (with) and of those that do not
+    (without), over the queries `rows` by their weights; None when one of the two is not among them."""
+    p, y, w = np.asarray(p, np.float64), np.asarray(y, np.float64), np.asarray(w, np.float64) * rows
+    a, b = float((w * (y > 0)).sum()), float((w * (y == 0)).sum())
+    if not a > 0 or not b > 0:
+        return None
+    return {"with": round(float((w * p * (y > 0)).sum() / a), 6), "without": round(float((w * p * (y == 0)).sum() / b), 6)}
+
+
+def shares(p, w, told: dict | None) -> float | None:
+    """The share of the queries whose set holds the answer, read from the mean of what the model says of them: on the
+    bench it says told["with"] on average of a set that holds the answer and told["without"] of one that does not, so
+    a file whose mean stands between the two holds the answer in that proportion. It is the file's share when a set
+    looks in the file as its kind does on the bench; a model whose two means are not apart reads nothing (None).
+    w: what each query counts."""
+    p, w = np.asarray(p, np.float64), np.asarray(w, np.float64)
+    if not told or not len(p) or not w.sum() > 0 or told["with"] - told["without"] < 0.01:
+        return None
+    return float(np.clip(((w * p).sum() / w.sum() - told["without"]) / (told["with"] - told["without"]), 0.0, 1.0))
+
+
+def moved(p, prior: float, share: float) -> np.ndarray:
+    """Probabilities learnt where the share was `prior`, as they are where it is `share` (Bayes' rule)."""
+    p = np.asarray(p, np.float64)
+    a, b = share / prior * p, (1 - share) / (1 - prior) * (1 - p)
+    return a / np.maximum(a + b, 1e-300)
+
+
+def file_shares(p: dict, told: dict, kinds) -> dict:
+    """What a file is made of, as a chain reads it as a whole: {kind: the share of its queries whose set of that kind
+    holds the answer, "nowhere": the share no set does}. p: the chain's answers, one per query (0: no such set);
+    told: {kind: {"by": "model" or "share", "share": the share the model learnt with, "means": what it says on the
+    bench}}. A set left to its share, or whose model reads nothing, counts that share of the queries the sets before
+    it leave. A query counts for a set by the chance that no set before holds its answer."""
+    n = len(next(iter(p.values()))) if p else 0
+    left, out = np.ones(n), {}
+    for kind in kinds:
+        there, prior, r = p[kind] > 0, float(told[kind]["share"]), p[kind]
+        share = shares(p[kind][there], left[there], told[kind].get("means")) if told[kind]["by"] == "model" and 0 < prior < 1 else None
+        if share is None:
+            out[kind] = round(float((left * r).sum() / max(n, 1)), 4)
+        else:                                                 # the share read, of the queries that have such a set and are still open
+            out[kind] = round(float(share * left[there].sum() / max(n, 1)), 4)
+            r = np.where(there, moved(np.clip(p[kind], CLIP, 1 - CLIP), prior, float(np.clip(share, 0.001, 0.999))), 0.0)
+        left = left * (1.0 - r)
+    out["nowhere"] = round(max(1.0 - sum(out.values()), 0.0), 4)
+    return out
+
+
+def reading_check(p, y, w, fold, rows, n: int = FILE, draws: int = DRAWS, seed: int = 0) -> dict | None:
+    """Whether a model of the chain reads what a file is made of, where the answer is known: the queries it was asked
+    (rows), weighed again so that the set holds the answer of fewer, of as many and of more of them (true); the share
+    read from their out-of-fold answers, each against the means of the folds it is not in (read); and how far the
+    reading of a file of n queries drawn from them goes (spread: its standard deviation over the draws)."""
+    p, y, w, fold = np.asarray(p, np.float64), np.asarray(y, np.float64), np.asarray(w, np.float64), np.asarray(fold)
+    rows = rows & (fold >= 0)
+    base = _share(y, w, rows)
+    m1, m0 = np.full(len(p), np.nan), np.full(len(p), np.nan)
+    for f in sorted(set(fold[rows])):
+        told = means(p, y, w, rows & (fold != f))
+        if told is not None:
+            m1[rows & (fold == f)], m0[rows & (fold == f)] = told["with"], told["without"]
+    rows = rows & np.isfinite(m1)
+    if not 0 < base < 1 or not rows.any() or float(np.nanmean(m1[rows] - m0[rows])) < 0.01:
+        return None
+    p, y, w, gap, off = p[rows], y[rows], w[rows], (m1 - m0)[rows], (p - m0)[rows]
+    rng = np.random.default_rng(seed)
+    out = {"true": [], "read": [], "spread": [], "n": int(n)}
+    for target in (0.6 * base, base, 1.0 - 0.6 * (1.0 - base)):
+        again = w * np.where(y > 0, target / base, (1.0 - target) / (1.0 - base))
+        out["true"].append(round(float((again * y).sum() / again.sum()), 4))
+        out["read"].append(round(float(np.clip((again * off).sum() / (again * gap).sum(), 0.0, 1.0)), 4))
+        pick = rng.choice(len(p), size=(draws, n), p=again / again.sum())
+        out["spread"].append(round(float(np.std(np.clip(off[pick].sum(axis=1) / gap[pick].sum(axis=1), 0.0, 1.0))), 4))
+    return out
 
 
 def inside(sets, score, temp: float) -> dict | None:
@@ -283,6 +407,13 @@ def inside(sets, score, temp: float) -> dict | None:
 # ---- the lab ------------------------------------------------------------------------------------------
 def line(name: str, r: dict) -> str:
     return rank.line(name, r).replace(f"ZRANK {name:24}", f"ZGATE {name:30}", 1)
+
+
+def mark(report: dict) -> str:
+    """What tells one Phase 1 from another (rank.json): the rounds its folds chose, its temperatures, its columns, its
+    priors. A chain reads sets summarised with them, so it is of that Phase 1 only."""
+    told = {name: report.get(name) for name in ("kaggle", "temperature", "features", "rounds", "final_rounds")}
+    return hashlib.md5(json.dumps(told, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
 def read(rank_dir) -> tuple[pd.DataFrame, dict, dict, dict]:
@@ -318,7 +449,8 @@ def run(rank_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int 
     rng = np.random.default_rng(seed)
     strengths = tuple(float(a) for a in (strengths or STRENGTHS))
     label = {a: "" if a == 1 else ", half" if a == 0.5 else f", x{a:g}" for a in strengths}
-    res = {"lists": {}, "strengths": list(strengths), "params": PARAMS, "rank": str(rank_dir), "discount": rank.DISCOUNT}
+    res = {"lists": {}, "strengths": list(strengths), "params": PARAMS, "rank": str(rank_dir), "discount": rank.DISCOUNT,
+           "phase1": mark(report)}
     _log(f"table: {len(t):,} rows, sets " + ", ".join(f"{k} {len(s.starts):,}" for k, s in all_sets.items()) + f", worlds {''.join(judge.worlds)}", start)
     said, written = [], set()
     print("ZGATE MRR@25 out of fold by role and world, then what the list would score on the board if the worlds' shares are right", flush=True)
@@ -384,6 +516,12 @@ def run(rank_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int 
                 + (", reads " + ", ".join(f"{f} {v:.2f}" for f, v in list(i["gain"].items())[:4]) if i.get("gain") else "")
                 + ("" if i["by"] == "model" else " > nothing learnt: the share stands for it")
                 for k, i in got["chains"][by]["sets"].items()))
+            cells = [f"{SAID[k]}: the set holds the answer of " + " / ".join(f"{v:.0%}" for v in s["true"]) + " of the queries > read as "
+                     + " / ".join(f"{v:.0%}" for v in s["read"]) + f" (a file of {s['n']}: within {max(s['spread']):.0%}, two times in three)"
+                     for k, i in got["chains"][by]["sets"].items() if (s := i.get("shift"))]
+            if cells:
+                said.append(f"ZGATE {which}, by the {by}, what a file is made of as the chain reads it, on the panel weighed again: "
+                            + " | ".join(cells))
         for name, by_role in got["changes"].items():
             said.append(f"ZGATE {which}, {name}, against the constant gate: " + " | ".join(
                 f"{role}: " + " ".join(f"{w} {v:+.4f}" for w, v in c["worlds"].items()) + f" > on the board {c['board']:+.4f}"
@@ -432,13 +570,129 @@ def run(rank_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int 
     return res
 
 
+# ---- a chain in a pack, and a query file read with it -------------------------------------------------
+def _same_phase1(res: dict, report: dict) -> bool:
+    """Whether the lab's chains are of the Phase 1 of this rank.json (a gate.json written before the mark existed: by
+    its priors and temperatures)."""
+    if res.get("phase1"):
+        return res["phase1"] == mark(report)
+    got = (res.get("lists") or {}).get("main") or {}
+    kag, temp = report.get("kaggle") or {}, report.get("temperature") or {}
+    return got.get("priors") == {k: float((kag.get("priors") or {}).get(k, 0.0)) for k in LISTS["main"]} and all(
+        float(v) == float(temp.get(f"encoder_{k}" if by == "columns" else k) or 1.0)
+        for by in BY for k, v in ((got.get("chains") or {}).get(by) or {}).get("temperatures", {}).items())
+
+
+def pack(lab, to, by: str, strength: float) -> dict:
+    """One chain of the lab into a pack (cluster/zero_pack.sh, which has put Phase 1's files there): gate.json (what
+    the chain reads, per set its model's file or the share that stands for it, the strength the lists that follow the
+    chain use, what the bench said of it) and the models' files."""
+    lab, to, strength = Path(lab), Path(to), float(strength)
+    if by not in BY:
+        raise SystemExit(f"ZPACK FAILED: a chain is by the {' or by the '.join(BY)}, not {by!r} (ZPACK_GATE=columns:0.5)")
+    if not 0 < strength <= 1:
+        raise SystemExit(f"ZPACK FAILED: the strength a list follows the chain with is above 0 and at most 1, not {strength:g} (ZPACK_GATE={by}:0.5)")
+    for folder, name, then in ((lab, "gate.json", "the lab did not run there (bash cluster/zero_gate.sh --submit)"), (to, "rank.json", "it is no pack")):
+        if not (folder / name).exists():
+            raise SystemExit(f"ZPACK FAILED: no {name} in {folder}: {then}")
+    res, report = json.loads((lab / "gate.json").read_text()), json.loads((to / "rank.json").read_text())
+    if not _same_phase1(res, report):
+        raise SystemExit(f"ZPACK FAILED: the chains of {lab} are not of the Phase 1 this pack holds (Phase 1 ran again after the lab): "
+                         "bash cluster/zero_gate.sh --submit, then the pack again")
+    label = "" if strength == 1 else ", half" if strength == 0.5 else f", x{strength:g}"
+    use = {"by": by, "strength": strength, "phase1": mark(report), "lab": str(lab), "made": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "discount": rank.DISCOUNT, "lists": {}}
+    for which, got in res["lists"].items():
+        c = (got.get("chains") or {}).get(by)
+        if which not in LISTS or not c:
+            continue
+        sets = {}
+        for kind, i in c["sets"].items():
+            sets[kind] = {"by": i["by"], "share": i["share"], "auc": i.get("auc"), "means": i.get("means"), "shift": i.get("shift")}
+            if i["by"] == "model":
+                name = f"gate_{which}_{by}_{kind}.txt"
+                if not (lab / name).exists():
+                    raise SystemExit(f"ZPACK FAILED: gate.json of {lab} names a model for the set {kind} of the list {which} and there is no {name}")
+                shutil.copyfile(lab / name, to / f"{name}.tmp")
+                os.replace(to / f"{name}.tmp", to / name)
+                sets[kind].update(file=name, rounds=i.get("final_rounds"))
+        change = ((got.get("changes") or {}).get(f"by the {by}{label}") or {}).get("every")
+        ceiling = ((got.get("changes") or {}).get("knows the set") or {}).get("every")
+        use["lists"][which] = {"kinds": list(LISTS[which]), "features": c["features"], "temperatures": c["temperatures"], "sets": sets,
+                               "bench": {"constant": got["variants"]["constant (phase 1)"]["board"]["every"],
+                                         "change": change and {k: change[k] for k in ("board", "board_calibrated")},
+                                         "ceiling": ceiling and ceiling["board"]}}
+    main = use["lists"].get("main")
+    if not main or not any(i["by"] == "model" for i in main["sets"].values()):
+        raise SystemExit(f"ZPACK FAILED: the chain by the {by} of {lab} learnt nothing of the sets K and P (ZGATE: nothing learnt): "
+                         "a gate that reads them would be the constants again")
+    (to / "gate.json").write_text(json.dumps(use, indent=1) + "\n")
+    for which, c in use["lists"].items():
+        ch = c["bench"]["change"]
+        print(f"ZPACK gate, the chain by the {by} of the list {which}: "
+              + ", ".join(f"{k} " + (f"a model of {i['rounds']} rounds" if i["by"] == "model" else f"the share {i['share']:.3f}") for k, i in c["sets"].items())
+              + f"; the list {'chain' if which == 'main' else 'chain4'} follows it at strength {strength:g}: on the bench "
+              + (f"{ch['board']:+.4f} against the constants ({ch['board_calibrated']:+.4f} as September paid it)" if ch else
+                 "not measured at this strength (ZGATE_ARGS='--strengths ...' for cluster/zero_gate.sh)"), flush=True)
+    return use
+
+
+def packed(use: dict, kinds) -> tuple[str, dict]:
+    """The chain of a pack for a list that merges the sets `kinds`."""
+    name = next((w for w, ks in LISTS.items() if ks == tuple(kinds)), None)
+    if name is None or name not in (use.get("lists") or {}):
+        raise KeyError(f"the pack's gate.json has no chain for the sets {', '.join(kinds)} (it has the lists: "
+                       f"{', '.join(use.get('lists') or {}) or 'none'}): cluster/zero_gate.sh after the Phase 1 that has them, then the pack again")
+    return name, use["lists"][name]
+
+
+def read_file(use: dict, pack_dir, t: pd.DataFrame, kinds, scores: dict, priors: dict, procs: int = 1):
+    """A pack's chain on the sets of a query file. use: the pack's gate.json; t: the file's table (casmi26.zero.infer);
+    scores: {kind: what the chain summarises the candidates of the set by, in the order of the set's rows}; priors:
+    the constants. Gives {kind: P(the answer is in the set), one per query, as the chain says it}, the same at the
+    pack's strength (the geometric mean with the constants), {kind: the query of every set} and what the chain read."""
+    import lightgbm as lgb
+
+    name, c = packed(use, kinds)
+    q, where, sets = file_sets(t, kinds)
+    x, names = features(q, where, sets, scores, {k: float(c["temperatures"][k]) for k in kinds}, c["features"])
+    p = {}
+    for kind in kinds:
+        told, there = c["sets"][kind], np.zeros(len(q), bool)
+        there[where[kind]] = True
+        if told["by"] == "model":
+            model = lgb.Booster(model_file=str(Path(pack_dir) / told["file"]))
+            if model.feature_name() != names:
+                raise ValueError(f"{told['file']} reads {model.feature_name()}, gate.json says {names}")
+            v = model.predict(x, num_threads=max(1, procs)) if len(q) else np.zeros(0)
+        else:
+            v = np.full(len(q), float(told["share"]))
+        p[kind] = np.where(there & (v > 0), np.clip(v, CLIP, 1 - CLIP), 0.0)
+    post = posterior(p, kinds)
+    strength, const = float(use.get("strength") or 0.0), {k: float(priors.get(k, 0.0)) for k in kinds}
+    n = max(len(q), 1)
+    info = {"chain": name, "by": use.get("by"), "strength": strength, "queries": int(len(q)), "discount": rank.DISCOUNT,
+            "learnt": {k: c["sets"][k]["by"] for k in kinds}, "one_by_one": {k: round(float(post[k].sum() / n), 4) for k in kinds},
+            "as_a_whole": file_shares(p, c["sets"], kinds), "constants": {k: round(v, 4) for k, v in const.items()},
+            "spread": {k: round(max(s["spread"]) * float(np.sqrt(s["n"] / n)), 4) for k in kinds if (s := c["sets"][k].get("shift"))},
+            "bench": c.get("bench")}
+    return post, blend(post, const, strength), where, info
+
+
 def cli(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rank", required=True, help="the folder of casmi26.zero.rank"); ap.add_argument("--folds", required=True)
-    ap.add_argument("--lanes", required=True); ap.add_argument("--out", required=True); ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--rank", help="the folder of casmi26.zero.rank"); ap.add_argument("--folds"); ap.add_argument("--lanes")
+    ap.add_argument("--out", required=True); ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--rounds", type=int, default=0, help="a fixed number of rounds (default: each fold chooses on the next one)")
     ap.add_argument("--strengths", default=",".join(f"{a:g}" for a in STRENGTHS), help="1 is the chain, 0 the constants")
+    ap.add_argument("--pack", help="copy a chain of OUT into this pack, for the kernel (nothing is measured)")
+    ap.add_argument("--by", choices=list(BY), default="columns"); ap.add_argument("--strength", type=float, default=0.5)
     a = ap.parse_args(argv)
+    if a.pack:
+        pack(a.out, a.pack, a.by, a.strength)
+        return
+    if not (a.rank and a.folds and a.lanes):
+        ap.error("--rank, --folds and --lanes say what to measure (or --pack PACK, to copy a chain of --out into a pack)")
     run(a.rank, a.folds, a.lanes, a.out, a.procs, a.rounds, strengths=[float(x) for x in a.strengths.split(",") if x.strip()])
 
 

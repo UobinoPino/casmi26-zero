@@ -2,18 +2,21 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
 #               are the two lists that say, on the board, how much of the test each lane holds. derived is main with
 #               lane 4's derivatives as a third set (a pack made after Phase 1 ran with lane 4): next to main, it says
-#               what lane 4 is worth on the board. Each list has a kernel of its own: casmi26-zero, casmi26-zero-known,
-#               casmi26-zero-library, casmi26-zero-derived.
+#               what lane 4 is worth on the board. chain is main through the gate that reads the sets, and chain4 is
+#               derived through it (a pack made with ZPACK_GATE, after the gate's lab, cluster/zero_gate.sh): next to
+#               main, chain says what that gate is worth on the board. Each list has a kernel of its own, casmi26-z-LIST
+#               (casmi26-z-main, casmi26-z-known, ...), clear of the datasets' names: the first push, under the
+#               pack's own name casmi26-zero, was answered 409 Conflict.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
 #   --no-wheel  the wheel on Kaggle is already this working tree's (a second list right after the first)
 #   --resume V  version V of the kernel is already running or done: wait for it, check it, submit it
-#   --run NAME  the pack of ZENC_RUN=NAME (dataset casmi26-zero-NAME, kernels casmi26-zero-NAME[-known|-library])
+#   --run NAME  the pack of ZENC_RUN=NAME (dataset casmi26-zero-NAME, kernels casmi26-z-LIST-NAME)
 # Needs on Kaggle the pack and the PubChem table (casmi26-zero, casmi26-zero-db: cluster/zero_pack.sh uploads them) and
 # casmi26-wheels. The account is the one of kaggle/code-dataset/dataset-metadata.json.
 #
@@ -24,12 +27,12 @@
 # HOURS; a note says how long the run took and what a hidden file three times as large would take), and the same
 # lists the cluster made of the same file with the same pack. The
 # log (log.txt) and what the kernel wrote (submission.csv, zinfer.json, zinfer_candidates.parquet) land in
-# kout-zero[-known|-library]/ (not committed). The lines to read are printed at the end (ZINFER).
+# kout-zero[-NAME][-LIST]/ (not committed). The lines to read are printed at the end (ZINFER).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -42,8 +45,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
 done
 [[ $# == 1 && -n "$1" ]] || { echo "$usage"; exit 2; }
 MSG="$1"
-case "$LIST" in main|known|library|derived) ;; *) echo "--list is main, known, library or derived, not '$LIST'"; exit 2 ;; esac
-GATED=0; case "$LIST" in main|derived) GATED=1 ;; esac   # the lists that read the PubChem table
+case "$LIST" in main|known|library|derived|chain|chain4) ;; *) echo "--list is main, known, library, derived, chain or chain4, not '$LIST'"; exit 2 ;; esac
+GATED=0; case "$LIST" in main|derived|chain|chain4) GATED=1 ;; esac   # the lists that read the PubChem table
 [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || { echo "--resume takes the kernel's version, a number"; exit 2; }
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
@@ -52,9 +55,9 @@ VERSION=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.to
 DATASET=$(uv run python -c "import json;print(json.load(open('kaggle/code-dataset/dataset-metadata.json'))['id'])")
 OWNER="${DATASET%%/*}"
 PACK="casmi26-zero${RUN:+-$RUN}"
-KERNEL="$PACK"; [[ "$LIST" == main ]] || KERNEL="$PACK-$LIST"
+KERNEL="casmi26-z-$LIST${RUN:+-$RUN}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
 ID="$OWNER/$KERNEL"
-OUTDIR="kout-${KERNEL#casmi26-}"
+OUTDIR="kout-${PACK#casmi26-}"; [[ "$LIST" == main ]] || OUTDIR="$OUTDIR-$LIST"
 WHL="kaggle/code-dataset/casmi26-$VERSION-py3-none-any.whl"
 [[ -f kaggle/zero/zero.py ]] || { echo "no kaggle/zero/zero.py"; exit 1; }
 
@@ -126,7 +129,7 @@ import sys
 
 folder, owner, kernel, pack, which, comp, image = sys.argv[1:8]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
-data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived") else [])
+data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4") else [])
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": False, "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -139,7 +142,14 @@ EOF
   out=$(uv run kaggle kernels push -p "$K" 2>&1 || true)
   echo "$out"
   VER=$(grep -oE 'version [0-9]+' <<<"$out" | tail -1 | awk '{print $2}' || true)
-  [[ -n "$VER" ]] || { echo "the kernel was not pushed (see the message above)"; exit 1; }
+  if [[ -z "$VER" ]]; then
+    echo "the kernel was not pushed (see the message above)"
+    echo "  what Kaggle knows of a kernel $KERNEL: $(uv run kaggle kernels status "$ID" 2>&1 | tail -1 | sed "s#$OWNER/##g" | cut -c1-200)"
+    if grep -q "409" <<<"$out"; then
+      echo "  409 Conflict: the name is taken on the account (a kernel or a dataset called $KERNEL, or a kernel with this title), or this kernel is open in the browser"
+    fi
+    exit 1
+  fi
   sleep "${SETTLE:-30}"
 else
   VER="$RESUME"
@@ -206,7 +216,8 @@ refuse() { if grep -qF -- "$2" "$TXT"; then echo "  FAIL  $1 (found: $2)"; ok=1;
 expect "the code of the wheel built here" "ZINFER code $CODE "
 expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
 if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
-if [[ "$LIST" == derived ]]; then expect "the derivatives are in the list" ", D by its "; fi
+if [[ "$LIST" == derived || "$LIST" == chain4 ]]; then expect "the derivatives are in the list" ", D by its "; fi
+if [[ "$LIST" == chain || "$LIST" == chain4 ]]; then expect "the list follows the gate's chain" "the list $LIST follows it at strength "; fi
 if grep -qF "ZINFER encoders: " "$TXT"; then   # a pack of several encoders read as one (cluster/zero_ens.sh): each is named with its copy
   expect "the pack's encoders, read as one" " encoders read as one ("
   folds="$(grep -m1 -F "ZINFER encoders: " "$TXT" | grep -oE "[A-Za-z0-9_]+ fold" | sed 's/ fold$//' | tr '\n' ' ' || true)"

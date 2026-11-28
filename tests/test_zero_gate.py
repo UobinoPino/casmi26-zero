@@ -4,7 +4,8 @@ What must hold: a set is summarised by its first candidate and nothing of anothe
 read learns it, never against its own evidence, and one that has nothing gives back the share of its sets that hold the
 answer; the probabilities of the sets of a query never add to more than one; the constant gate scores here what Phase 1
 wrote, the chain on noise what the constant gate scores, and no gate beats the one that knows the set; no file of
-Phase 1 changes.
+Phase 1 changes. A chain says what a file is made of, as far as its probabilities tell; copied into a pack, it reads a
+query file's sets as the lab read the bench's, and is refused by a pack of another Phase 1.
 """
 import hashlib
 import json
@@ -107,6 +108,58 @@ def test_the_chain_learns_what_there_is_and_no_more():
     assert {i["by"] for i in info.values()} == {"model"} and kept["K"][q["set_K"].to_numpy()].std() > flat["K"][q["set_K"].to_numpy()].std()
 
 
+def test_a_chain_says_what_a_file_is_made_of():
+    rng = np.random.default_rng(0)
+
+    def draw(n: int, share: float, sure: float = 1.0, learnt: float = 0.4, apart: float = 1.5):
+        """Queries whose set holds the answer for `share` of them, with what a model says of each that learnt where the
+        share was `learnt`; sure under 1: a model less sure of itself than it should be."""
+        y = rng.random(n) < share
+        logit = sure * apart * rng.normal(np.where(y, apart / 2, -apart / 2), 1.0) + np.log(learnt / (1 - learnt))
+        return 1 / (1 + np.exp(-logit)), y.astype(np.float64)
+
+    every = lambda v: np.ones(len(v), bool)   # noqa: E731
+    for sure in (1.0, 0.4):                                                                    # an honest model, and one too unsure of itself
+        p0, y0 = draw(40000, 0.4, sure)                                                        # the bench
+        told = gate.means(p0, y0, np.ones(len(p0)), every(p0))
+        assert 0 < told["without"] < told["with"] - 0.05 < 1
+        for share in (0.2, 0.4, 0.7):                                                          # a file made otherwise
+            p, y = draw(20000, share, sure)
+            assert abs(gate.shares(p, np.ones(len(p)), told) - share) < 0.025, (sure, share)
+    p, y = draw(4000, 0.4)
+    told = gate.means(p, y, np.ones(len(p)), every(p))
+    assert gate.means(p, y, np.where(y > 0, 5.0, 1.0), every(p)) == pytest.approx(told)       # of each kind of set: whatever their numbers
+    assert gate.means(p, y, np.ones(len(p)), y > 0) is None and gate.means(p, y, np.zeros(len(p)), every(p)) is None
+    w = np.where(y > 0, 3.0, 1.0)                                                              # the queries that hold it count three times
+    assert abs(gate.shares(p, w, told) - 3 * y.mean() / (3 * y.mean() + 1 - y.mean())) < 1e-3
+    assert gate.shares(np.full(9, 0.99), np.ones(9), told) == 1.0 and gate.shares(np.full(9, 0.01), np.ones(9), told) == 0.0
+    assert gate.shares(p, np.ones(len(p)), None) is None and gate.shares(p, np.zeros(len(p)), told) is None
+    assert gate.shares(p, np.ones(len(p)), {"with": 0.405, "without": 0.4}) is None           # a model that tells the two apart by nothing
+    assert gate.shares(np.zeros(0), np.zeros(0), told) is None
+    assert np.allclose(gate.moved(p, 0.4, 0.4), p) and (gate.moved(p, 0.4, 0.7) > p).all() and (gate.moved(p, 0.4, 0.2) < p).all()
+    fold = rng.integers(0, 5, len(p))
+    check = gate.reading_check(p, y, np.ones(len(p)), fold, every(p))
+    assert check["n"] == gate.FILE and check["true"] == pytest.approx([0.6 * y.mean(), y.mean(), 1 - 0.6 * (1 - y.mean())], abs=1e-3)
+    assert all(abs(a - b) < 0.02 for a, b in zip(check["true"], check["read"])) and all(0.01 < x < 0.08 for x in check["spread"])
+    assert gate.reading_check(p, np.ones(len(p)), np.ones(len(p)), fold, every(p)) is None     # one answer only: nothing to check
+    assert gate.reading_check(np.full(len(p), 0.4), y, np.ones(len(p)), fold, every(p)) is None   # a model that says the same of all
+
+    # ---- a whole chain: K read, P left to its share, and what no set holds
+    n = 6000
+    for sure in (1.0, 0.4):
+        p0, y0 = draw(40000, 0.4, sure)
+        told = {"K": {"by": "model", "share": 0.4, "means": gate.means(p0, y0, np.ones(len(p0)), every(p0))}, "P": {"by": "share", "share": 0.25}}
+        pk, yk = draw(n, 0.6, sure)
+        there = rng.random(n) < 0.9
+        chain = {"K": np.where(there, pk, 0.0), "P": np.full(n, 0.25)}
+        whole = gate.file_shares(chain, told, ("K", "P"))
+        assert abs(whole["K"] - 0.9 * 0.6) < 0.03, (sure, whole)                               # of every query, the ones without a set K too
+        assert whole["K"] + whole["P"] + whole["nowhere"] == pytest.approx(1.0, abs=2e-4) and 0.05 < whole["P"] < 0.25 * (1 - whole["K"]) + 0.03
+        flat = gate.file_shares(chain, {**told, "K": {"by": "share", "share": 0.4}}, ("K", "P"))   # not read: its answers as they are
+        assert flat["K"] == pytest.approx(float(chain["K"].mean()), abs=1e-4) and flat["K"] < whole["K"]
+        assert gate.file_shares(chain, {**told, "K": {"by": "model", "share": 0.4}}, ("K", "P")) == flat   # a pack without the bench's means
+
+
 def _sums(folder) -> dict:
     return {p.name: hashlib.md5(p.read_bytes()).hexdigest() for p in sorted(folder.iterdir()) if p.is_file()}
 
@@ -192,4 +245,113 @@ def test_the_lab_on_phase_1(chain, capsys):  # noqa: F811
         gate.run(other, folds, tmp / "bench", tmp / "gate_other", procs=2, rounds=10)
     t, report2, sets, scores = gate.read(made)
     assert set(sets) == {"K", "P"} and len(scores["K"]["ranker"]) == len(sets["K"].t) and report2["kaggle"]["K"]["by"] == "ranker"
+    assert _sums(made) == before
+
+    # ---- what a file is made of, as the lab checks it on the panel
+    assert res["phase1"] == saved["phase1"] == gate.mark(report) and len(res["phase1"]) == 12
+    for by in ("columns", "rankers"):
+        shift = main["chains"][by]["sets"]["K"]["shift"]
+        assert shift["n"] == gate.FILE and shift["true"][0] < shift["true"][1] < shift["true"][2] and shift["read"][0] < shift["read"][2]
+        assert shift["true"][1] == pytest.approx(main["chains"][by]["sets"]["K"]["share"], abs=1e-3) and all(0 < x < 0.2 for x in shift["spread"])
+        assert all(abs(a - b) < 0.08 for a, b in zip(shift["true"], shift["read"]))            # each fold read against the others' means
+        told = main["chains"][by]["sets"]["K"]["means"]
+        assert 0 < told["without"] < told["with"] < 1 and told["with"] - told["without"] > 0.1
+        assert sum(x.startswith(f"ZGATE main, by the {by}, what a file is made of as the chain reads it") for x in said) == 1
+    assert "shift" not in main["chains"]["noise"]["sets"]["K"] and "means" not in main["chains"]["noise"]["sets"]["K"]
+
+    # ---- a chain in a pack: world B of the bench's table, taken for a query file, is read as the lab read it
+    kinds = ("K", "P")
+    pack = tmp / "pack_gate"
+    pack.mkdir()
+    (pack / "rank.json").write_bytes((made / "rank.json").read_bytes())
+    use = gate.pack(out, pack, "columns", 0.5)
+    said_pack = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZPACK gate")]
+    assert len(said_pack) == 1 and "the list chain follows it at strength 0.5: on the bench " in said_pack[0] and "as September paid it" in said_pack[0]
+    assert use == json.loads((pack / "gate.json").read_text()) and use["by"] == "columns" and use["strength"] == 0.5 and use["phase1"] == res["phase1"]
+    packed = use["lists"]["main"]
+    assert set(use["lists"]) == {"main"} and packed["kinds"] == ["K", "P"] and packed["features"] == main["chains"]["columns"]["features"]
+    assert packed["bench"]["constant"] == board("constant (phase 1)") and packed["bench"]["change"]["board"] == c["by the columns, half"]["every"]["board"]
+    assert packed["bench"]["ceiling"] == c["knows the set"]["every"]["board"]
+    assert packed["sets"]["K"]["file"] == "gate_main_columns_K.txt" and (pack / "gate_main_columns_K.txt").read_bytes() == (out / "gate_main_columns_K.txt").read_bytes()
+    assert packed["sets"]["K"]["shift"] == main["chains"]["columns"]["sets"]["K"]["shift"] and packed["sets"]["K"]["rounds"] == 30
+    assert packed["sets"]["K"]["means"] == main["chains"]["columns"]["sets"]["K"]["means"]
+    assert sorted(p.name for p in pack.iterdir()) == sorted(["rank.json", "gate.json", *(i["file"] for i in packed["sets"].values() if i["by"] == "model")])
+
+    q, where = gate.queries(sets, set(pd.read_csv(tmp / "bench" / "reach.csv").query("in_pubchem")["mol"]))
+    temps = packed["temperatures"]
+    x, names = gate.features(q, where, sets, {k: scores[k]["encoder"] for k in kinds}, temps)
+    assert names == packed["features"] and temps == {k: report["temperature"][f"encoder_{k}"] for k in kinds}
+    tb = t[t["world"] == "B"]
+    in_b = {k: (sets[k].t["world"] == "B").to_numpy() for k in kinds}
+    by_set = {k: scores[k]["encoder"][in_b[k]] for k in kinds}
+    qb, where_b, sets_b = gate.file_sets(tb, kinds)
+    assert qb["mol"].is_monotonic_increasing and qb["mol"].tolist() == q.loc[q["world"] == "B", "mol"].tolist()
+    assert all(len(where_b[k]) == len(sets_b[k].starts) == int((sets[k].world == "B").sum()) for k in kinds)
+    xb, names_b = gate.features(qb, where_b, sets_b, by_set, temps, names)
+    assert names_b == names and np.array_equal(xb, x[(q["world"] == "B").to_numpy()], equal_nan=True)   # the lab's columns, value by value
+    turned, _ = gate.features(qb, where_b, sets_b, by_set, temps, names[::-1])                         # in the order asked for
+    assert np.array_equal(turned, xb[:, ::-1], equal_nan=True)
+    with pytest.raises(KeyError, match="K_first_never"):                                               # a column the file's table cannot give
+        gate.features(qb, where_b, sets_b, by_set, temps, [*names, "K_first_never"])
+    priors = report["kaggle"]["priors"]
+    post, told, where_f, read = gate.read_file(use, pack, tb, kinds, by_set, priors, procs=2)
+    assert all(np.array_equal(where_f[k], where_b[k]) for k in kinds)
+    import lightgbm as lgb
+
+    p_k = np.clip(lgb.Booster(model_file=str(out / "gate_main_columns_K.txt")).predict(xb), gate.CLIP, 1 - gate.CLIP)
+    has_k = np.zeros(len(qb), bool)
+    has_k[where_b["K"]] = True
+    assert np.allclose(post["K"], np.where(has_k, p_k, 0.0)) and ((post["K"] > 0) == has_k).all()
+    assert np.allclose(told["K"], np.where(has_k, np.sqrt(priors["K"] * np.maximum(post["K"], 1e-300)), 0.0))
+    assert (post["K"] + post["P"] <= 1 + 1e-9).all() and (post["P"][~has_k] >= post["P"][has_k].min()).all()
+    assert read["chain"] == "main" and read["by"] == "columns" and read["strength"] == 0.5 and read["queries"] == len(qb)
+    assert read["learnt"] == {k: packed["sets"][k]["by"] for k in kinds} and read["constants"] == {k: round(priors[k], 4) for k in kinds}
+    assert read["one_by_one"]["K"] == pytest.approx(float(post["K"].mean()), abs=1e-4) and read["bench"] == packed["bench"]
+    whole = read["as_a_whole"]
+    assert whole["K"] + whole["P"] + whole["nowhere"] == pytest.approx(1.0, abs=2e-4)
+    assert read["spread"]["K"] == pytest.approx(max(packed["sets"]["K"]["shift"]["spread"]) * np.sqrt(gate.FILE / len(qb)), abs=1e-4)   # a smaller file: read less well
+    # every query of world B has its answer among the known structures: read as a whole, the chain says more of them than one by one
+    assert whole["K"] > read["one_by_one"]["K"] > priors["K"] and whole["K"] > 0.75, (whole, read["one_by_one"])
+    with pytest.raises(KeyError, match="no chain for the sets K, P, D"):                               # a pack made before lane 4 was in the table
+        gate.read_file(use, pack, tb, ("K", "P", "D"), {**by_set, "D": np.zeros(0)}, priors)
+    other = tmp / "pack_other"
+    other.mkdir()
+    gate.cli(["--out", str(out), "--pack", str(pack), "--by", "rankers", "--strength", "1"])           # the same through the command line
+    assert json.loads((pack / "gate.json").read_text())["by"] == "rankers" and (pack / "gate_main_rankers_K.txt").exists()
+    assert "the list chain follows it at strength 1: on the bench " in capsys.readouterr().out
+    gate.pack(out, pack, "columns", 0.25)                                                             # a strength the lab did not measure
+    assert json.loads((pack / "gate.json").read_text())["lists"]["main"]["bench"]["change"] is None
+    assert "not measured at this strength" in capsys.readouterr().out
+    for by, strength, word in (("trees", 0.5, "by the columns or by the rankers"), ("columns", 0.0, "above 0 and at most 1"), ("columns", 1.5, "above 0")):
+        with pytest.raises(SystemExit, match=f"ZPACK FAILED: .*{word}"):
+            gate.pack(out, pack, by, strength)
+    with pytest.raises(SystemExit, match="ZPACK FAILED: no rank.json"):
+        gate.pack(out, other, "columns", 0.5)
+    with pytest.raises(SystemExit, match="ZPACK FAILED: no gate.json"):
+        gate.pack(tmp / "nowhere", pack, "columns", 0.5)
+    again = json.loads((made / "rank.json").read_text())                                               # Phase 1 ran again and chose other rounds
+    again["rounds"]["K"] = [r + 1 for r in again["rounds"]["K"]]
+    (other / "rank.json").write_text(json.dumps(again))
+    with pytest.raises(SystemExit, match="ZPACK FAILED: the chains of .* are not of the Phase 1 this pack holds"):
+        gate.pack(out, other, "columns", 0.5)
+    assert not (other / "gate.json").exists()
+    old = tmp / "gate_old"                                                                             # a lab that ran before the mark existed
+    old.mkdir()
+    for p in out.iterdir():
+        (old / p.name).write_bytes(p.read_bytes())
+    unmarked = {k: v for k, v in saved.items() if k != "phase1"}
+    (old / "gate.json").write_text(json.dumps(unmarked))
+    assert gate.pack(old, pack, "columns", 0.5)["phase1"] == res["phase1"]                             # the same priors and temperatures: taken
+    again = json.loads((made / "rank.json").read_text())
+    again["temperature"]["encoder_K"] = again["temperature"]["encoder_K"] + 0.5
+    (other / "rank.json").write_text(json.dumps(again))
+    with pytest.raises(SystemExit, match="not of the Phase 1 this pack holds"):
+        gate.pack(old, other, "columns", 0.5)
+    for i in unmarked["lists"]["main"]["chains"]["columns"]["sets"].values():                          # a chain that learnt nothing is no gate
+        i["by"] = "share"
+    (old / "gate.json").write_text(json.dumps(unmarked))
+    with pytest.raises(SystemExit, match="ZPACK FAILED: the chain by the columns of .* learnt nothing"):
+        gate.pack(old, pack, "columns", 0.5)
+    with pytest.raises(SystemExit):                                                                    # nothing to measure and no pack to fill
+        gate.cli(["--out", str(out)])
     assert _sums(made) == before
