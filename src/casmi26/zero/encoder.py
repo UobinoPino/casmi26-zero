@@ -14,14 +14,24 @@ Decoys  per training molecule: 96 known structures (training file and COCONUT) a
         decoy with the answer's fingerprint (a stereoisomer) is masked.
 Loss    cross-entropy of each score over answer + decoys (the embedding also against the batch's other answers), a
         bit loss that weighs rare bits more and easy bits less, the element counts.
+More    four options, all off unless asked for (a model trained without them is the model it was):
+        --k-hard N    N more decoys per molecule from casmi26.zero.hard (--hard DIR): the PubChem structures of its
+                      window most like it, and its isomers. The fold copy never draws one the split hides
+        --np-weight W a natural product (COCONUT lists it, or RDKit's NP-likeness is above 0; --folds SPLIT says which)
+                      is drawn W times as often as another molecule: the test is natural products
+        --hide-inst P the instrument of a training query is hidden with chance P
+        --pair 1      the attention of every layer reads the mass difference of every two peaks (a neutral loss), as a
+                      Fourier series of it learnt per layer and head; the first token stands at the neutral mass
 Copies  --copy fold trains on the split's `train` molecules only: the panel and its margin are neither answers nor
         decoys. Its checkpoint is chosen on 1,500 margin molecules (never trained on, not in the panel); the panel is
         scored once at the end, out of fold, and its predictions are saved for the next stages.
         --copy all trains on everything for the same time and keeps a checkpoint at every evaluation: `pick` then
         takes the one nearest to the step the fold copy chose. It is the model for Kaggle: no offline number of it
-        means anything.
+        means anything. With --until STEP it stops at the first checkpoint at or after that step (the fold copy's
+        choice, when the fold copy trained first): the hours after it would be thrown away.
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
+        [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
     python -m casmi26.zero.encoder pick --out OUT          # enc_all.pt = the `all` checkpoint at the fold copy's step
     python -m casmi26.zero.encoder table --out OUT         # the panel table again
 """
@@ -77,6 +87,10 @@ class Config:
     bit_weight: float = 1.0
     elem_weight: float = 0.1
     nbits: int = zfp.NBITS
+    k_hard: int = 0           # hard decoys per molecule (casmi26.zero.hard); 0: none
+    np_weight: float = 1.0    # how often a natural product is drawn, against another molecule
+    hide_inst: float = 0.0    # the chance that a training query hides its instrument
+    pair: int = 0             # 1: the attention reads the mass difference of every two peaks
 
 
 def log(message: str) -> None:
@@ -128,6 +142,28 @@ class Data:
         libs = self.meta["libs"]
         self.lib_rank = np.array([QUERY_LIBS.index(x) if x in QUERY_LIBS else len(QUERY_LIBS) for x in libs] or [0])
         self.lib_name_order = np.argsort(np.argsort(np.array(libs, dtype=object))) if libs else np.zeros(1, np.int64)
+        self.mol_np = None                                        # natural products (read_np)
+        self.hard_off = self.hard_blocked = None                  # the hard decoys of every molecule (read_hard)
+
+    def read_np(self, folds: str | Path) -> None:
+        """Which molecules are natural products, from the split: COCONUT lists one of its structures, or RDKit's
+        NP-likeness of one is above 0."""
+        t = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "np_score", "in_coconut"])
+        t["np"] = t["in_coconut"].fillna(False).astype(bool) | (t["np_score"].fillna(-9.0) > 0)
+        is_np = t.groupby("mol")["np"].any()
+        self.mol_np = self.mols["mol"].map(is_np).fillna(False).to_numpy(bool)
+
+    def read_hard(self, hard: str | Path):
+        """The table of casmi26.zero.hard: the packed fingerprints (returned: they live on the model's device), and here
+        where every molecule's decoys start and which of them the fold copy may not see."""
+        hard = Path(hard)
+        info = json.loads((hard / "hard.json").read_text())
+        off = np.load(hard / "hard_off.npy")
+        if len(off) != len(self.mols) + 1 or info.get("molecules") != len(self.mols):
+            raise ValueError(f"{hard} was built for another cache ({len(off) - 1:,} molecules, this one has {len(self.mols):,}): "
+                             "python -m casmi26.zero.hard again")
+        self.hard_off, self.hard_blocked = off, np.load(hard / "hard_blocked.npy")
+        return np.load(hard / "hard_fp.npy")
 
     def rows_of(self, mol: int) -> np.ndarray:
         return self.mol_rows[self.mol_off[mol] : self.mol_off[mol + 1]]
@@ -169,6 +205,8 @@ class Data:
         missing peaks, truncation)."""
         cap = max(4, (cfg.max_tokens - 1) // max(1, len(rows)))
         shift = 1.0 + (rng.normal(0.0, 2e-6) if rng is not None else 0.0)
+        p_hide = getattr(cfg, "hide_inst", 0.0)                   # other models read these tokens with configurations of their own
+        hide = rng is not None and p_hide > 0 and rng.random() < p_hide   # the whole query, or nothing
         mzs, nls, its, ads, ens, ins = [], [], [], [], [], []
         for r in rows:
             a, b = self.off[r], self.off[r + 1]
@@ -192,7 +230,7 @@ class Data:
             n = len(mz)
             mzs.append(mz); nls.append(prec - mz); its.append(it)
             ads.append(np.full(n, self.row_adduct[r])); ens.append(np.full(n, self.row_energy[r], np.float32))
-            ins.append(np.full(n, self.row_inst[r]))
+            ins.append(np.full(n, -1 if hide else self.row_inst[r]))
         cat = np.concatenate
         known = self.row_known[rows]                              # an adduct we cannot read gives no mass
         mass = np.median(self.row_mass[rows][known] if known.any() else self.row_mass[rows])
@@ -233,7 +271,7 @@ def collate(samples: list[dict]) -> dict:
         for key in ("mz", "nl", "it", "ad", "en", "ins"):
             out[key][i, :m] = s[key]
         out["mask"][i, :m] = True
-    for key in ("pos", "neg", "negb", "elem"):
+    for key in ("pos", "neg", "negb", "negh", "elem"):
         if key in samples[0]:
             out[key] = np.stack([s[key] for s in samples])
     return out
@@ -249,6 +287,27 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
             self.pool = np.flatnonzero(ok & data.mol_trainable) if copy == "fold" else np.flatnonzero(ok)
             self.allowed = np.flatnonzero(~data.known_blocked) if copy == "fold" else np.arange(len(data.known_mass))
             self.allowed_mass = data.known_mass[self.allowed]
+            self.p = None                                         # the chance of every molecule of the pool; None: the same
+            if cfg.np_weight != 1.0:
+                if data.mol_np is None:
+                    raise ValueError("np_weight needs the split's natural products: Data.read_np (--folds SPLIT)")
+                w = np.where(data.mol_np[self.pool], float(cfg.np_weight), 1.0)
+                self.p = w / w.sum()
+            if cfg.k_hard and data.hard_off is None:
+                raise ValueError("k_hard needs the hard decoys: Data.read_hard (--hard DIR)")
+
+        def hard(self, mol: int, rng) -> np.ndarray:
+            """k_hard rows of the hard decoys' table for one molecule (-1 where it has fewer); never, for the fold copy,
+            a structure the split hides."""
+            a, e = int(data.hard_off[mol]), int(data.hard_off[mol + 1])
+            idx = np.arange(a, e)
+            if copy == "fold":
+                idx = idx[~data.hard_blocked[a:e]]
+            out = np.full(cfg.k_hard, -1, np.int64)
+            if len(idx) > cfg.k_hard:
+                idx = rng.choice(idx, cfg.k_hard, replace=False)
+            out[: len(idx)] = idx
+            return out
 
         def sample(self, mol: int, rng) -> dict:
             s = data.tokens(data.train_rows(mol, cfg.max_spec, rng), cfg, rng)
@@ -258,6 +317,8 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
             neg[neg == pos] = -1
             s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, data.mol_mass[mol], cfg.k_bank, cfg.ppm, rng),
                      elem=data.mol_elem[mol])
+            if cfg.k_hard:
+                s["negh"] = self.hard(mol, rng)
             return s
 
         def __iter__(self):
@@ -265,7 +326,7 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
             rng = np.random.default_rng([seed, info.id if info else 0])
             b = cfg.batch
             while True:  # 8 batches drawn at once and cut by length: less padding, the same samples
-                samples = [self.sample(int(m), rng) for m in rng.choice(self.pool, 8 * b)]
+                samples = [self.sample(int(m), rng) for m in rng.choice(self.pool, 8 * b, p=self.p)]
                 order = np.argsort([len(s["mz"]) for s in samples], kind="stable")
                 cuts = [order[i : i + b] for i in range(0, len(order), b)]
                 for j in rng.permutation(len(cuts)):
@@ -278,6 +339,38 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
 def build_model(cfg: Config):
     import torch
     from torch import nn
+
+    class Block(nn.Module):
+        """A pre-norm transformer layer whose attention takes a bias for every pair of tokens: the layer of the model
+        with pair=1. (torch's own layer reads a float mask as 'masked or not' on its fast path, so it cannot carry one.)"""
+
+        def __init__(self):
+            super().__init__()
+            d = cfg.d
+            self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+            self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
+            self.ff = nn.Sequential(nn.Linear(d, cfg.ff), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(cfg.ff, d))
+            self.drop = nn.Dropout(cfg.dropout)
+            self.w = nn.Parameter(torch.zeros(cfg.heads, cfg.n_freq))   # the cosine terms of the series, per head
+            self.v = nn.Parameter(torch.zeros(cfg.heads, cfg.n_freq))   # the sine terms: which of the two is heavier
+
+        def bias(self, sin, cos, pad):
+            """[B, heads, T, T]: sum_k w_k cos(f_k (m_i - m_j)) + v_k sin(f_k (m_i - m_j)), from the tokens' own sines and
+            cosines [B, T, K] (the cosine and the sine of a difference of two angles), -inf where the key is padding."""
+            with torch.autocast(sin.device.type, enabled=False):
+                w, v = self.w.float()[None, :, None, :], self.v.float()[None, :, None, :]
+                sin, cos = sin.unsqueeze(1), cos.unsqueeze(1)                                    # [B, 1, T, K]
+                left = torch.cat([cos * w + sin * v, sin * w - cos * v], -1)                     # what multiplies cos_j, then sin_j
+                out = left @ torch.cat([cos, sin], -1).transpose(2, 3)                           # [B, heads, T, 2K] @ [B, 1, 2K, T]
+            return out.masked_fill_(pad[:, None, None, :], float("-inf"))
+
+        def forward(self, x, sin, cos, pad):
+            b, t, d = x.shape
+            q, k, v = self.qkv(self.n1(x)).view(b, t, 3, cfg.heads, d // cfg.heads).permute(2, 0, 3, 1, 4)
+            a = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=self.bias(sin, cos, pad).to(q.dtype),
+                                                           dropout_p=cfg.dropout if self.training else 0.0)
+            x = x + self.drop(self.proj(a.transpose(1, 2).reshape(b, t, d)))
+            return x + self.drop(self.ff(self.n2(x)))
 
     class Encoder(nn.Module):
         def __init__(self):
@@ -292,8 +385,11 @@ def build_model(cfg: Config):
             self.first = nn.Linear(f + 1, d)
             self.cls = nn.Parameter(torch.zeros(d))
             self.norm_in = nn.LayerNorm(d)
-            layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
-            self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
+            if cfg.pair:
+                self.blocks = nn.ModuleList([Block() for _ in range(cfg.layers)])
+            else:
+                layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
+                self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
             self.norm = nn.LayerNorm(d)
             self.fp = nn.Sequential(nn.Linear(d, cfg.fp_hidden), nn.GELU(), nn.Linear(cfg.fp_hidden, cfg.nbits))
             self.emb = nn.Linear(d, cfg.emb)
@@ -313,11 +409,19 @@ def build_model(cfg: Config):
             e = torch.log1p(en.float().clamp(min=0)) / 5
             x = self.peak(torch.cat([self.sinus(mz), self.sinus(nl), it.sqrt().unsqueeze(-1),
                                      (torch.log10(it + 1e-3) / 3 + 1).unsqueeze(-1)], -1))
-            x = x + self.adduct(ad) + self.inst(ins) + self.energy(torch.stack([known, e * known, e * e * known], -1))
+            shown = (ins >= 0).unsqueeze(-1)                       # -1: the instrument is hidden (training only)
+            x = x + self.adduct(ad) + self.inst(ins.clamp(min=0)) * shown + self.energy(torch.stack([known, e * known, e * e * known], -1))
             first = self.first(torch.cat([self.sinus(mass), (nspec.float() / 8).unsqueeze(-1)], -1)) + self.cls
             x = self.norm_in(torch.cat([first.unsqueeze(1), x], 1))
             pad = torch.cat([torch.zeros_like(mask[:, :1]), ~mask], 1)
-            h = self.norm(self.body(x, src_key_padding_mask=pad)[:, 0])
+            if cfg.pair:
+                phase = torch.cat([mass.double().unsqueeze(1), mz.double()], 1).unsqueeze(-1) * self.freq
+                sin, cos = phase.sin().float(), phase.cos().float()
+                for block in self.blocks:
+                    x = block(x, sin, cos, pad)
+                h = self.norm(x[:, 0])
+            else:
+                h = self.norm(self.body(x, src_key_padding_mask=pad)[:, 0])
             return self.fp(h).float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float()
 
         def mol_embed(self, bits):
@@ -334,11 +438,14 @@ def run_model(model, b: dict):
     return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"])
 
 
-def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool):
+def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None):
     import torch
     import torch.nn.functional as F
 
     dev = b["mz"].device
+    hard = None
+    if "negh" in b and hard_fp is not None and len(hard_fp):     # the table stays where it is (in memory): only the rows drawn move
+        hard = hard_fp[b["negh"].clamp(min=0).to(hard_fp.device)].to(dev, non_blocking=True)
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
         z, e, el = run_model(model, b)
         cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
@@ -347,6 +454,9 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool):
         if b["negb"].shape[1] and len(bank_fp):
             packed = torch.cat([packed, bank_fp[b["negb"].clamp(min=0)]], 1)
             valid = torch.cat([valid, b["negb"] >= 0], 1)
+        if hard is not None:
+            packed = torch.cat([packed, hard], 1)
+            valid = torch.cat([valid, b["negh"] >= 0], 1)
         twin = (packed[:, 1:] == packed[:, :1]).all(-1)          # a decoy with the answer's fingerprint is not a decoy
         valid[:, 1:] &= ~twin
         bits = zfp.unpack(packed)
@@ -466,9 +576,22 @@ def curve_lines(res: dict) -> list[str]:
 
 
 # ---- training -----------------------------------------------------------------------------------
+def gpu_memory(dev) -> str:
+    """The most memory the training took on its GPU, for the log (nothing on a CPU, or when torch cannot say)."""
+    import torch
+
+    if dev.type != "cuda":
+        return ""
+    try:
+        return (f"GPU memory: peak {torch.cuda.max_memory_allocated(dev) / 2**30:.1f} GB of "
+                f"{torch.cuda.get_device_properties(dev).total_memory / 2**30:.1f}")
+    except Exception:  # noqa: BLE001 - a line of the log is not worth a night's training
+        return ""
+
+
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
-          log_every: int = 200) -> dict:
+          log_every: int = 200, hard=None, folds=None, until: int = 0) -> dict:
     import torch
 
     if copy not in ("fold", "all"):
@@ -488,6 +611,13 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     data = Data(cache)
     known_fp = torch.from_numpy(np.load(Path(cache) / "known_fp.npy")).to(dev)
     bank_fp = torch.from_numpy(np.load(Path(cache) / "bank_fp.npy")).to(dev)
+    if cfg.k_hard and hard is None:
+        raise ValueError("k_hard > 0 needs the table of the hard decoys (--hard DIR, python -m casmi26.zero.hard)")
+    if cfg.np_weight != 1.0 and folds is None:
+        raise ValueError("np_weight needs the split, which says which molecules are natural products (--folds SPLIT)")
+    hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
+    if cfg.np_weight != 1.0:
+        data.read_np(folds)
     stream = make_stream(data, cfg, copy, seed)
     has = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
     rng = np.random.default_rng(seed)
@@ -501,6 +631,18 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         seen = set(data.mol_role[stream.pool]) | set(data.mol_role[owners[owners >= 0]])
         if not seen <= {"train"}:
             raise RuntimeError(f"the fold copy would see molecules with roles {sorted(seen)}")
+    if cfg.k_hard:
+        own = np.diff(data.hard_off)[stream.pool]
+        free = own - np.add.reduceat(np.append(data.hard_blocked, False).astype(np.int64), data.hard_off[:-1])[stream.pool] * (own > 0) \
+            if copy == "fold" else own
+        log(f"hard decoys: {cfg.k_hard} per molecule from a table of {len(hard_fp):,}; a molecule of the pool has {float(np.mean(free)):.1f} "
+            f"to draw from, {float((free == 0).mean()):.1%} have none")
+    if stream.p is not None:
+        share = float(data.mol_np[stream.pool].mean())
+        log(f"natural products: {share:.1%} of the pool, drawn {cfg.np_weight:g} times as often: "
+            f"{share * cfg.np_weight / (share * cfg.np_weight + 1 - share):.1%} of the queries")
+    if cfg.hide_inst > 0 or cfg.pair:
+        log(f"the instrument is hidden in {cfg.hide_inst:.0%} of the training queries; mass differences in the attention: {'yes' if cfg.pair else 'no'}")
 
     model = build_model(cfg).to(dev)
     ema = copylib.deepcopy(model).requires_grad_(False)
@@ -565,7 +707,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         for g in opt.param_groups:
             g["lr"] = lr
         b = to_device(batch, dev)
-        loss, parts = losses(model, b, known_fp, bank_fp, bit_w, cfg, amp)
+        loss, parts = losses(model, b, known_fp, bank_fp, bit_w, cfg, amp, hard_fp)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -595,6 +737,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         if time.time() - last_eval >= eval_minutes * 60:
             evaluate("eval")
             last_eval = time.time()
+            if until and copy == "all" and step >= until:     # the checkpoint the fold copy's choice asks for is written
+                log(f"step {step:,} is past the step asked for ({until:,}): the all copy stops here")
+                break
     del batches                                               # stops the workers of the endless stream
     evaluate("end")
 
@@ -615,6 +760,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     for line in report(res):
         print(line, flush=True)
     log(f"done: {step:,} steps in {res['minutes']:.0f} minutes -> {out}")
+    if gpu_memory(dev):
+        log(gpu_memory(dev))
     return res
 
 
@@ -652,17 +799,24 @@ def cli(argv=None) -> None:
     t.add_argument("--workers", type=int, default=8); t.add_argument("--seed", type=int, default=0)
     t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
     for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
-                       ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int)):
+                       ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int), ("k-hard", int), ("np-weight", float),
+                       ("hide-inst", float), ("pair", int)):
         t.add_argument(f"--{name}", type=kind, default=None)
+    t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
+    t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
+    t.add_argument("--until", type=int, default=0, help="copy all: stop at the first checkpoint at or after this step")
+    t.add_argument("--log-every", type=int, default=200, help="a line of the log every so many steps")
     p = sub.add_parser("pick"); p.add_argument("--out", required=True)
     s = sub.add_parser("table"); s.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "train":
         cfg = Config()
-        for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens"):
+        for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens", "k_hard", "np_weight",
+                     "hide_inst", "pair"):
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
-        train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select)
+        train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
+              log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until)
     elif a.cmd == "pick":
         pick(a.out)
     else:

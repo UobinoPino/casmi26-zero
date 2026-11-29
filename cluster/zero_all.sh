@@ -64,7 +64,8 @@ flags = {"d": "d", "layers": "layers", "heads": "heads", "ff": "ff", "batch": "b
 cfg = res["cfg"]
 other = {k: (cfg.get(k), v) for k, v in asdict(Config(**{key: cfg[key] for key in flags.values()})).items() if cfg.get(k) != v}
 if other:
-    sys.exit(f"its fold copy was trained with a model this code no longer asks for (field: then, now): {other}")
+    sys.exit(f"its fold copy was trained with options this script does not pass (field: then, now): {other}. A run of cluster/zero_duo.sh "
+             f"gets its all copy from that script: the same command again trains only what is missing")
 print(" ".join(f"--{flag} {cfg[key]}" for flag, key in flags.items()), "--seed", int(res.get("seed") or 0))
 PY
 )" || { echo "ZALL FAILED: the run $name: $R/enc_fold.json does not say how to train its all copy (see the line above)"; exit 2; }

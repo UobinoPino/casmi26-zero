@@ -657,6 +657,19 @@ def eval_text(r: dict, rank: dict | None) -> str:
 
 
 # ---- training -----------------------------------------------------------------------------------------------
+def gpu_memory(dev) -> str:
+    """The most memory the training took on its GPU, for the log (nothing on a CPU, or when torch cannot say)."""
+    import torch
+
+    if dev.type != "cuda":
+        return ""
+    try:
+        return (f"GPU memory: peak {torch.cuda.max_memory_allocated(dev) / 2**30:.1f} GB of "
+                f"{torch.cuda.get_device_properties(dev).total_memory / 2**30:.1f}")
+    except Exception:  # noqa: BLE001 - a line of the log is not worth a night's training
+        return ""
+
+
 def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes: float = 150.0, steps: int = 0, workers: int = 8,
           seed: int = 0, cfg: Config | None = None, device: str | None = None, eval_minutes: float = 10.0, select: int = 2000,
           rank_select: int = 250, limit: int = 0, log_every: int = 200, keep_every: float = 0.0) -> dict:
@@ -806,6 +819,8 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
                   + ", ".join(f"{p['minutes']:.0f}' {p['score']:.3f}" + (f" [first {p['first']:.0%}]" if "first" in p else "") for p in curve), flush=True)
         if best.get("eval", {}).get("pairs"):
             print("ZSIM the margin, the step kept: " + eval_text(best["eval"], best.get("rank")), flush=True)
+    if gpu_memory(dev):
+        log(gpu_memory(dev))
     return res
 
 

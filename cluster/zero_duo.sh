@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Two architectures in one GPU job, one per GPU: each GPU trains its own list of runs, one after the other, and the two
+# lists do not wait for each other. A run is a recipe of cluster/zero_recipes.sh, and gives both copies of its model:
+# the fold copy (never meets the panel nor its margin: the one the bench reads) and then, on the same GPU, the all copy
+# (every molecule: the one Kaggle reads), stopped where the fold copy chose.
+#   ZDUO_GPU0="enc:e1" ZDUO_GPU1="sim:wide sim:base_s1" bash cluster/zero_duo.sh --submit [--after JOBID]
+#   needs  on this node, the data cache cluster/zero_enc.sh wrote (never rebuilt: a run must read what the runs it is
+#          compared with read); the split; for the encoder's hard decoys and the simulator's checks, the judge's mining
+#          ($CASMI_RESULTS/zero/judge/mine)
+#   1 what the runs need, once: the table of the hard decoys (casmi26.zero.hard), every molecule's structure cut
+#   2 a rehearsal of every run on its GPU, with the real model, from the first step to the last file. A recipe that
+#     fails there, or (encoder) would not reach ZDUO_FLOOR steps in its minutes (default 20000), gives way to the
+#     recipe's next alternative: what is trained is in the log (ZDUO ... recipe) and in the run's recipe.txt
+#   3 the runs. A run that fails does not stop the others
+#   gives  $CASMI_RESULTS/zero/enc-NAME (enc_fold.pt, enc_fold.json, panel_pred_fold.npz, panel_ranks_fold.csv,
+#          enc_all.pt, enc_all.json) and zero/sim-NAME (sim_fold.pt, sim_fold.json, sim_all.pt), each with fold.log,
+#          all.log, rehearsal.log and recipe.txt; the log ends with the lines to read (ZDUO, and each run's ZENC or ZSIM)
+# While it trains, from the login node: tail -2 /work/$USER/casmi-results/zero/enc-NAME/fold.log
+# Launched again with the same names, it trains only what is missing: a run that has both copies is left alone, a run
+# that has its fold copy gets its all copy.
+# ZDUO_MINUTES: the minutes of every fold copy, instead of the recipes' own; ZDUO_HOURS: the job's wall time (default
+# 15); ZDUO_HOST: the node (default gpu01); ZDUO_ENC_ARGS, ZDUO_SIM_ARGS: more options for every run of that kind, after
+# the recipe's (trials); ZDUO_CPU=1: no GPU (rehearsals away from the cluster).
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+source "$here/env.sh"
+source "$here/zero_recipes.sh"
+
+lane0=(${ZDUO_GPU0:-}); lane1=(${ZDUO_GPU1:-})
+check_runs() {   # every name is a recipe, none comes twice; says the minutes of the longer list
+  local seen=" " item g total longest=0 items m
+  [ $(( ${#lane0[@]} + ${#lane1[@]} )) -ge 1 ] || { echo 'ZDUO FAILED: nothing to train: ZDUO_GPU0="enc:e1" ZDUO_GPU1="sim:wide sim:base_s1" bash cluster/zero_duo.sh --submit'; return 2; }
+  for g in 0 1; do
+    total=25; items=(); [ "$g" = 0 ] && items=(${lane0[@]+"${lane0[@]}"}) || items=(${lane1[@]+"${lane1[@]}"})
+    for item in ${items[@]+"${items[@]}"}; do
+      recipe "$item" || { echo "ZDUO FAILED: '$item' is not a recipe of cluster/zero_recipes.sh ($RECIPES)"; return 2; }
+      case "$item" in enc:base|sim:base) echo "ZDUO FAILED: $item is the run cluster/zero_${item%%:*}.sh trained already: give it another seed (${item}_s1)"; return 2 ;; esac
+      case "$seen" in *" $item "*) echo "ZDUO FAILED: the run $item is named twice"; return 2 ;; esac
+      seen="$seen$item "
+      m="${ZDUO_MINUTES:-$R_MIN}"; m="${m%.*}"
+      total=$(( total + 2 * ${m:-0} + 12 ))   # two copies, and the rehearsal
+    done
+    [ "$total" -gt "$longest" ] && longest="$total"
+  done
+  LONGEST="$longest"
+}
+
+if [ "${1:-}" = "--submit" ]; then
+  shift
+  check_runs || exit $?
+  hours="${ZDUO_HOURS:-15}"
+  [ "$LONGEST" -le $(( hours * 60 )) ] || { echo "ZDUO FAILED: the longer list asks for about $LONGEST minutes (two copies per run) and the job has $hours hours (ZDUO_HOURS, 16 at most on the GPU queue): move a run to the next job"; exit 2; }
+  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  echo "zero_duo: GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing} | about $(( LONGEST / 60 )) h $(( LONGEST % 60 )) min for the longer list, $hours hours asked"
+  exec bash "$here/submit.sh" --name zduo --host "${ZDUO_HOST:-gpu01}" --gpus 2 --cpus 30 --mem 128 --hours "$hours" --no-stage "$@" -- \
+    env "${keep[@]}" bash cluster/zero_duo.sh
+fi
+
+source "$here/zero_env.sh"
+cd "$CASMI_REPO"
+F="$CASMI_RESULTS/zero/folds"; M="$CASMI_RESULTS/zero/judge/mine"
+WE="${ZENC_WORK:-/scratch_local/$USER/zero-enc}"; C="$WE/cache"; H="$WE/hard"
+WS="${ZSIM_WORK:-/scratch_local/$USER/zero-sim}"
+P="${CASMI_CPUS:-16}"; floor="${ZDUO_FLOOR:-20000}"
+check_runs || exit $?
+lanes=0; [ "${#lane0[@]}" -ge 1 ] && lanes=$((lanes + 1)); [ "${#lane1[@]}" -ge 1 ] && lanes=$((lanes + 1))
+all_items=(${lane0[@]+"${lane0[@]}"} ${lane1[@]+"${lane1[@]}"})
+echo "[$(date -Is)] zero_duo on $(hostname): $P cores | GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing}"
+[ -s "$F/molecules.parquet" ] || { echo "ZDUO FAILED: no split in $F: launch cluster/zero_prep.sh first"; exit 2; }
+[ -s "$C/meta.json" ] && [ -s "$C/rows.parquet" ] || { echo "ZDUO FAILED: no data cache in $C on $(hostname): it is written by cluster/zero_enc.sh (the job must run on its node)"; exit 2; }
+mkdir -p "$WE" "$WS" || { echo "ZDUO FAILED: $WE and $WS cannot be written"; exit 1; }
+
+zero_env || { echo "ZDUO FAILED: the environment with torch could not be built on $(hostname)"; exit 1; }
+dev=cuda
+if [ "${ZDUO_CPU:-0}" = 1 ]; then dev=cpu
+else
+  gpus="$("$ZPY" -c 'import torch; print(torch.cuda.device_count())')"
+  [ "${gpus:-0}" -ge 2 ] || [ "${#lane1[@]}" = 0 ] && [ "${gpus:-0}" -ge 1 ] || { echo "ZDUO FAILED: torch sees ${gpus:-0} GPU on $(hostname), and the lists ask for $(( ${#lane1[@]} ? 2 : 1 ))"; exit 1; }
+fi
+WK=$(( (P - 4) / (lanes > 0 ? lanes : 1) )); [ "$WK" -gt 12 ] && WK=12; [ "$WK" -lt 2 ] && WK=2
+export OMP_NUM_THREADS=2
+[ "$dev" = cpu ] && export OMP_NUM_THREADS=$(( P / lanes > 0 ? P / lanes : 1 ))
+vis() { [ "$dev" = cpu ] && echo "" || echo "$1"; }
+neg=(); [ -s "$M/neg.parquet" ] && neg=(--neg "$M")
+D="$(mktemp -d)"   # where each list says what it is doing, and what it has done
+
+echo "== 1 what the runs need"
+want_hard=0; want_sim=0
+for item in "${all_items[@]}"; do
+  recipe "$item"
+  case "$item" in sim:*) want_sim=1 ;; esac
+  case "$R_ARGS ${R_ALTS[*]:-}" in *--k-hard*) want_hard=1 ;; esac
+done
+if [ "$want_hard" = 1 ]; then
+  if [ -s "$M/neg.parquet" ]; then
+    "$ZPY" -m casmi26.zero.hard --neg "$M" --folds "$F" --cache "$C" --out "$H" --procs "$P" \
+      || echo "ZDUO warning: the table of the hard decoys could not be made: a recipe that asks for it fails its rehearsal"
+  else
+    echo "ZDUO warning: no mined negatives in $M (cluster/zero_judge.sh mines them): a recipe that asks for hard decoys fails its rehearsal"
+  fi
+fi
+if [ "$want_sim" = 1 ]; then
+  "$ZPY" -m casmi26.zero.sim structures --folds "$F" --out "$WS/structs" --procs "$P" || echo "ZDUO warning: the structures could not be cut: the simulator's runs fail"
+  [ "${#neg[@]}" -gt 0 ] && echo "hard negatives for the simulator's checks: $M" || echo "no hard negatives in $M: the simulator's checks say the cosine only"
+fi
+enc_more=(--folds "$F"); [ -s "$H/hard.json" ] && enc_more+=(--hard "$H")
+
+# ---- one run -------------------------------------------------------------------------------------------------
+say() { echo "[$(date +%H:%M:%S)] gpu$G $ITEM: $*"; }
+put() {   # file, results folder: whole or not at all
+  cp "$1" "$2/$(basename "$1").tmp" && mv "$2/$(basename "$1").tmp" "$2/$(basename "$1")" \
+    || { rm -f "$2/$(basename "$1").tmp"; say "ZDUO FAILED: $(basename "$1") did not fit in $2 ($(df -h "$2" | tail -1 | awk '{print $4}') free): it stays in $(dirname "$1") on $(hostname)"; return 1; }
+}
+median_rate() {   # the log's steps a second: the middle one of its windows, the first left out when there are three
+  grep -o '[0-9.]* steps/s' "$1" 2>/dev/null | awk '{v[NR] = $1} END {s = (NR > 2) ? 2 : 1; n = 0; for (i = s; i <= NR; i++) a[++n] = v[i];
+    for (i = 1; i <= n; i++) for (j = i + 1; j <= n; j++) if (a[j] < a[i]) { t = a[i]; a[i] = a[j]; a[j] = t }
+    if (n) print a[int((n + 1) / 2)]; else print 0 }'
+}
+enc_train() {   # copy, minutes, out, then the options
+  local copy="$1" minutes="$2" out="$3"; shift 3
+  CUDA_VISIBLE_DEVICES="$(vis "$G")" "$ZPY" -m casmi26.zero.encoder train --cache "$C" --out "$out" --copy "$copy" --minutes "$minutes" \
+    --workers "$WK" "$@" "${enc_more[@]}"
+}
+sim_train() {   # copy, out, then the options
+  local copy="$1" out="$2"; shift 2
+  CUDA_VISIBLE_DEVICES="$(vis "$G")" "$ZPY" -m casmi26.zero.sim train --cache "$C" --folds "$F" --out "$out" --copy "$copy" --device "$dev" "$@"
+}
+minutes_of() { echo "${ZDUO_MINUTES:-$R_MIN}"; }
+
+rehearse() {   # the run's recipe, tried on its GPU: writes recipe.txt (what the night trains), or fails
+  local kind="${ITEM%%:*}" name="${ITEM#*:}" R S cand full main more ok=0 best="" best_rate=0 rate proj mem MIN found=0
+  R="$CASMI_RESULTS/zero/$kind-$name"; mkdir -p "$R" || { say "ZDUO FAILED: $R cannot be written"; return 1; }
+  recipe "$ITEM"; MIN="$(minutes_of)"
+  more="${ZDUO_SIM_ARGS:-}"; [ "$kind" = enc ] && more="${ZDUO_ENC_ARGS:-}"
+  main="$R_ARGS${more:+ $more}"; main="${main# }"
+  if [ -s "$R/${kind}_fold.pt" ] && [ -s "$R/${kind}_fold.json" ] && [ -f "$R/recipe.txt" ]; then
+    say "it has its fold copy already (recipe: $(cat "$R/recipe.txt")): no rehearsal"; return 0
+  fi
+  : > "$R/rehearsal.log"
+  local cands=("$R_ARGS" ${R_ALTS[@]+"${R_ALTS[@]}"})
+  for cand in "${cands[@]}"; do
+    full="$cand${more:+ $more}"; full="${full# }"
+    if [ "$kind" = enc ]; then
+      S="$WE/rehearsal-duo-gpu$G"; mkdir -p "$S"; : > "$S/fold.out"; : > "$S/all.out"; : > "$S/pick.out"
+      echo "==== the recipe: ${full:-as today}" >> "$R/rehearsal.log"
+      # shellcheck disable=SC2086
+      { enc_train fold "${ZDUO_REHEARSAL_MINUTES:-2}" "$S" --eval-minutes 0.7 --select 300 --log-every 25 $full > "$S/fold.out" 2>&1 \
+          && enc_train all 0.7 "$S" --eval-minutes 0.3 --log-every 25 $full > "$S/all.out" 2>&1 \
+          && "$ZPY" -m casmi26.zero.encoder pick --out "$S" > "$S/pick.out" 2>&1; } && ok=1 || ok=0
+      cat "$S/fold.out" "$S/all.out" "$S/pick.out" >> "$R/rehearsal.log" 2>/dev/null
+      if [ "$ok" = 1 ]; then
+        rate="$(median_rate "$S/fold.out")"
+        [ "$rate" != 0 ] || rate="$("$ZPY" -c 'import json, sys; r = json.load(open(sys.argv[1])); print(round(r["steps"] / max(r["minutes"] * 60, 1e-9), 2))' "$S/enc_fold.json" 2>/dev/null || echo 0)"   # too short for a line of the log
+        proj="$(awk -v r="$rate" -v m="$MIN" 'BEGIN { printf "%d", r * m * 60 * 0.95 }')"
+        mem="$(grep -o 'GPU memory: peak.*' "$S/fold.out" | tail -1)"
+        say "rehearsal of [${full:-as today}]: $rate steps a second, about $proj steps in $MIN minutes${mem:+; $mem}"
+        if [ "$proj" -ge "$floor" ]; then found=1; break; fi
+        say "  that is under the floor of $floor steps (ZDUO_FLOOR): the next alternative is tried"
+        if awk -v a="$rate" -v b="$best_rate" 'BEGIN { exit !(a > b) }'; then best_rate="$rate"; best="$full"; fi
+      fi
+    else
+      S="$WS/rehearsal-duo-gpu$G"; mkdir -p "$S"; : > "$S/fold.out"; : > "$S/all.out"
+      echo "==== the recipe: ${full:-as today}" >> "$R/rehearsal.log"
+      # shellcheck disable=SC2086
+      { sim_train fold "$S/run" --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 --eval-minutes 0.2 --select 100 --rank-select 30 \
+            ${neg[@]+"${neg[@]}"} $full > "$S/fold.out" 2>&1 \
+          && sim_train all "$S/run" --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 $full > "$S/all.out" 2>&1; } && ok=1 || ok=0
+      cat "$S/fold.out" "$S/all.out" >> "$R/rehearsal.log" 2>/dev/null
+      if [ "$ok" = 1 ]; then
+        mem="$(grep -o 'GPU memory: peak.*' "$S/fold.out" | tail -1)"
+        rate="$(grep -o '[0-9.]* steps/s' "$S/fold.out" | tail -1)"
+        say "rehearsal of [${full:-as today}]: ${rate:-it ran}${mem:+; $mem}"
+        found=1; break
+      fi
+    fi
+    if [ "$ok" = 0 ]; then
+      say "the rehearsal of [${full:-as today}] FAILED (whole output in $R/rehearsal.log): $(grep -v '^\[' "$R/rehearsal.log" | grep -v '^ *$' | tail -1 | cut -c1-220)"
+    fi
+  done
+  if [ "$found" = 0 ]; then
+    [ -n "$best" ] || { say "ZDUO FAILED: no recipe of this run passed its rehearsal: nothing is trained for it (see $R/rehearsal.log)"; return 1; }
+    full="$best"; say "no recipe reaches the floor: the fastest that ran is trained"
+  fi
+  echo "$full" > "$R/recipe.txt"
+  say "ZDUO recipe: ${full:-as today}$([ "$full" = "$main" ] || echo "   (an ALTERNATIVE: the recipe itself asks for [$main])")"
+}
+
+run_enc() {
+  local name="${ITEM#*:}" R O full MIN best f
+  R="$CASMI_RESULTS/zero/enc-$name"; O="$WE/out-$name"; mkdir -p "$O"
+  recipe "$ITEM"; MIN="$(minutes_of)"; full="$(cat "$R/recipe.txt")"
+  if [ -s "$R/enc_fold.pt" ] && [ -s "$R/enc_fold.json" ]; then
+    [ -s "$R/enc_all.pt" ] && { say "both copies are there already: nothing to train"; echo "ZDUO gpu$G $ITEM: both copies were there already ($R)" >> "$D/done.$G"; return 0; }
+    cp "$R/enc_fold.json" "$O/enc_fold.json" || { say "ZDUO FAILED: $O cannot be written"; return 1; }
+    say "the fold copy is there already: the all copy alone"
+  else
+    say "fold copy, $MIN minutes (tail -2 $R/fold.log)"; echo "$ITEM fold $R/fold.log" > "$D/now.$G"
+    # shellcheck disable=SC2086
+    enc_train fold "$MIN" "$O" $full > "$R/fold.log" 2>&1 || { tail -25 "$R/fold.log"; say "ZDUO FAILED: the fold copy (log $R/fold.log)"; return 1; }
+    for f in enc_fold.pt enc_fold.json panel_pred_fold.npz panel_ranks_fold.csv; do [ -s "$O/$f" ] && { put "$O/$f" "$R" || return 1; }; done
+    say "fold copy done: $(grep -E '^ZENC fold copy:' "$R/fold.log" | tail -1 | cut -c17-); $(grep -E '^\[zenc.*best ' "$R/fold.log" | tail -1 | sed 's/.*| best /best margin MRR@25 /')"
+  fi
+  best="$("$ZPY" -c 'import json, sys; print(int(json.load(open(sys.argv[1])).get("best_step") or 0))' "$O/enc_fold.json")"
+  say "all copy, until the first checkpoint past step $best, the fold copy's choice (tail -2 $R/all.log)"; echo "$ITEM all $R/all.log" > "$D/now.$G"
+  # shellcheck disable=SC2086
+  enc_train all "$MIN" "$O" --until "$best" $full > "$R/all.log" 2>&1 || { tail -25 "$R/all.log"; say "ZDUO FAILED: the all copy (log $R/all.log); the fold copy is in $R"; return 1; }
+  "$ZPY" -m casmi26.zero.encoder pick --out "$O" >> "$R/all.log" 2>&1
+  [ -s "$O/enc_all.pt" ] || { say "ZDUO FAILED: no checkpoint of the all copy in $O (log $R/all.log)"; return 1; }
+  for f in enc_all.pt enc_all.json; do put "$O/$f" "$R" || return 1; done
+  { echo "ZDUO gpu$G $ITEM: both copies in $R | recipe: ${full:-as today} | $(grep -E '^ZENC enc_all.pt' "$R/all.log" | tail -1 | cut -c6-)"
+    grep -E "^ZENC" "$R/fold.log"; } >> "$D/done.$G"
+  say "done"
+}
+
+run_sim() {
+  local name="${ITEM#*:}" R O full MIN
+  R="$CASMI_RESULTS/zero/sim-$name"; O="$WS/out-$name"; mkdir -p "$O"
+  recipe "$ITEM"; MIN="$(minutes_of)"; full="$(cat "$R/recipe.txt")"
+  if [ -s "$R/sim_fold.pt" ] && [ -s "$R/sim_fold.json" ]; then
+    [ -s "$R/sim_all.pt" ] && { say "both copies are there already: nothing to train"; echo "ZDUO gpu$G $ITEM: both copies were there already ($R)" >> "$D/done.$G"; return 0; }
+    cp "$R/sim_fold.json" "$O/sim_fold.json" || { say "ZDUO FAILED: $O cannot be written"; return 1; }
+    say "the fold copy is there already: the all copy alone"
+  else
+    say "fold copy, $MIN minutes (tail -2 $R/fold.log)"; echo "$ITEM fold $R/fold.log" > "$D/now.$G"
+    rm -f "$O/sim_fold.json"   # an earlier attempt's choice must not lead this one's all copy
+    # shellcheck disable=SC2086
+    sim_train fold "$O" --structs "$WS/structs" --minutes "$MIN" --workers "$WK" ${neg[@]+"${neg[@]}"} $full > "$R/fold.log" 2>&1 \
+      || { tail -25 "$R/fold.log"; say "ZDUO FAILED: the fold copy (log $R/fold.log)"; return 1; }
+    put "$O/sim_fold.pt" "$R" && put "$O/sim_fold.json" "$R" || return 1
+    say "fold copy done: $(grep -E '^ZSIM copy fold' "$R/fold.log" | tail -1 | cut -c6-)"
+  fi
+  say "all copy, for the steps the fold copy kept (tail -2 $R/all.log)"; echo "$ITEM all $R/all.log" > "$D/now.$G"
+  # shellcheck disable=SC2086
+  sim_train all "$O" --structs "$WS/structs" --minutes "$MIN" --workers "$WK" $full > "$R/all.log" 2>&1 \
+    || { tail -25 "$R/all.log"; say "ZDUO FAILED: the all copy (log $R/all.log); the fold copy is in $R"; return 1; }
+  put "$O/sim_all.pt" "$R" || return 1
+  { echo "ZDUO gpu$G $ITEM: both copies in $R | recipe: ${full:-as today}"
+    grep -E "^ZSIM" "$R/fold.log"; grep -E "^ZSIM" "$R/all.log"; } >> "$D/done.$G"
+  say "done"
+}
+
+lane() {   # the GPU, then its runs: every rehearsal first (a mistake shows in the first minutes), then the runs
+  G="$1"; shift
+  local bad=0 ready=()
+  : > "$D/done.$G"
+  for ITEM in "$@"; do
+    echo "$ITEM rehearsal $CASMI_RESULTS/zero/${ITEM%%:*}-${ITEM#*:}/rehearsal.log" > "$D/now.$G"
+    if rehearse; then ready+=("$ITEM"); else bad=1; echo "ZDUO FAILED gpu$G $ITEM: its rehearsal (nothing was trained for it)" >> "$D/done.$G"; fi
+  done
+  for ITEM in ${ready[@]+"${ready[@]}"}; do
+    if [ "${ITEM%%:*}" = enc ]; then run_enc; else run_sim; fi || { bad=1; echo "ZDUO FAILED gpu$G $ITEM: see the lines above in this log" >> "$D/done.$G"; }
+  done
+  echo "idle" > "$D/now.$G"
+  return "$bad"
+}
+
+echo "== 2 the rehearsals, then 3 the runs: $WK workers for each GPU"
+( k=0; while sleep 60; do   # every half hour, where the two lists are, in this log too
+    k=$((k + 1)); [ $((k % ${ZDUO_BEAT:-30})) = 0 ] || continue
+    line="[$(date -Is)]"
+    for g in 0 1; do
+      [ -s "$D/now.$g" ] || continue
+      read -r item copy log < "$D/now.$g"
+      [ "$item" = idle ] && { line="$line gpu$g: its list is over |"; continue; }
+      line="$line gpu$g $item $copy: $(grep -E 'steps/s|check, step|eval' "$log" 2>/dev/null | tail -1 | cut -c1-150) |"
+    done
+    echo "$line"
+  done ) &
+beat=$!; disown "$beat" 2>/dev/null   # not a job of this shell any more: stopping it leaves no line in the log
+p0=""; p1=""
+[ "${#lane0[@]}" -ge 1 ] && { lane 0 "${lane0[@]}" & p0=$!; }
+[ "${#lane1[@]}" -ge 1 ] && { lane 1 "${lane1[@]}" & p1=$!; }
+bad=0
+[ -n "$p0" ] && { wait "$p0" || bad=1; }
+[ -n "$p1" ] && { wait "$p1" || bad=1; }
+kill "$beat" 2>/dev/null
+
+echo "== 4 results"
+for g in 0 1; do [ -s "$D/done.$g" ] && cat "$D/done.$g"; done
+if [ "$bad" = 0 ]; then echo "ZDUO every run has both its copies"
+else echo "ZDUO some runs FAILED (the lines above): the same command again trains only what is missing"; fi
+echo "ZDUO next: the bench reads the new runs' fold copies (the plan's job 0)"
+rm -f "$D"/now.* "$D"/done.*; rmdir "$D" 2>/dev/null
+[ "$bad" = 0 ] || exit 1
+echo "[$(date -Is)] zero_duo done"
