@@ -8,6 +8,10 @@
 #          training spectra as Phase 1 reads them (its cache on the node's scratch: built again here when it is missing)
 #   gives  $CASMI_RESULTS/zero/pubcol: pub_col.json (the three numbers and what was measured) and pub_rows.parquet; the
 #          log ends with the lines to read (ZPUBCOL). The line of silver is the one that counts.
+# Silver's sets are easy ones (the K ranker has the answer first almost always), so the same three numbers are fitted on
+# gold's, on bronze's and on every role's sets too, each fit measured on every role (ZPUBCOL fitted on ...): what the
+# column gives where the ranker is weak and the simulator may remember, and what those numbers cost on silver. A pack
+# takes silver's numbers, or another role's with ZPUBCOL_FIT in front of cluster/zero_pack.sh.
 # From the login node (every option after --submit goes to submit.sh):
 #   bash cluster/zero_pubcol.sh --submit [--after JOBID]
 # The job is queued on the node of the bench, where the environment and the spectra are.

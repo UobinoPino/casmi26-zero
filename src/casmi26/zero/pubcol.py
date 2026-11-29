@@ -20,14 +20,21 @@ Measure  out of fold: a panel molecule is listed with the three numbers of silve
          column adds is not what a temperature adds; the list with the column; the column drawn again inside every set
          (the control: it has nothing to say and must change nothing); what the column changes by world, role by role.
          Silver's line is the one to read: gold's and bronze's flatter the simulator.
+Fits     silver's sets are the easy ones (the K ranker has the answer first in nineteen of twenty), so numbers fitted
+         there can only say that the column has little to add there. The same three numbers are therefore fitted on
+         each other role too (FITS: gold, bronze, every role together), out of fold alike, and each fit is measured on
+         every role: what the column gives where the ranker is weak and the simulator may remember, and what the
+         same numbers cost on silver, where it remembers nothing. The bench cannot tell memory from skill on gold;
+         a list sent to the board with gold's numbers can (--fit, when the column goes into a pack).
 
     python -m casmi26.zero.pubcol --rank RANK --cache CACHE --store STORE --folds SPLIT --lanes BENCH --out OUT [--procs 28]
 RANK is the folder of casmi26.zero.rank (read, never written), CACHE the training spectra (casmi26.zero.encdata), STORE
 the folder of casmi26.zero.pub. Writes OUT/pub_col.json (the three numbers for Kaggle, fitted on every fold; what was
 measured) and OUT/pub_rows.parquet (mol, key, g: every pair asked).
-    python -m casmi26.zero.pubcol --out OUT --pack PACK [--store STORE]
+    python -m casmi26.zero.pubcol --out OUT --pack PACK [--store STORE] [--fit silver|gold|bronze|every]
 copies the column into a pack of cluster/zero_pack.sh (pub_col.json and, with --store, the store's files next to it:
-a Kaggle dataset is one flat folder), when both are of the same Phase 1.
+a Kaggle dataset is one flat folder), when both are of the same Phase 1. --fit: the role whose numbers the pack takes
+(silver's when left out).
 """
 
 from __future__ import annotations
@@ -51,7 +58,8 @@ TOL = libev.TOL                 # Da, the matching tolerance of the similarity
 ADDUCT = "[M+H]+"               # the adduct the store was predicted for, and the query spectra that are compared with it
 MH = ADDUCTS.index(ADDUCT)
 TERMS = ("a", "w", "w_z")
-FIT_ROLE = "silver"             # the role the simulator has not seen
+FIT_ROLE = "silver"             # the role the simulator has not seen: the numbers a pack takes unless told otherwise
+FITS = ("silver", "gold", "bronze", "every")   # the roles the numbers are fitted on, each measured on every role
 MIN_SETS = 30                   # with fewer sets of that role to fit on, every role is used (and the log says so)
 BOUNDS = ((1e-3, 1e3), (0.0, 1e3), (0.0, 1e3))
 ROLES = ("silver", "gold", "bronze", "every")
@@ -159,20 +167,31 @@ class Column:
         self.sets = mine if self.on == FIT_ROLE else k.use
         self.folds = sorted(set(k.fold[k.fold >= 0].tolist()))
 
+    def fits(self) -> dict:
+        """{name: the sets its numbers are fitted on}: the fit a pack takes by default first, then every other role of
+        FITS that has sets enough."""
+        out = {self.on: self.sets}
+        for role in FITS:
+            sets = self.k.use if role == "every" else self.k.use & (self.k.role == role)
+            if role not in out and not (role == "every" and self.on != FIT_ROLE) and int(sets.sum()) >= MIN_SETS:
+                out[role] = sets
+        return out
+
     def fit(self, sets: np.ndarray, free=(True, True, True), g: tuple | None = None) -> tuple[np.ndarray, float]:
         centred, z = (self.centred, self.z) if g is None else g
         rows = self.k.rows(sets)
         y, starts, sizes, _ = self.k.targets(sets)
         return fit(self.score[rows], centred[rows], z[rows], y, starts, sizes, (1.0 / self.temp, 0.0, 0.0), free)
 
-    def out_of_fold(self, free=(True, True, True), g: tuple | None = None) -> tuple[np.ndarray, dict, np.ndarray]:
+    def out_of_fold(self, free=(True, True, True), g: tuple | None = None, sets: np.ndarray | None = None) -> tuple[np.ndarray, dict, np.ndarray]:
         """(every K candidate's score from numbers fitted without its fold, the numbers by fold, the numbers on every
-        fold: the ones for Kaggle, and for a molecule in no fold)."""
+        fold: the ones for Kaggle, and for a molecule in no fold). sets: the sets to fit on (the default fit's)."""
         centred, z = (self.centred, self.z) if g is None else g
-        whole, _ = self.fit(self.sets, free, g)
+        sets = self.sets if sets is None else sets
+        whole, _ = self.fit(sets, free, g)
         theta, by_fold = np.tile(whole, (len(self.k.starts), 1)), {}
         for f in self.folds:
-            rest = self.sets & (self.k.fold != f)
+            rest = sets & (self.k.fold != f)
             if rest.any():
                 by_fold[f], _ = self.fit(rest, free, g)
                 theta[self.k.fold == f] = by_fold[f]
@@ -282,25 +301,31 @@ def run(rank_dir, cache, store, folds, lanes_dir, out, procs: int = 1, seed: int
     print("ZPUBCOL MRR@25 out of fold by role and world, then what the list would score on the board if the worlds' shares are right",
           flush=True)
     main = measure("main (phase 1)", col.score, col.temp)
-    s_a, a_fold, a_all = col.out_of_fold(free=(True, False, False))
-    alone = measure(f"main, a fitted on {col.on}", s_a, 1.0)
-    s_c, c_fold, c_all = col.out_of_fold()
-    with_c = measure("with the public column", s_c, 1.0)
     rng = np.random.default_rng(seed)
-    s_x, _, x_all = col.out_of_fold(g=col.shuffled(rng))
-    control = measure("control (the column redrawn)", s_x, 1.0)
+    fits = {}
+    for on, sets in col.fits().items():                        # the default fit first, then the other roles' numbers
+        s_a, _, a_all = col.out_of_fold(free=(True, False, False), sets=sets)
+        alone = measure(f"main, a fitted on {on}", s_a, 1.0)
+        s_c, c_fold, c_all = col.out_of_fold(sets=sets)
+        with_c = measure("with the public column" if on == col.on else f"with the column, fitted on {on}", s_c, 1.0)
+        held = col.fit(sets, (True, False, False))[1], col.fit(sets)[1]
+        fits[on] = {"sets": int(sets.sum()), "theta": dict(zip(TERMS, (round(float(v), 6) for v in c_all))),
+                    "theta_by_fold": {str(f): [round(float(v), 6) for v in th] for f, th in c_fold.items()},
+                    "theta_without": dict(zip(TERMS, (round(float(v), 6) for v in a_all))),
+                    "loss": {"without": round(held[0], 4), "with": round(held[1], 4)}, "first": col.first(s_c),
+                    "changes": {"column": {role: rank.change(with_c, alone, role) for role in ROLES if role in with_c["board"]},
+                                "against phase 1": {role: rank.change(with_c, main, role) for role in ROLES if role in with_c["board"]}}}
+        if on == col.on:                                       # the control: the default fit's column drawn again
+            s_x, _, x_all = col.out_of_fold(g=col.shuffled(rng), sets=sets)
+            control = measure("control (the column redrawn)", s_x, 1.0)
+            res["theta_control"] = dict(zip(TERMS, (round(float(v), 6) for v in x_all)))
+            fits[on]["changes"]["control"] = {role: rank.change(control, alone, role) for role in ROLES if role in control["board"]}
     judge.cache.save()
 
-    held = col.fit(col.sets, (True, False, False))[1], col.fit(col.sets)[1]
-    res["theta"] = dict(zip(TERMS, (round(float(v), 6) for v in c_all)))
-    res["theta_by_fold"] = {str(f): [round(float(v), 6) for v in th] for f, th in c_fold.items()}
-    res["theta_without"] = dict(zip(TERMS, (round(float(v), 6) for v in a_all)))
-    res["theta_control"] = dict(zip(TERMS, (round(float(v), 6) for v in x_all)))
-    res["loss"] = {"without": round(held[0], 4), "with": round(held[1], 4)}
-    res["first"] = {"ranker": col.first(col.score), "column alone": col.first(col.g), "with the column": col.first(s_c)}
-    res["changes"] = {"column": {role: rank.change(with_c, alone, role) for role in ROLES if role in with_c["board"]},
-                      "against phase 1": {role: rank.change(with_c, main, role) for role in ROLES if role in with_c["board"]},
-                      "control": {role: rank.change(control, alone, role) for role in ROLES if role in control["board"]}}
+    mine = fits[col.on]                                        # the default fit, where a reader of the first version looks for it
+    res.update({name: mine[name] for name in ("theta", "theta_by_fold", "theta_without", "loss", "changes")})
+    res["first"] = {"ranker": col.first(col.score), "column alone": col.first(col.g), "with the column": mine["first"]}
+    res["fits"] = fits
     res.update(leaks=judge.leaks, worlds=list(judge.worlds), seconds=round(time.time() - start, 1), made=time.strftime("%Y-%m-%d %H:%M:%S"))
     (out / "pub_col.json").write_text(json.dumps(res, indent=1) + "\n")
     for text in lines(res):
@@ -338,19 +363,38 @@ def lines(res: dict) -> list[str]:
             note = "" if name != "column" else {"silver": " <- the line to read", "every": ""}.get(role, " (the simulator may have seen these molecules)")
             out.append(f"ZPUBCOL {text}, {role}: " + " ".join(f"{w} {v:+.4f}" for w, v in c["worlds"].items())
                        + f" > on the board {c['board']:+.4f} as the bench measures it, {c['board_calibrated']:+.4f} as September paid it{note}")
+    others = {name: fit_ for name, fit_ in (res.get("fits") or {}).items() if name != on}
+    for name, fit_ in others.items():                          # the same three numbers fitted on another role's sets
+        t2 = fit_["theta"]
+        out.append(f"ZPUBCOL fitted on {fit_['sets']:,} sets of {name}: a {t2['a']:.3f} (alone {fit_['theta_without']['a']:.3f}), w {t2['w']:.2f}, "
+                   f"w_z {t2['w_z']:.3f}; loss there {fit_['loss']['without']} without the column, {fit_['loss']['with']} with it; by fold: "
+                   + " | ".join("a {:.3f} w {:.2f} w_z {:.3f}".format(*v) for v in fit_["theta_by_fold"].values()))
+        out.append(f"ZPUBCOL fitted on {name}, the answer is first in its K set, world B, out of fold: "
+                   + " | ".join(f"{role} {v['first']:.3f}" for role, v in fit_["first"].items()))
+        for role, c in fit_["changes"]["column"].items():
+            note = {FIT_ROLE: " <- what these numbers cost where the simulator has seen nothing", name: " (out of fold; the simulator may "
+                    "have seen these molecules)" if name != "every" else ""}.get(role, "")
+            out.append(f"ZPUBCOL fitted on {name}, what the column changes, {role}: " + " ".join(f"{w} {v:+.4f}" for w, v in c["worlds"].items())
+                       + f" > on the board {c['board']:+.4f} as the bench measures it, {c['board_calibrated']:+.4f} as September paid it{note}")
     worst = max((n for v in res["leaks"].values() for n in v.values()), default=0)
     out.append(f"ZPUBCOL leaks (must be 0): {worst} | store made by: {res['store'].get('tag')} | {res['seconds']:.0f} s")
     out.append("ZPUBCOL json " + json.dumps({"theta": th, "fitted_on": on, "sets": res["sets"],
                                              "silver": (res["changes"]["column"].get(FIT_ROLE) or {}).get("board"),
                                              "every": (res["changes"]["column"].get("every") or {}).get("board"),
-                                             "control": (res["changes"]["control"].get("every") or {}).get("board"), "leaks": worst}))
+                                             "control": (res["changes"]["control"].get("every") or {}).get("board"), "leaks": worst,
+                                             "fits": {name: {"theta": fit_["theta"], **{role: c["board"] for role, c in fit_["changes"]["column"].items()}}
+                                                      for name, fit_ in others.items()}}))
+    if others:
+        out.append("ZPUBCOL next: a pack takes silver's numbers; ZPUBCOL_FIT=" + "|".join(others) + " in front of cluster/zero_pack.sh (with "
+                   "ZPACK_PUB=1) takes that role's, for a list the board is asked about")
     return out
 
 
 # ---- into a pack, and out of one ------------------------------------------------------------------------
-def pack(lab, to, store=None) -> dict:
+def pack(lab, to, store=None, fit: str | None = None) -> dict:
     """The column into a pack (cluster/zero_pack.sh, which has put Phase 1's files there): pub_col.json with the three
-    numbers and what the bench said of them; with `store`, the store's files next to it."""
+    numbers and what the bench said of them; with `store`, the store's files next to it. fit: the role whose numbers
+    the pack takes (None: the default fit's, silver's)."""
     lab, to = Path(lab), Path(to)
     for folder, name, then in ((lab, "pub_col.json", "the column was not measured there (bash cluster/zero_pubcol.sh --submit)"),
                                (to, "rank.json", "it is no pack")):
@@ -360,6 +404,12 @@ def pack(lab, to, store=None) -> dict:
     if res.get("phase1") != gate.mark(report):
         raise SystemExit(f"ZPACK FAILED: the column of {lab} is not of the Phase 1 this pack holds (Phase 1 ran again after it): "
                          "bash cluster/zero_pubcol.sh --submit, then the pack again")
+    if fit and fit != res["fitted_on"]:                        # another role's numbers, with what the bench said of them
+        has = res.get("fits") or {}
+        if fit not in has:
+            raise SystemExit(f"ZPACK FAILED: the column of {lab} has no numbers fitted on {fit} (it has: {', '.join(has) or res['fitted_on']}): "
+                             "bash cluster/zero_pubcol.sh --submit measures every role's (a measure made before 29 November has silver's alone)")
+        res = {**res, "theta": has[fit]["theta"], "fitted_on": fit, "sets": has[fit]["sets"], "changes": {**res["changes"], **has[fit]["changes"]}}
     use = {name: res[name] for name in ("schema", "theta", "fitted_on", "sets", "phase1", "tol", "adduct", "max_spec", "store")}
     use.update(lab=str(lab), made=time.strftime("%Y-%m-%d %H:%M:%S"),
                bench={name: {role: {x: c[x] for x in ("board", "board_calibrated")} for role, c in by_role.items()}
@@ -373,10 +423,10 @@ def pack(lab, to, store=None) -> dict:
             shutil.copyfile(store / name, to / f"{name}.tmp")
             (to / f"{name}.tmp").replace(to / name)
     (to / "pub_col.json").write_text(json.dumps(use, indent=1) + "\n")
-    c = use["bench"].get("column", {}).get(FIT_ROLE) or use["bench"].get("column", {}).get("every") or {}
     th = use["theta"]
     print(f"ZPACK public column: a {th['a']:.3f}, w {th['w']:.2f}, w_z {th['w_z']:.3f} (fitted on {use['sets']:,} sets of {use['fitted_on']}); "
-          f"the list pub follows it: on the bench {c.get('board', float('nan')):+.4f} for {use['fitted_on']} against the list without it; "
+          "the lists that follow it: on the bench, against the list without it, "
+          + ", ".join(f"{c['board']:+.4f} for {role}" for role, c in use["bench"].get("column", {}).items()) + "; "
           + (f"the store is in the pack ({res['store'].get('megabytes')} MB)" if store else "the store's files are not copied (--store)"),
           flush=True)
     return use
@@ -413,9 +463,12 @@ def cli(argv=None) -> None:
     ap.add_argument("--folds"); ap.add_argument("--lanes"); ap.add_argument("--out", required=True)
     ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--pack", help="copy the column of OUT into this pack, for the kernel (nothing is measured)")
+    ap.add_argument("--fit", default=None, help=f"with --pack: the role whose numbers the pack takes ({', '.join(FITS)}; {FIT_ROLE}'s when left out)")
     a = ap.parse_args(argv)
+    if a.fit and not a.pack:
+        ap.error("--fit chooses the numbers a pack takes (--pack): the measure fits every role's")
     if a.pack:
-        pack(a.out, a.pack, a.store)
+        pack(a.out, a.pack, a.store, a.fit)
         return
     if not (a.rank and a.cache and a.store and a.folds and a.lanes):
         ap.error("--rank, --cache, --store, --folds and --lanes say what to measure (or --pack PACK, to copy the column of --out into a pack)")

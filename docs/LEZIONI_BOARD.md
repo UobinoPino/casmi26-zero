@@ -1,6 +1,6 @@
 # Lezioni dal board
 
-Aggiornato al 27 novembre 2026. Piano collegato: "CASMI 2026: pipeline nuova da zero"
+Aggiornato al 29 novembre 2026. Piano collegato: "CASMI 2026: pipeline nuova da zero"
 
 Regola del file: qui entra solo ciò che è stato misurato con una submission. I numeri offline compaiono solo
 accanto al punteggio che li ha confermati o smentiti. Ogni lezione dice se vale anche per una pipeline con
@@ -195,6 +195,23 @@ confidenza della pipeline separa poco il giusto dallo sbagliato.
 Da completare con l'export ufficiale: le sedici varianti della rete tra le molecole del test sulla base 0,492
 (15-17 novembre) e le submission di settembre precedenti al 27.
 
+### 2.11 La pipeline nuova da zero (28-29 novembre)
+
+Tutto riallenato da zero, senza codice né pesi di altri concorrenti. "Banco" è la previsione offline del board sul
+ruolo oro (prodotti naturali misurati come il test), fatta prima della submission.
+
+| Data | Lista | Punteggio | Banco |
+| --- | --- | --- | --- |
+| 28 nov | `main`: strutture note e PubChem, un encoder, senza giudice X né simulatore S | 0,315 | |
+| 28 nov | `known`: solo le strutture note, nell'ordine del loro ranker | 0,318 | |
+| 28 nov | `library`: solo i candidati con uno spettro di riferimento | 0,148 | |
+| 28 nov | `main` con X e S tra le colonne dei ranker, un encoder | 0,363 | 0,351 |
+| 28 nov | lo stesso con tre encoder letti come uno (copie dei fold) | 0,375 | 0,354 |
+| 29 nov | lo stesso con le copie degli encoder allenate su tutto | 0,370 | 0,354 |
+| 29 nov | `derived`: più i derivati delle strutture note, con una quota fissa | 0,369 | 0,369 |
+| 29 nov | `chain`: `main` con il cancello che legge gli insiemi | 0,379 | 0,363 |
+| 29 nov | `chain4`: `derived` con lo stesso cancello | 0,383 | 0,402 |
+
 ## 3. Le lezioni
 
 ### L1. Il punteggio di oggi viene quasi tutto dalle molecole note
@@ -319,6 +336,22 @@ Trasferibilità: **vale**.
 - Un push rifiutato per il limite delle sessioni GPU crea comunque una versione del notebook.
 - La base 0,509 impiega circa 6 ore e mezza a dare un punteggio: con una pipeline più corta il punteggio torna
   in giornata.
+Trasferibilità: **vale**.
+
+### L18. Il banco della pipeline nuova prevede i livelli e il cancello, non i derivati
+Fatti: `main` previsto 0,354 e uscito tra 0,370 e 0,375. Il cancello che legge gli insiemi era previsto a +0,009 ed è
+uscito a +0,009. I derivati erano previsti a +0,015 con la quota fissa e a +0,048 dentro il cancello, e sono usciti
+a -0,001 e a +0,013. Le copie degli encoder allenate su tutto fanno 0,370, quelle dei fold 0,375.
+Lezione: i livelli del banco sull'oro valgono entro 0,02, e i guadagni sulle strutture note e su PubChem arrivano
+interi. I guadagni dai derivati arrivano a un quarto, come diceva la taratura di settembre (L11). Due liste a 0,005
+di distanza sono la stessa lista.
+Trasferibilità: **vale** per questo banco; lo sconto sui derivati vale in generale.
+
+### L19. Il simulatore allenato da noi è la leva della pipeline nuova
+Fatti: da 0,315 a 0,363 aggiungendo il giudice X e il simulatore S alle colonne dei ranker. Sul banco, togliere S
+costa tra 0,021 e 0,028 e togliere X non costa nulla.
+Lezione: conferma L2 con modelli nostri. Il confronto tra lo spettro misurato e quello simulato del candidato è il
+segnale che paga; un giudice che guarda la coppia spettro-struttura senza simulare non aggiunge.
 Trasferibilità: **vale**.
 
 ## 4. Cosa non si trasferisce a un'architettura nuova

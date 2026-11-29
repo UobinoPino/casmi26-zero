@@ -29,9 +29,17 @@ so that a submission of `derived` next to one of `main` says what lane 4 is wort
 at the pack's strength (the geometric mean with the constants), instead of the same constant for every query. --list
 chain4 is `derived` through that gate. A pack that holds a chain makes every list that goes through the gate say what
 the chain reads of the file (ZINFER gate); main and derived keep the constants, and are the lists they were.
+--list pub is the main list with the public column, when the pack holds one (casmi26.zero.pubcol; cluster/zero_pack.sh
+with ZPACK_PUB=1): the known candidates' scores take, after their ranker, how alike the query's [M+H]+ spectra and the
+spectrum a public simulator predicted for the candidate are (the pack's store, read with numpy), with the three numbers
+the bench fitted (the pack says on which role's sets). A pack that holds the column makes every list that goes through
+the gate say what it would move (ZINFER public column); only pub and the two lists below follow it.
+--list chainpub and --list chain4pub are chain and chain4 with that column, for a pack that holds both a chain and the
+column: the column changes the known candidates' chances inside their set, the chain says what the sets are worth, as
+it does without the column (it reads the sets as the lab did: by the encoder's order, or by the rankers' own scores).
 
     python -m casmi26.zero.infer --test test.parquet --pack PACK --out submission.csv [--pubchem pubchem_smiles.parquet]
-        [--list main|known|library|derived|chain|chain4] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
+        [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
 --hours is the time the run may take (Kaggle stops a notebook at nine hours and gives no score). The two steps that
 cost a query at a time are then held to it: the candidates' pieces, and lane 4 with the pieces of its derivatives,
 which come last so that the main list is whole before any derivative is asked for. When the time is short, the
@@ -74,9 +82,10 @@ from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, CLEAN, instrument_family
 
-LISTS = ("main", "known", "library", "derived", "chain", "chain4")
-GATED = ("main", "derived", "chain", "chain4")               # the lists that read PubChem and go through the gate
+LISTS = ("main", "known", "library", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub")
+GATED = ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub")   # the lists that read PubChem and go through the gate
 FOLLOWS = {"chain": "main", "chain4": "derived"}             # the lists that follow the pack's chain, and the list whose sets each has
+WITH_PUB = {"pub": "main", "chainpub": "chain", "chain4pub": "chain4"}   # the lists that follow the pack's public column, and the list each is without it
 ERRORS = ("molecule", "raise", "stage")
 PPM, TOP, SHORT, GUESSES = 10.0, 300, 50, 25
 TAIL = 0.15         # the share of a run's time kept for what follows the steps that may be cut
@@ -587,7 +596,24 @@ def read_pack(pack: Path) -> dict:
     if (pack / "gate.json").exists():                         # a chain of casmi26.zero.gate: the gate that reads the sets
         out["gate"] = json.loads((pack / "gate.json").read_text())
         out["found"].append("gate.json")
+    if (pack / "pub_col.json").exists():                      # the public column of casmi26.zero.pubcol
+        out["pub"] = json.loads((pack / "pub_col.json").read_text())
+        out["found"].append("pub_col.json")
     return out
+
+
+def open_pub(pack: Path, use: dict):
+    """The store of the pack's public column (casmi26.zero.pub.Simulated), when the column is of the Phase 1 this pack
+    holds and the store is the one the column was measured with."""
+    from casmi26.zero import gate as zgate
+    from casmi26.zero import pub as zpub
+
+    if use.get("phase1") != zgate.mark(json.loads((pack / "rank.json").read_text())):
+        raise ValueError(f"{pack / 'pub_col.json'} is not of the Phase 1 of this pack's rank.json: its numbers are for another ranker's score")
+    sim = zpub.Simulated(pack)
+    if sim.info.get("tag") != (use.get("store") or {}).get("tag"):
+        raise ValueError(f"the store of {pack} ({sim.info.get('tag')}) is not the one the column was measured with ({(use.get('store') or {}).get('tag')})")
+    return sim
 
 
 def _softmax(s: np.ndarray, starts: np.ndarray, sizes: np.ndarray) -> np.ndarray:
@@ -694,13 +720,25 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
     cfgp = read_pack(pack)
     kag, order = cfgp["kaggle"], cfgp["order"]
-    like = FOLLOWS.get(which, which)                          # the list whose lanes and sets this one has
-    if which in FOLLOWS and not cfgp.get("gate"):             # said before any lane runs: on Kaggle that is hours
+    plain = WITH_PUB.get(which, which)                        # the list this one is without the public column
+    like = FOLLOWS.get(plain, plain)                          # the list whose lanes and sets this one has
+    if plain in FOLLOWS and not cfgp.get("gate"):             # said before any lane runs: on Kaggle that is hours
         fallback("the gate's chain", FileNotFoundError(f"{pack / 'gate.json'}: the pack holds no chain (cluster/zero_pack.sh with ZPACK_GATE)"),
                  f"the constants: the list is {like}")
     for name in ("bench.json", "rank.json"):
         if name not in cfgp["found"]:
             fallback(f"{name} of the pack", FileNotFoundError(str(pack / name)), "the code's defaults")
+    sim_pub = None                                            # the public column's store, opened before any lane runs
+    if which in WITH_PUB and not cfgp.get("pub"):
+        fallback("the public column", FileNotFoundError(f"{pack / 'pub_col.json'}: the pack holds no public column (cluster/zero_pack.sh "
+                                                        "with ZPACK_PUB=1)"), f"the list is {plain}")
+    elif cfgp.get("pub") and which in GATED:
+        try:
+            sim_pub = open_pub(pack, cfgp["pub"])
+        except Exception as err:  # noqa: BLE001
+            info["pub"] = {"error": f"{type(err).__name__}: {err}"}
+            if which in WITH_PUB:
+                fallback("the public column", err, f"the list is {plain}")
 
     # ---- the queries
     store = Store(test, enveda)
@@ -939,10 +977,47 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             within[kind] = (sel, sizes, p)                    # the candidates' chances inside their set
         info[f"{kind}_by"], info[f"{kind}_temperature"] = by[kind], temp
 
+    # ---- the public column, when the pack holds one (casmi26.zero.pubcol): every list that goes through the gate says
+    # what it would move; the lists of WITH_PUB follow it, the others are the lists they were
+    own: dict = {}                                            # a set's ranker's own scores, when the column has replaced them
+    if sim_pub is not None:
+        try:
+            from casmi26.zero import pubcol
+
+            if by.get("K") != "ranker":
+                raise ValueError("the K ranker did not speak, and the column's numbers are for its score")
+            sel = (t["set"] == "K").to_numpy()
+            g, found = pubcol.file_values(sim_pub, store, asked_lib, t, failed)
+            t["g"] = g.astype(np.float32)
+            starts, sizes = table.groups(t.loc[sel, "gid"].to_numpy())
+            th = cfgp["pub"]["theta"]
+            new = pubcol.combine((th["a"], th["w"], th["w_z"]), t.loc[sel, "score"].to_numpy(np.float64), *pubcol.terms(g[sel], starts, sizes))
+            p = _softmax(new, starts, sizes)
+            prob = t["prob"].to_numpy(np.float64).copy()
+            prob[sel] = float(kag["priors"]["K"]) * p
+            mol = t["mol"].to_numpy()
+            first0 = pd.Series(t["prob"].to_numpy(np.float64)).groupby(mol).idxmax().to_numpy()
+            first1 = pd.Series(prob).groupby(mol).idxmax().to_numpy()
+            info["pub"] = {**found, "theta": th, "fitted_on": cfgp["pub"].get("fitted_on"), "follows": which in WITH_PUB, "against": like,
+                           "firsts": {"other": int((first0 != first1).sum()), "of": int(len(first0))}, "store": sim_pub.info.get("tag"),
+                           "bench": (cfgp["pub"].get("bench") or {}).get("column")}
+            if which in WITH_PUB:
+                own["K"] = t.loc[sel, "score"].to_numpy(np.float64).copy()
+                t.loc[sel, "score"] = new
+                t["prob"] = prob
+                within["K"] = (sel, sizes, p)
+                info["K_temperature"] = round(1.0 / float(th["a"]), 4)
+        except Exception as err:  # noqa: BLE001
+            info["pub"] = {"error": f"{type(err).__name__}: {err}"}
+            if which in WITH_PUB:
+                fallback("the public column", err, f"the list is {plain}")
+    del sim_pub
+
     # ---- the gate that reads the sets, when the pack holds a chain of the lab (casmi26.zero.gate): every list that goes
-    # through the gate says what the chain reads of the file; chain and chain4 follow it, the others keep the constants
+    # through the gate says what the chain reads of the file; chain and chain4 (and the two of them with the public column)
+    # follow it, the others keep the constants. The chain reads the sets as the lab did: never the public column's scores
     chain = cfgp.get("gate") if which in GATED else None
-    follows = which in FOLLOWS and bool(chain)
+    follows = plain in FOLLOWS and bool(chain)
     if chain:
         try:
             from casmi26.zero import gate as zgate
@@ -951,6 +1026,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 sel = (t["set"] == kind).to_numpy()
                 if chain.get("by") != "rankers":
                     return np.nan_to_num(t.loc[sel, base].to_numpy(np.float64), nan=-50.0)
+                if kind in own:                               # the column replaced the ranker's scores in the list: the chain reads the ranker's
+                    return own[kind]
                 return t.loc[sel, "score"].to_numpy(np.float64) if by[kind] == "ranker" or not sel.any() else ranked(kind, sel)
 
             post, told, where, read_ = zgate.read_file(chain, pack, t, kinds, {kind: listed_by(kind) for kind in kinds}, kag["priors"], procs)
@@ -1152,6 +1229,21 @@ def gate_lines(g: dict, which: str) -> list[str]:
             + (f"; no model for {', '.join(flat)}: the share of the bench stands for it" if flat else "")]
 
 
+def pub_line(p: dict, which: str) -> str:
+    """What the pack's public column found in the file, and what the list does with it."""
+    if "error" in p:
+        return f"ZINFER public column: not read ({p['error'][:200]}): the list {which} is what it is without it"
+    th, f, b = p["theta"], p["firsts"], p.get("bench") or {}
+    b = b.get(p.get("fitted_on")) or b.get("every")
+    return (f"ZINFER public column: {p['with_value']:.1%} of the known candidates of {p['molecules']:,} molecules have a value "
+            f"({p['without_an_mh_spectrum']:,} molecules have no [M+H]+ spectrum); a {th['a']:.3f}, w {th['w']:.2f}, w_z {th['w_z']:.3f}; "
+            + (f"the list {which} follows it: {'' if which == 'pub' else 'with the constants, '}its first structure is another than "
+               f"{p.get('against') or 'main'}'s for " if p.get("follows") else
+               f"the list {which} does not read it; with it the first structure would be another for ")
+            + f"{f['other']:,} of {f['of']:,} molecules"
+            + (f"; on the bench it was worth {b['board']:+.4f} for {p.get('fitted_on')} ({b['board_calibrated']:+.4f} as September paid it)" if b else ""))
+
+
 def expects_line(x: dict, which: str) -> str:
     """expectation as a log line."""
     by = ", ".join(f"from {k} for {v['right']:.1%} of its {v['lists']:,} lists" for k, v in x["first_by_set"].items())
@@ -1164,7 +1256,8 @@ def lines(info: dict) -> list[str]:
     lib, kw, pw, ln = info["library"], info["known_window"], info["pubchem_window"], info["list_length"]
     n = max(info["molecules"], 1)
     enc = info.get("encoder") or {}
-    under = "the chain" if info["list"] in FOLLOWS else "the board's shares"
+    plain = WITH_PUB.get(info["list"], info["list"])            # the list this one is without the public column
+    under = "the chain" if plain in FOLLOWS else "the board's shares"
     out = [*([f"ZINFER encoders: {enc['encoders']} read as one ({_members(enc)}; steps up to {enc.get('step')})"] if enc.get("encoders") else []),
            f"ZINFER {info['molecules']:,} molecules, {info['spectra']:,} spectra ({info['spectra_with_peaks']:,} with peaks); "
            f"{info['with_query']:,} molecules have a query, {info['more_than_max_spec']:,} more spectra than the encoder reads; collision "
@@ -1194,7 +1287,7 @@ def lines(info: dict) -> list[str]:
               f"first place, {l4.get('in_the_first_5', 0):,} derivatives are among the first 5"] if (l4 := info.get("lane4")) else []),
            f"ZINFER list {info['list']}: " + (f"K by its {info.get('K_by')}, P by its {info.get('P_by')}"
                                               + (f", D by its {info.get('D_by')}" if info.get("D_by") else
-                                                 ", NO derivatives" if FOLLOWS.get(info["list"], info["list"]) == "derived" else "")
+                                                 ", NO derivatives" if FOLLOWS.get(plain, plain) == "derived" else "")
                                               if info["list"] in GATED else
                                               f"K by its {info.get('K_by')}" if info["list"] == "known" else "by the library's similarity")
            + "; the first candidate comes from "
@@ -1202,6 +1295,7 @@ def lines(info: dict) -> list[str]:
            + (f"; its probability under {under}: median {info['first_probability']['median']:.3f}, under 0.1 for "
               f"{info['first_probability']['under_0.1']:,}" if info.get("first_probability") and info["first_probability"]["median"] is not None
               else ""),
+           *([pub_line(info["pub"], info["list"])] if info.get("pub") else []),
            *(gate_lines(info["gate"], info["list"]) if info.get("gate") else []),
            *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "

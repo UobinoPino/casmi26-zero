@@ -583,3 +583,170 @@ def test_the_list_with_the_derivatives_is_the_main_list_plus_lane_4(kaggle):
                        device="cpu")                                        # neither a chain nor lane 4 in the pack: by stages, the main list
     assert stage4["fallbacks"] == ["the gate's chain", "lane 4 (the table of the parents)"] and "gate" not in stage4
     assert any("NO derivatives" in line for line in infer.lines(stage4))
+
+
+def test_the_list_with_the_public_column(kaggle):
+    from rdkit import Chem
+    from rdkit.Chem.Descriptors import ExactMolWt
+
+    from casmi26.chem import ADDUCT_DELTA
+    from casmi26.zero import pub, pubcol
+    from test_zero_encoder import spectrum
+    from test_zero_pubcol import ENERGIES, write_store
+
+    w, tmp, pack, asked = kaggle["w"], kaggle["tmp"], kaggle["pack"], kaggle["asked"]
+    test, pubchem = kaggle["test"], kaggle["w"]["pubchem"]
+    few = dict(pubchem=pubchem, procs=1, limit=6, device="cpu")
+    for errors in ("raise", "molecule"):                                     # a pack without the column has no such list: said at once
+        with pytest.raises(FileNotFoundError, match="pub_col.json: the pack holds no public column"):
+            infer.run(test, pack, tmp / "p_none" / "submission.csv", which="pub", errors=errors, **few)
+    assert not (tmp / "p_none").exists() or not list((tmp / "p_none").iterdir())
+    small = infer.run(test, pack, tmp / "p_small" / "submission.csv", errors="raise", **few)
+    stage = infer.run(test, pack, tmp / "p_stage" / "submission.csv", which="pub", errors="stage", **few)
+    assert stage["fallbacks"] == ["the public column"] and "pub" not in stage and "pub" not in small          # by stages: the main list
+    assert (tmp / "p_stage" / "submission.csv").read_bytes() == (tmp / "p_small" / "submission.csv").read_bytes()
+    plain = infer.run(test, pack, tmp / "p_plain" / "submission.csv", pubchem=pubchem, procs=2, errors="raise", device="cpu")
+    assert not any(x.startswith("ZINFER public column") for x in infer.lines(plain))
+
+    # ---- a simulator that knows how this world makes its spectra, the column measured on the bench's Phase 1, and both in a copy of the pack
+    pub.list_structs(w["folds"], w["coconut"], tmp / "pub")
+    st = pub.read_structs(tmp / "pub" / "structs.tsv")
+    rng = np.random.default_rng(1)
+    st = st[rng.random(len(st)) < 0.9].reset_index(drop=True)
+    spectra = [[spectrum(rng, smi, ExactMolWt(Chem.MolFromSmiles(smi)) + ADDUCT_DELTA["[M+H]+"]) for _ in ENERGIES] for smi in st["smiles"]]
+    store = write_store(tmp / "pub" / "store", st["key"].to_numpy(dtype=object), spectra)
+    res = pubcol.run(tmp / "rank", kaggle["cache"], store, w["folds"], tmp / "bench", tmp / "pubcol", procs=2)
+    th = res["theta"]
+    assert th["w"] + th["w_z"] > 0.1
+    pack_p = _linked(pack, tmp / "pack_p")
+    use = pubcol.pack(tmp / "pubcol", pack_p, store)
+
+    # ---- main with the column in its pack: the list it was, and what the column would move
+    by = ["molecule_id", "set", "key14"]
+    main = infer.run(test, pack_p, tmp / "p_main" / "submission.csv", pubchem=pubchem, procs=2, errors="raise", device="cpu")
+    assert (tmp / "p_main" / "submission.csv").read_bytes() == (tmp / "p_plain" / "submission.csv").read_bytes()
+    a = pd.read_parquet(tmp / "p_main" / "zinfer_candidates.parquet")
+    pd.testing.assert_frame_equal(a.drop(columns="g"), pd.read_parquet(tmp / "p_plain" / "zinfer_candidates.parquet"))
+    m = main["pub"]
+    assert m["follows"] is False and m["theta"] == th and m["molecules"] == len(asked) and m["store"] == "stand-in" and m["fitted_on"] == res["fitted_on"]
+    assert 0 < m["with_value"] < 1 and 0 < m["without_an_mh_spectrum"] < len(asked) and m["firsts"]["of"] == len(asked)
+    assert m["bench"] == use["bench"]["column"] and main["expects"] == plain["expects"] and main["K_temperature"] == plain["K_temperature"]
+    said = [x for x in infer.lines(main) if x.startswith("ZINFER public column")]
+    assert len(said) == 1 and len(said[0]) <= 400 and "the list main does not read it; with it the first structure would be another for " in said[0]
+    assert "on the bench it was worth " in said[0] and json.loads((tmp / "p_main" / "zinfer.json").read_text())["pub"] == m
+
+    # ---- the column on a query is the bench's: the same spectra, the same predicted spectrum, the same value
+    rows = pd.read_parquet(tmp / "pubcol" / "pub_rows.parquet")
+    mine = a[a["set"] == "K"].assign(key=lanes._keys(a.loc[a["set"] == "K", "key14"].to_numpy(dtype=object),
+                                                    a.loc[a["set"] == "K", "smiles"].to_numpy(dtype=object)))
+    both = mine.merge(rows.rename(columns={"mol": "molecule_id", "g": "g_bench"}), on=["molecule_id", "key"])
+    assert len(both) > len(mine) // 2 and np.allclose(both["g"], both["g_bench"], atol=1e-6, equal_nan=True) and both["g"].notna().any()
+    assert a.loc[a["set"] != "K", "g"].isna().all()
+
+    # ---- pub: the same candidates; a known candidate's score is a x its ranker's + the column's two terms, PubChem's are untouched
+    out = tmp / "p_pub" / "submission.csv"
+    info = infer.run(test, pack_p, out, pubchem=pubchem, which="pub", procs=2, errors="raise", device="cpu")
+    got = pd.read_parquet(out.with_name("zinfer_candidates.parquet"))
+    assert info["list"] == "pub" and info["fallbacks"] == [] and info["failed"] == [] and info["K_by"] == "ranker" and info["P_by"] == main["P_by"]
+    assert {k: v for k, v in info["pub"].items() if k != "follows"} == {k: v for k, v in m.items() if k != "follows"} and info["pub"]["follows"] is True
+    assert info["K_temperature"] == pytest.approx(1 / th["a"], abs=1e-4)
+    j = got.merge(a, on=by, suffixes=("", "_main"))
+    assert len(j) == len(got) == len(a)
+    k = j[j["set"] == "K"].sort_values(["molecule_id", "key14"]).reset_index(drop=True)
+    starts, sizes = table.groups(pd.factorize(k["molecule_id"])[0])
+    want = pubcol.combine((th["a"], th["w"], th["w_z"]), k["score_main"].to_numpy(np.float64), *pubcol.terms(k["g"].to_numpy(np.float64), starts, sizes))
+    assert np.allclose(k["score"], want, atol=1e-6) and not np.allclose(k["score"], k["score_main"])
+    p = j[j["set"] == "P"]
+    assert np.allclose(p["score"], p["score_main"]) and np.allclose(p["prob"], p["prob_main"])
+    pri = json.loads((pack / "rank.json").read_text())["kaggle"]["priors"]
+    sums = j.groupby(["molecule_id", "set"])["prob"].sum()
+    assert np.allclose(sums, sums.index.get_level_values("set").map(pri).to_numpy(np.float64), atol=1e-6)       # the gate's constants, as in main
+    first_main, first = a[a["r"] == 1].set_index("molecule_id")["key14"], got[got["r"] == 1].set_index("molecule_id")["key14"]
+    f = info["pub"]["firsts"]
+    assert f["other"] == int((first_main != first.reindex(first_main.index)).sum()) and f["of"] == len(asked)
+    # the file is made of panel molecules: where the column moved the first place, it moved it to the answer more often than away from it
+    ans = {m_: set(kaggle["panel"].answers[kaggle["panel"].index()[m_]]) for m_ in asked}
+    hit = lambda rows_: sum(metric_key(s) in ans[i] for i, s in zip(rows_["molecule_id"], rows_["smiles"]))   # noqa: E731
+    assert hit(got[got["r"] == 1]) >= hit(a[a["r"] == 1])
+    sub = pd.read_csv(out)
+    assert sub["molecule_id"].tolist() == asked and (sub["smiles"] != "C").all()
+    lines = infer.lines(info)
+    assert sum(x.startswith("ZINFER public column:") and "the list pub follows it: its first structure is another than main's for " in x for x in lines) == 1
+    assert any(x.startswith("ZINFER list pub: K by its ranker, P by its ") for x in lines) and any(x.startswith("ZINFER expects, list pub,") for x in lines)
+
+    # ---- numbers that let the column alone decide: the known candidates stand in the order of their similarity, and first places move
+    loud = _linked(pack_p, tmp / "pack_loud", without=("pub_col.json",))
+    (loud / "pub_col.json").write_text(json.dumps({**use, "theta": {"a": 0.001, "w": 500.0, "w_z": 0.0}}))
+    big = infer.run(test, loud, tmp / "p_loud" / "submission.csv", pubchem=pubchem, which="pub", procs=2, errors="raise", device="cpu")
+    lg = pd.read_parquet(tmp / "p_loud" / "zinfer_candidates.parquet")
+    lk = lg[(lg["set"] == "K") & lg["g"].notna()]
+    top = lk.loc[lk.groupby("molecule_id")["score"].idxmax()]
+    assert len(top) > 20 and np.allclose(top["g"].to_numpy(), lk.groupby("molecule_id")["g"].max().reindex(top["molecule_id"]).to_numpy())
+    assert big["pub"]["firsts"]["other"] > 0 and big["pub"]["theta"]["w"] == 500.0
+
+    # ---- a column of another Phase 1, or a store that is not the column's: pub stops before any lane runs; main says so and is written
+    other = _linked(pack_p, tmp / "pack_other", without=("rank.json",))
+    note = json.loads((pack / "rank.json").read_text())
+    (other / "rank.json").write_text(json.dumps({**note, "final_rounds": {**note["final_rounds"], "K": note["final_rounds"]["K"] + 1}}))
+    lost = _linked(pack_p, tmp / "pack_lost_pub", without=("pub.json",))
+    (lost / "pub.json").write_text(json.dumps({**json.loads((pack_p / "pub.json").read_text()), "tag": "another"}))
+    for bad, text in ((other, "is not of the Phase 1 of this pack"), (lost, "is not the one the column was measured with")):
+        for errors in ("raise", "molecule"):
+            with pytest.raises(ValueError, match=text):
+                infer.run(test, bad, tmp / f"p_{bad.name}" / "submission.csv", which="pub", errors=errors, **few)
+        assert not (tmp / f"p_{bad.name}").exists() or not list((tmp / f"p_{bad.name}").iterdir())
+    kept = infer.run(test, lost, tmp / "p_lost_main" / "submission.csv", errors="raise", **few)
+    staged = infer.run(test, lost, tmp / "p_lost_stage" / "submission.csv", which="pub", errors="stage", **few)
+    assert kept["fallbacks"] == [] and staged["fallbacks"] == ["the public column"] and "is not the one" in kept["pub"]["error"]
+    for name in ("p_lost_main", "p_lost_stage"):
+        assert (tmp / name / "submission.csv").read_bytes() == (tmp / "p_small" / "submission.csv").read_bytes()
+        assert "g" not in pd.read_parquet(tmp / name / "zinfer_candidates.parquet").columns
+    assert any(x.startswith("ZINFER public column: not read (") and "the list main is what it is without it" in x for x in infer.lines(kept))
+    known = infer.run(test, pack_p, tmp / "p_known" / "submission.csv", which="known", errors="raise", **few)
+    assert "pub" not in known                                                # a list that goes through no gate has nothing to say of it
+
+    # ---- chainpub, in a pack that holds a chain too: the chain says what the sets are worth exactly as in chain (it reads
+    # the sets as the lab did, never the column's scores), the column says who stands where among the known candidates as in pub
+    if not (tmp / "gate" / "gate.json").exists():
+        gate.run(tmp / "rank", w["folds"], tmp / "bench", tmp / "gate", procs=2, rounds=30)
+    for errors in ("raise", "molecule"):                                     # a pack with the column and no chain: said at once
+        with pytest.raises(FileNotFoundError, match="gate.json: the pack holds no chain"):
+            infer.run(test, pack_p, tmp / "cp_none" / "submission.csv", which="chainpub", errors=errors, **few)
+    same = lambda d: {k_: v for k_, v in d.items() if k_ not in ("firsts", "follows")}   # noqa: E731
+    for how in ("columns", "rankers"):
+        pack_cp = _linked(pack_p, tmp / f"pack_cp_{how}")
+        gate.pack(tmp / "gate", pack_cp, how, 1.0)
+        ch = infer.run(test, pack_cp, tmp / f"cp_{how}_chain" / "submission.csv", pubchem=pubchem, which="chain", procs=2, errors="raise", device="cpu")
+        cp = infer.run(test, pack_cp, tmp / f"cp_{how}" / "submission.csv", pubchem=pubchem, which="chainpub", procs=2, errors="raise", device="cpu")
+        assert cp["list"] == "chainpub" and cp["fallbacks"] == [] and cp["failed"] == [] and cp["gate"]["by"] == how
+        assert cp["gate"]["follows"] is True and cp["pub"]["follows"] is True and ch["gate"]["follows"] is True and ch["pub"]["follows"] is False
+        assert same(cp["gate"]) == same(ch["gate"]) and cp["pub"] == info["pub"]             # what the chain read, what the column found
+        c1 = pd.read_parquet(tmp / f"cp_{how}" / "zinfer_candidates.parquet")
+        c0 = pd.read_parquet(tmp / f"cp_{how}_chain" / "zinfer_candidates.parquet")
+        j2 = c1.merge(c0, on=by, suffixes=("", "_chain")).merge(got[[*by, "score", "prob"]].rename(columns={"score": "score_pub", "prob": "prob_pub"}), on=by)
+        assert len(j2) == len(c1) == len(c0) == len(got) and np.allclose(j2["score"], j2["score_pub"], atol=1e-6)
+        assert not np.allclose(j2.loc[j2["set"] == "K", "score"], j2.loc[j2["set"] == "K", "score_chain"])
+        s2 = j2.groupby(["molecule_id", "set"])[["prob", "prob_chain", "belief", "belief_chain"]].sum()
+        assert np.allclose(s2["prob"], s2["prob_chain"], rtol=1e-6) and np.allclose(s2["belief"], s2["belief_chain"], rtol=1e-6)   # a set's chance: the chain's
+        inside = lambda col: j2[col] / j2.groupby(["molecule_id", "set"])[col].transform("sum")   # noqa: E731
+        assert np.allclose(inside("prob"), inside("prob_pub"), rtol=1e-6, atol=1e-12)                                              # inside a set: pub's
+        assert not np.allclose(inside("prob"), inside("prob_chain"), rtol=1e-3, atol=1e-9)
+        sub = pd.read_csv(tmp / f"cp_{how}" / "submission.csv")
+        assert sub["molecule_id"].tolist() == asked and (sub["smiles"] != "C").all()
+        said2 = infer.lines(cp)
+        assert sum(x.startswith("ZINFER public column:") and "the list chainpub follows it: with the constants, its first structure is another than main's for "
+                   in x for x in said2) == 1
+        assert sum(x.startswith("ZINFER gate:") and "the list chainpub follows it at strength 1: its first structure is another than the constants' for "
+                   in x for x in said2) == 1
+        assert any(x.startswith("ZINFER list chainpub: K by its ranker, P by its ") and "its probability under the chain: median" in x for x in said2)
+        assert all(len(x) <= 400 for x in said2 if x.startswith(("ZINFER public column", "ZINFER gate")))
+    no_col = _linked(tmp / "pack_cp_columns", tmp / "pack_cp_nocol", without=("pub_col.json",))      # a chain and no column
+    for errors in ("raise", "molecule"):
+        with pytest.raises(FileNotFoundError, match="pub_col.json: the pack holds no public column"):
+            infer.run(test, no_col, tmp / "cp_nocol" / "submission.csv", which="chainpub", errors=errors, **few)
+    staged = infer.run(test, no_col, tmp / "cp_nocol_stage" / "submission.csv", which="chainpub", errors="stage", **few)
+    infer.run(test, no_col, tmp / "cp_nocol_chain" / "submission.csv", which="chain", errors="raise", **few)
+    assert staged["fallbacks"] == ["the public column"] and staged["gate"]["follows"] is True                # by stages: the list chain
+    assert (tmp / "cp_nocol_stage" / "submission.csv").read_bytes() == (tmp / "cp_nocol_chain" / "submission.csv").read_bytes()
+    with pytest.raises(ValueError, match="--list is one of"):
+        infer.run(test, pack_p, tmp / "cp_bad" / "submission.csv", which="pubchain", errors="raise", **few)

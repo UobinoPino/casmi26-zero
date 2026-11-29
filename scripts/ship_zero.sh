@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -10,7 +10,11 @@
 #               lane 4's derivatives as a third set (a pack made after Phase 1 ran with lane 4): next to main, it says
 #               what lane 4 is worth on the board. chain is main through the gate that reads the sets, and chain4 is
 #               derived through it (a pack made with ZPACK_GATE, after the gate's lab, cluster/zero_gate.sh): next to
-#               main, chain says what that gate is worth on the board. Each list has a kernel of its own, casmi26-z-LIST
+#               main, chain says what that gate is worth on the board. pub is main with the public column after the K
+#               ranker (a pack made with ZPACK_PUB=1, after cluster/zero_pub.sh and cluster/zero_pubcol.sh): next to
+#               main, it says what that column is worth on the board. chainpub and chain4pub are chain and chain4 with
+#               that column (a pack made with ZPACK_GATE and ZPACK_PUB=1): next to chain and chain4, they say what the
+#               column is worth on top of the gate. Each list has a kernel of its own, casmi26-z-LIST
 #               (casmi26-z-main, casmi26-z-known, ...), clear of the datasets' names: the first push, under the
 #               pack's own name casmi26-zero, was answered 409 Conflict.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
@@ -32,7 +36,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -45,8 +49,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
 done
 [[ $# == 1 && -n "$1" ]] || { echo "$usage"; exit 2; }
 MSG="$1"
-case "$LIST" in main|known|library|derived|chain|chain4) ;; *) echo "--list is main, known, library, derived, chain or chain4, not '$LIST'"; exit 2 ;; esac
-GATED=0; case "$LIST" in main|derived|chain|chain4) GATED=1 ;; esac   # the lists that read the PubChem table
+case "$LIST" in main|known|library|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--list is main, known, library, derived, chain, chain4, pub, chainpub or chain4pub, not '$LIST'"; exit 2 ;; esac
+GATED=0; case "$LIST" in main|derived|chain|chain4|pub|chainpub|chain4pub) GATED=1 ;; esac   # the lists that read the PubChem table
 [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || { echo "--resume takes the kernel's version, a number"; exit 2; }
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
@@ -129,7 +133,7 @@ import sys
 
 folder, owner, kernel, pack, which, comp, image = sys.argv[1:8]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
-data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4") else [])
+data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub") else [])
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": False, "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -216,8 +220,10 @@ refuse() { if grep -qF -- "$2" "$TXT"; then echo "  FAIL  $1 (found: $2)"; ok=1;
 expect "the code of the wheel built here" "ZINFER code $CODE "
 expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
 if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
-if [[ "$LIST" == derived || "$LIST" == chain4 ]]; then expect "the derivatives are in the list" ", D by its "; fi
-if [[ "$LIST" == chain || "$LIST" == chain4 ]]; then expect "the list follows the gate's chain" "the list $LIST follows it at strength "; fi
+if [[ "$LIST" == derived || "$LIST" == chain4 || "$LIST" == chain4pub ]]; then expect "the derivatives are in the list" ", D by its "; fi
+if [[ "$LIST" == chain* ]]; then expect "the list follows the gate's chain" "the list $LIST follows it at strength "; fi
+if [[ "$LIST" == pub ]]; then expect "the list follows the public column" "the list pub follows it: its first structure is another than main's for "; fi
+if [[ "$LIST" == chain*pub ]]; then expect "the list follows the public column" "the list $LIST follows it: with the constants, its first structure is another than "; fi
 if grep -qF "ZINFER encoders: " "$TXT"; then   # a pack of several encoders read as one (cluster/zero_ens.sh): each is named with its copy
   expect "the pack's encoders, read as one" " encoders read as one ("
   folds="$(grep -m1 -F "ZINFER encoders: " "$TXT" | grep -oE "[A-Za-z0-9_]+ fold" | sed 's/ fold$//' | tr '\n' ' ' || true)"

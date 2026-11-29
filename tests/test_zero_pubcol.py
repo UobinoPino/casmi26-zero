@@ -92,7 +92,8 @@ def _sums(folder) -> dict:
     return {p.name: hashlib.md5(p.read_bytes()).hexdigest() for p in sorted(Path(folder).iterdir()) if p.is_file()}
 
 
-def test_the_column_on_phase_1(chain, capsys):  # noqa: F811
+def test_the_column_on_phase_1(chain, capsys, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(pubcol, "MIN_SETS", 20)                        # this world's gold is 26 molecules: its numbers are fitted too
     tmp, w = chain["tmp"], chain["w"]
     made = tmp / "rank"
     rank.run(made, w["folds"], tmp / "bench", made, procs=2, rounds=40)
@@ -116,7 +117,9 @@ def test_the_column_on_phase_1(chain, capsys):  # noqa: F811
     assert _sums(made) == before                                                               # Phase 1 is read, never written
     report = json.loads((made / "rank.json").read_text())
     v, c, f = res["variants"], res["changes"], res["found"]
-    assert set(v) == {"main (phase 1)", "main, a fitted on silver", "with the public column", "control (the column redrawn)"}
+    others = ("gold", "bronze", "every")
+    assert set(v) == {"main (phase 1)", "main, a fitted on silver", "with the public column", "control (the column redrawn)",
+                      *(f"main, a fitted on {r}" for r in others), *(f"with the column, fitted on {r}" for r in others)}
     name = "ranker K and P" if report["kaggle"]["P"]["by"] == "ranker" else "ranker K, encoder P"
     assert all(abs(v["main (phase 1)"]["board"][r] - x) <= 5e-4 for r, x in report["variants"][name]["board"].items())   # the list Phase 1 wrote
     assert res["fitted_on"] == "silver" and res["sets"] >= pubcol.MIN_SETS and res["phase1"] == gate.mark(report)
@@ -136,7 +139,23 @@ def test_the_column_on_phase_1(chain, capsys):  # noqa: F811
     saved = json.loads((out / "pub_col.json").read_text())
     assert saved["theta"] == th and saved["schema"] == pubcol.SCHEMA and saved["store"]["tag"] == "stand-in"
     assert sum("<- the line to read" in x and ", silver: " in x for x in said) == 1 and any(x.startswith("ZPUBCOL json ") for x in said)
-    assert not any("WARNING" in x for x in said) and all(len(x) < 700 for x in said)
+    assert not any("WARNING" in x for x in said) and all(len(x) < 700 for x in said if not x.startswith("ZPUBCOL json "))
+
+    # ---- the same numbers fitted on every other role, each measured on every role
+    fits = res["fits"]
+    assert list(fits) == ["silver", *others] and fits["silver"]["theta"] == th and fits["silver"]["changes"]["column"] == c["column"]
+    assert first["ranker"]["gold"]["sets"] < fits["gold"]["sets"] < fits["bronze"]["sets"] < fits["silver"]["sets"] < fits["every"]["sets"]
+    assert fits["every"]["sets"] == fits["gold"]["sets"] + fits["bronze"]["sets"] + fits["silver"]["sets"]   # a set in every world its K holds the answer
+    for r in others:
+        f2 = fits[r]
+        assert f2["theta"]["w"] + f2["theta"]["w_z"] > 0.1 and f2["loss"]["with"] < f2["loss"]["without"] and len(f2["theta_by_fold"]) == 5
+        assert set(f2["changes"]["column"]) == {"silver", "gold", "bronze", "every"} and "control" not in f2["changes"]
+        assert f2["changes"]["column"]["every"]["board"] > 0 and f2["first"]["every"]["first"] > first["ranker"]["every"]["first"]
+        assert sum(x.startswith(f"ZPUBCOL fitted on {r}, what the column changes, ") for x in said) == 4
+        assert sum(x.startswith(f"ZPUBCOL fitted on {f2['sets']:,} sets of {r}: a ") for x in said) == 1
+    assert sum("<- what these numbers cost where the simulator has seen nothing" in x and ", silver: " in x for x in said) == len(others)
+    assert json.loads(next(x for x in said if x.startswith("ZPUBCOL json "))[len("ZPUBCOL json "):])["fits"]["gold"]["theta"] == fits["gold"]["theta"]
+    assert any(x.startswith("ZPUBCOL next: a pack takes silver's numbers; ZPUBCOL_FIT=gold|bronze|every ") for x in said)
 
     # ---- into a pack: with the store or without, and never next to another Phase 1
     pack = tmp / "pack_pub"
@@ -147,6 +166,20 @@ def test_the_column_on_phase_1(chain, capsys):  # noqa: F811
     use = pubcol.pack(out, pack, store)
     assert sorted(p.name for p in pack.iterdir()) == sorted([*pub.FILES, "pub_col.json", "rank.json"]) and len(pub.Simulated(pack)) == len(st)
     assert "ZPACK public column: a " in capsys.readouterr().out
+    assert use["fitted_on"] == "silver" and use["bench"]["column"]["silver"]["board"] == c["column"]["silver"]["board"]
+    gold = pubcol.pack(out, pack, fit="gold")                          # another role's numbers, when the pack is told to take them
+    said = capsys.readouterr().out
+    assert gold["theta"] == fits["gold"]["theta"] and gold["fitted_on"] == "gold" and gold["sets"] == fits["gold"]["sets"]
+    assert gold["bench"]["column"]["silver"]["board"] == fits["gold"]["changes"]["column"]["silver"]["board"] and "control" in gold["bench"]
+    assert f"sets of gold); the lists that follow it: on the bench, against the list without it, " in said and " for silver" in said
+    assert json.loads((pack / "pub_col.json").read_text())["theta"] == fits["gold"]["theta"] and pubcol.pack(out, pack, fit="silver")["theta"] == th
+    with pytest.raises(SystemExit, match="has no numbers fitted on platinum"):
+        pubcol.pack(out, pack, fit="platinum")
+    with pytest.raises(SystemExit):
+        pubcol.cli(["--out", str(out), "--fit", "gold"])                # --fit chooses for a pack: the measure fits every role's
+    pubcol.cli(["--out", str(out), "--pack", str(pack), "--fit", "bronze"])
+    assert json.loads((pack / "pub_col.json").read_text())["fitted_on"] == "bronze"
+    pubcol.pack(out, pack, store)
     other = dict(report, temperature={**report["temperature"], "K": 9.99})
     (pack / "rank.json").write_text(json.dumps(other))
     with pytest.raises(SystemExit, match="not of the Phase 1 this pack holds"):

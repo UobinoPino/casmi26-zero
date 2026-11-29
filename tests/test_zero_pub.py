@@ -241,15 +241,21 @@ def test_the_fetch_takes_the_newest_wheel_for_that_python_and_keeps_what_is_ther
     threading.Thread(target=server.serve_forever, daemon=True).start()
     at = f"http://127.0.0.1:{server.server_address[1]}"
     env = dict(os.environ, ZPUB_DGL_PAGE=f"{at}/dgl/repo.html", ZPUB_PYG_PAGE=f"{at}/pyg/page.html", ZPUB_URL=f"{at}/folder.zip",
-               NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+               ZPUB_DGL_ALT=f"{at}/no-alt.html", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
     script = str(Path(__file__).resolve().parents[1] / "cluster" / "zero_pub_fetch.sh")
     out = tmp_path / "out"
     try:
         first = subprocess.run(["bash", script, str(out)], env=env, capture_output=True, text=True, timeout=120)
         again = subprocess.run(["bash", script, str(out)], env=env, capture_output=True, text=True, timeout=120)
         gone = subprocess.run(["bash", script, str(tmp_path / "none"), "--wheels"], env=dict(env, ZPUB_DGL_PAGE=f"{at}/no.html"), capture_output=True, text=True, timeout=120)
+        # the page closed after a first run (another network): the wheel taken earlier is kept and nothing is missing
+        later = subprocess.run(["bash", script, str(out), "--wheels"], env=dict(env, ZPUB_DGL_PAGE=f"{at}/no.html"), capture_output=True, text=True, timeout=120)
+        # DGL's page closed and nothing taken yet: the same folder at the storage behind the site is read instead
+        other = subprocess.run(["bash", script, str(tmp_path / "alt"), "--wheels"], env=dict(env, ZPUB_DGL_PAGE=f"{at}/no.html", ZPUB_DGL_ALT=f"{at}/dgl/repo.html"),
+                               capture_output=True, text=True, timeout=120)
     finally:
         server.shutdown()
+    assert other.returncode == 0 and "storage behind the site" in other.stdout and (tmp_path / "alt" / "wheels" / "dgl-2.5.0+cu124-cp311-cp311-manylinux2014_x86_64.whl").exists()
     assert first.returncode == 0, first.stdout + first.stderr
     assert sorted(p.name for p in (out / "wheels").iterdir()) == [
         "dgl-2.5.0+cu124-cp311-cp311-manylinux2014_x86_64.whl",            # not the preview, not Windows, not another Python
@@ -257,3 +263,4 @@ def test_the_fetch_takes_the_newest_wheel_for_that_python_and_keeps_what_is_ther
     assert zipfile.is_zipfile(out / "ckpt" / "glacier_msg.zip") and "ZPUBFETCH 4 files" in first.stdout
     assert again.returncode == 0 and again.stdout.count("kept: ") == 4 and "downloading" not in again.stdout
     assert gone.returncode == 1 and "cannot open" in gone.stdout and sorted(p.name[:9] for p in (tmp_path / "none" / "wheels").iterdir()) == ["torch_sca", "torch_spa"]
+    assert later.returncode == 0 and "taken earlier" in later.stdout and "ZPUBFETCH 4 files" in later.stdout, later.stdout + later.stderr

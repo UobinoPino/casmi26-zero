@@ -26,6 +26,16 @@
 # and chain4 follow it with. The lists main and derived of such a pack are the ones they would be without it; every
 # list that goes through the gate says what the chain reads of the file (ZINFER gate). Without ZPACK_GATE the pack holds
 # no chain, as before.
+# ZPACK_PUB=1 puts in the pack the public column (cluster/zero_pubcol.sh, which must have run on this Phase 1: zero/pubcol,
+# or pubcol-name) and the store of predicted spectra it was measured with (cluster/zero_pub.sh: zero/pub, or
+# ZPUBCOL_STORE), and rehearses the list pub: the main list with that column after the K ranker. The other lists of
+# such a pack are the ones they would be without it; the ones that go through the gate say what the column would move
+# (ZINFER public column). Without ZPACK_PUB the pack holds no column, as before. With ZPACK_GATE as well, the pack also
+# gives chainpub and chain4pub: chain and chain4 with the column. ZPUBCOL_FIT=silver|gold|bronze|every says on which
+# role's sets the column's three numbers were fitted (silver's when left out: the molecules the simulator has not seen;
+# cluster/zero_pubcol.sh measures every role's).
+# ZPACK_LISTS="chain4 chain4pub" rehearses, of the lists beyond main, known and library, only the ones named (each takes
+# ten minutes or more here): the pack then gives those alone, and scripts/ship_zero.sh can ship no other list from it.
 # The log ends with the lines to read: ZINFER of the rehearsal (ZINFER time: what each
 # step took here), then ZPACK (ZPACK time: about what each list will take on Kaggle's 4 cores, where the kernel holds
 # itself to 8 hours).
@@ -47,7 +57,7 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the spectra and the PubChem table are on $node: the pack is queued there"; }
-  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB ZPACK_GATE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB ZPACK_GATE ZPACK_PUB ZPUBCOL_STORE ZPUBCOL_FIT ZPACK_LISTS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zpack --cpus 28 --mem 48 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_pack.sh
 fi
@@ -59,6 +69,8 @@ F="$CASMI_RESULTS/zero/folds"; E="$CASMI_RESULTS/zero/enc${run:+-$run}"; B="$CAS
 J="$CASMI_RESULTS/zero/judge"; S="$CASMI_RESULTS/zero/sim"
 R="$CASMI_RESULTS/zero/rank${run:+-$run}"; K="$CASMI_RESULTS/zero/pack${run:+-$run}"; T="$CASMI_RESULTS/zero/pack-check${run:+-$run}"
 G="$CASMI_RESULTS/zero/gate${run:+-$run}"; gate="${ZPACK_GATE:-}"
+O="$CASMI_RESULTS/zero/pubcol${run:+-$run}"; SP="${ZPUBCOL_STORE:-$CASMI_RESULTS/zero/pub}"; pubc="${ZPACK_PUB:-0}"
+fit="${ZPUBCOL_FIT:-}"; only="${ZPACK_LISTS:-}"
 C="${ZRANK_CACHE:-/scratch_local/$USER/zero-lib/cache}"
 P="${CASMI_CPUS:-16}"
 comp="$CASMI_MASTER/competition"
@@ -75,11 +87,43 @@ if [ -n "$gate" ]; then   # asked for before an hour of work: the form, and the 
     || { echo "ZPACK FAILED: ZPACK_GATE is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1 (columns:0.5), not '$gate'"; exit 2; }
   [ -s "$G/gate.json" ] || { echo "ZPACK FAILED: ZPACK_GATE=$gate and no gate.json in $G: the gate's lab did not run (bash cluster/zero_gate.sh --submit; grep -hE 'ZGATE|FAILED' $CASMI_RESULTS/logs/zgate.*.log)"; exit 2; }
 fi
+if [ "$pubc" = 1 ]; then   # asked for before an hour of work: the column's measure and its store
+  [ -s "$O/pub_col.json" ] || { echo "ZPACK FAILED: ZPACK_PUB=1 and no pub_col.json in $O: the column was not measured on this Phase 1 (${run:+ZENC_RUN=$run }bash cluster/zero_pubcol.sh --submit; grep -hE '^ZPUBCOL|FAILED' $CASMI_RESULTS/logs/zpubcol.*.log)"; exit 2; }
+  [ -s "$SP/pub.json" ] && [ -s "$SP/pub_mz.npy" ] || { echo "ZPACK FAILED: ZPACK_PUB=1 and no store of predicted spectra in $SP (bash cluster/zero_pub.sh --submit)"; exit 2; }
+  case "$fit" in ""|silver|gold|bronze|every) ;; *) echo "ZPACK FAILED: ZPUBCOL_FIT is silver, gold, bronze or every, not '$fit'"; exit 2 ;; esac
+  if [ -n "$fit" ]; then
+    grep -q "\"fits\"" "$O/pub_col.json" || { echo "ZPACK FAILED: ZPUBCOL_FIT=$fit and the column of $O was measured before every role's numbers were fitted: ${run:+ZENC_RUN=$run }bash cluster/zero_pubcol.sh --submit again (about a quarter of an hour), then the pack"; exit 2; }
+  fi
+elif [ -n "$fit" ]; then
+  echo "ZPACK FAILED: ZPUBCOL_FIT=$fit says which numbers the public column takes, and the pack was not asked for the column (ZPACK_PUB=1)"; exit 2
+fi
+for l in $only; do
+  case "$l" in derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "ZPACK FAILED: ZPACK_LISTS names the lists to rehearse beyond main, known and library (derived, chain, chain4, pub, chainpub, chain4pub), not '$l'"; exit 2 ;; esac
+done
 co=""; for f in "$DBW/coconut.parquet" "$DBS/coconut.parquet" "/scratch_local/$USER/zero-enc/coconut.parquet" "$HOME/casmi-db/coconut.parquet"; do [ -s "$f" ] && { co="$f"; break; }; done
 pc=""; for f in "$DBW/pubchem_smiles.parquet" "$DBS/pubchem_smiles.parquet"; do [ -s "$f" ] && { pc="$f"; break; }; done
 [ -n "$co" ] || { echo "ZPACK FAILED: no COCONUT table visible from $(hostname): the bench had one, the pack must hold the same"; exit 2; }
 [ -n "$pc" ] || { echo "ZPACK FAILED: no PubChem table visible from $(hostname) ($DBW, $DBS): queue the job on the node of zero_db.sh (bash cluster/zero_pack.sh --submit)"; exit 2; }
 zero_env || { echo "ZPACK FAILED: the environment could not be built on $(hostname)"; exit 1; }
+if [ -n "$only" ]; then   # asked for before the older pack's files are touched: the lists this pack can give
+  can="$("$ZPY" - "$R/rank.json" "${gate:+$G/gate.json}" "$pubc" <<'PY'
+import json
+import sys
+
+rank = json.load(open(sys.argv[1]))
+lab = json.load(open(sys.argv[2])) if sys.argv[2] else None
+can = ["derived"] if "D" in rank["kaggle"] else []
+if lab is not None:
+    can += ["chain"] + (["chain4"] if can and "derived" in lab.get("lists", {}) else [])
+if sys.argv[3] == "1":
+    can += ["pub"] + [f"{name}pub" for name in ("chain", "chain4") if name in can]
+print(" ".join(can))
+PY
+)" || { echo "ZPACK FAILED: what this pack can give could not be read from $R/rank.json${gate:+ and $G/gate.json}"; exit 1; }
+  for l in $only; do
+    [[ " $can " == *" $l "* ]] || { echo "ZPACK FAILED: ZPACK_LISTS asks for the list $l, which this pack cannot give (beyond main, known and library it gives: ${can:-nothing}; chain and chain4 need ZPACK_GATE, pub ZPACK_PUB=1, chainpub and chain4pub both)"; exit 2; }
+  done
+fi
 
 echo "== 1 the training spectra"   # the cache of zero_rank.sh, kept when it is this split's; built here on another node
 "$ZPY" -m casmi26.zero.encdata --data "$comp" --folds "$F" --out "$C" --procs "$P" || { echo "ZPACK FAILED: the spectra cache"; exit 1; }
@@ -87,7 +131,9 @@ echo "== 1 the training spectra"   # the cache of zero_rank.sh, kept when it is 
 echo "== 2 the pack"
 files=(enc_all.pt rank_K.txt rank_P.txt rank_D.txt rank.json table.json bench.json molecules.parquet coconut.parquet meta.json rows.parquet
        mols.parquet known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv
-       rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt gate.json rehearsal_chain.csv rehearsal_chain4.csv)
+       rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt gate.json rehearsal_chain.csv rehearsal_chain4.csv
+       pub_col.json pub_keys.parquet pub_off.npy pub_mz.npy pub_it.npy pub.json rehearsal_pub.csv rehearsal_chainpub.csv
+       rehearsal_chain4pub.csv)
 for l in main derived; do for b in columns rankers; do for k in K P D; do files+=("gate_${l}_${b}_${k}.txt"); done; done; done
 for f in "${files[@]}"; do rm -f "$K/$f"; done   # an older pack's files, one by one: nothing else in the folder is touched
 put() { cp "$1" "$K/$2.tmp" && mv "$K/$2.tmp" "$K/$2" || { echo "ZPACK FAILED: $1 did not fit in $K ($(df -h "$K" | tail -1 | awk '{print $4}') free)"; exit 1; }; }
@@ -119,6 +165,20 @@ if [ -n "$gate" ]; then   # the chain of the gate's lab, with the strength the l
   chains=(chain); [[ " ${lists[*]} " == *" derived "* ]] && "$ZPY" -c "import json, sys; sys.exit(0 if 'derived' in json.load(open(sys.argv[1]))['lists'] else 1)" "$K/gate.json" && chains+=(chain4)
   lists+=("${chains[@]}")
   echo "the pack holds a chain of the gate's lab: it also gives the lists ${chains[*]} (main and derived keep the constants)"
+fi
+if [ "$pubc" = 1 ]; then   # the public column with its three numbers, and the store it was measured with
+  "$ZPY" -m casmi26.zero.pubcol --out "$O" --pack "$K" --store "$SP" ${fit:+--fit "$fit"} || { echo "ZPACK FAILED: the public column (ZPACK_PUB=1${fit:+, ZPUBCOL_FIT=$fit})"; exit 1; }
+  withc=(pub)
+  for l in chain chain4; do [[ " ${lists[*]} " == *" $l "* ]] && withc+=("${l}pub"); done   # the lists that follow the chain, with the column
+  lists+=("${withc[@]}")
+  echo "the pack holds the public column: it also gives the lists ${withc[*]} (the other lists are what they were)"
+fi
+if [ -n "$only" ]; then   # of the lists beyond the three every pack gives, only the ones asked for
+  for l in $only; do
+    [[ " ${lists[*]} " == *" $l "* ]] || { echo "ZPACK FAILED: ZPACK_LISTS asks for the list $l, which this pack cannot give (it gives: ${lists[*]}; chain and chain4 need ZPACK_GATE, pub ZPACK_PUB=1, chainpub and chain4pub both)"; exit 2; }
+  done
+  lists=(main known library $only)
+  echo "ZPACK_LISTS: the pack rehearses and gives the lists ${lists[*]} alone"
 fi
 put "$B/bench.json" bench.json
 put "$F/molecules.parquet" molecules.parquet
@@ -186,11 +246,15 @@ if "derived" in sys.argv[2:]:
     d = pd.read_csv(root / "derived" / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
     print(f"ZPACK rehearsal, the list with lane 4: the first structure is the same as in main for {(d.str.split(';').str[0] == first['main']).mean():.1%}, "
           f"the whole list for {(d == subs['main']).mean():.1%}")
-for name, like in (("chain", "main"), ("chain4", "derived")):   # the lists that follow the gate's chain, against the ones that keep the constants
-    if name in sys.argv[2:]:
+# the lists that follow the gate's chain, against the ones that keep the constants; the list with the public column, against main
+for name, like, what in (("chain", "main", "the gate reads the sets"), ("chain4", "derived", "the gate reads the sets"),
+                         ("pub", "main", "the public column after the K ranker"),
+                         ("chainpub", "chain", "the public column after the K ranker, then the gate that reads the sets"),
+                         ("chain4pub", "chain4", "the public column after the K ranker, then the gate that reads the sets")):
+    if name in sys.argv[2:] and like in sys.argv[2:]:
         c = pd.read_csv(root / name / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
         o = pd.read_csv(root / like / "submission.csv").set_index("molecule_id")["smiles"].reindex(subs["main"].index)
-        print(f"ZPACK rehearsal, the list {name} (the gate reads the sets): the first structure is the same as in {like} for "
+        print(f"ZPACK rehearsal, the list {name} ({what}): the first structure is the same as in {like} for "
               f"{(c.str.split(';').str[0] == o.str.split(';').str[0]).mean():.1%}, the whole list for {(c == o).mean():.1%}")
 try:  # what the kernel will take on Kaggle's 4 cores, from what each step took here
     import json
@@ -232,5 +296,5 @@ if [ "${ZPACK_DB:-0}" = 1 ] || ! uv run --group dev kaggle datasets status "$own
 else
   echo "ZPACK casmi26-zero-db is already on Kaggle: kept (ZPACK_DB=1 uploads the table again)"
 fi
-echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh ${run:+--run $run }\"MESSAGE\"$([[ " ${lists[*]} " == *" derived "* ]] && echo " (the list with lane 4: bash scripts/ship_zero.sh ${run:+--run $run }--list derived \"MESSAGE\")")$([[ " ${lists[*]} " == *" chain "* ]] && echo " (the list that follows the gate's chain: bash scripts/ship_zero.sh ${run:+--run $run }--list chain \"MESSAGE\")")"
+echo "ZPACK done: on the laptop, bash scripts/ship_zero.sh ${run:+--run $run }\"MESSAGE\"$([[ " ${lists[*]} " == *" derived "* ]] && echo " (the list with lane 4: bash scripts/ship_zero.sh ${run:+--run $run }--list derived \"MESSAGE\")")$([[ " ${lists[*]} " == *" chain "* ]] && echo " (the list that follows the gate's chain: bash scripts/ship_zero.sh ${run:+--run $run }--list chain \"MESSAGE\")")$([[ " ${lists[*]} " == *" pub "* ]] && echo " (the list with the public column: bash scripts/ship_zero.sh ${run:+--run $run }--list pub \"MESSAGE\")")$(for l in chainpub chain4pub; do [[ " ${lists[*]} " == *" $l "* ]] && echo " (${l%pub} with the public column: bash scripts/ship_zero.sh ${run:+--run $run }--list $l \"MESSAGE\")"; done)"
 echo "[$(date -Is)] zero_pack done"

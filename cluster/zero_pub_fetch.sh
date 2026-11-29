@@ -7,7 +7,8 @@
 #            the folder only when the node cannot open those sites itself.
 #   ckpt     the archive of the checkpoint its authors publish, GLACIER trained on MassSpecGym (the Dropbox link of
 #            ms-pred's README; its size is not declared: the line before the download says it when the site does)
-# Every file's size is printed before it is taken; a file that is there already is kept.
+# Every file's size is printed before it is taken; a file that is there already is kept, so a machine that opens the
+# sites on one network and the cluster on another (a VPN) runs it twice: once to download, once to copy.
 #
 #   bash cluster/zero_pub_fetch.sh DIR            into DIR/wheels and DIR/ckpt
 #                                                 (bash cluster/zero_pub.sh --fetch calls it with $CASMI_RESULTS/zero/pub)
@@ -15,11 +16,14 @@
 #                                                 folder of /tmp, then copied (scp) to the cluster, beside the repository
 #                                                 that `git remote get-url cluster` names
 #   --wheels | --ckpt after either: only that part
-# ZPUB_URL the checkpoint's link | ZPUB_DGL_PAGE, ZPUB_PYG_PAGE the two pages | ZPUB_PYTAG (cp311)
+# ZPUB_URL the checkpoint's link | ZPUB_DGL_PAGE, ZPUB_PYG_PAGE the two pages | ZPUB_DGL_ALT the page tried when DGL's
+# does not open | ZPUB_PYTAG (cp311)
 set -uo pipefail
 
 ZPUB_URL="${ZPUB_URL:-https://www.dropbox.com/scl/fo/r82eluc6qhm48h9b4xgze/AK_SVKXUOcJlGk8TnC6na9I?rlkey=c4upk39c21h6go4rbzxfmd9jo&st=ej5jyzdp&dl=1}"
 DGL_PAGE="${ZPUB_DGL_PAGE:-https://data.dgl.ai/wheels/torch-2.6/cu124/repo.html}"   # [[tool.uv.index]] dgl-cu124 of ms-pred
+# the same folder at the storage behind that site: on 29 November 2026 the site answered no network, and this did
+DGL_ALT="${ZPUB_DGL_ALT:-https://dgl-data.s3.us-west-2.amazonaws.com/wheels/torch-2.6/cu124/repo.html}"
 PYG_PAGE="${ZPUB_PYG_PAGE:-https://data.pyg.org/whl/torch-2.6.0+cu124.html}"       # [[tool.uv.index]] pyg-cu124
 PYTAG="${ZPUB_PYTAG:-cp311}"                                                       # zero_pub.sh: uv sync --python 3.11
 usage='usage: bash cluster/zero_pub_fetch.sh DIR|--to-cluster [--wheels|--ckpt]'
@@ -81,8 +85,14 @@ newest() {   # newest PACKAGE < addresses: the last release for this Python on L
   cut -f2 <<<"$pick"
 }
 wheel() {   # wheel PAGE PACKAGE...: the newest wheel of each package the page names
-  local page="$1" all u pkg ok=0; shift
-  all="$(links "$page")" || { echo "   this machine cannot open $page"; return 1; }
+  local page="$1" all u pkg f ok=0; shift
+  all="$(links "$page")" || {   # the page is closed from here: a wheel an earlier run took is kept
+    for pkg in "$@"; do
+      f="$(find "$dir/wheels" -maxdepth 1 -type f -name "$pkg-[0-9]*-$PYTAG-$PYTAG-*linux*x86_64.whl" 2>/dev/null | sort -V | tail -1)"
+      if [ -n "$f" ] && is_zip "$f"; then echo "   kept: ${f##*/} ($(mb "$(wc -c < "$f")")), taken earlier (this machine cannot open $page now)"
+      else echo "   this machine cannot open $page: no $pkg wheel"; ok=1; fi
+    done
+    return "$ok"; }
   for pkg in "$@"; do
     u="$(newest "$pkg" <<<"$all")"
     [ -n "$u" ] || { echo "   $page names no $pkg wheel for $PYTAG on Linux ($(grep -c . <<<"$all") wheels in all)"; ok=1; continue; }
@@ -94,7 +104,7 @@ wheel() {   # wheel PAGE PACKAGE...: the newest wheel of each package the page n
 bad=0
 if [ "$part" != ckpt ]; then
   echo "ZPUBFETCH wheels, into $dir/wheels"
-  wheel "$DGL_PAGE" dgl || bad=1
+  wheel "$DGL_PAGE" dgl || { echo "   the same folder at the storage behind the site:"; wheel "$DGL_ALT" dgl; } || bad=1
   wheel "$PYG_PAGE" torch_scatter torch_sparse || bad=1
 fi
 if [ "$part" != wheels ]; then
@@ -114,7 +124,8 @@ if [ "$to_cluster" = 1 ]; then
     files=(); while IFS= read -r f; do files+=("$f"); done < <(find "$dir/$sub" -maxdepth 1 -type f \( -name '*.whl' -o -name '*.zip' -o -name '*.ckpt' \))
     [ "${#files[@]}" -eq 0 ] || scp -q "${files[@]}" "$host:$dest/$sub/" || { echo "ZPUBFETCH FAILED: the copy of $sub (scp)"; exit 1; }
   done
-  echo "ZPUBFETCH copied. On the cluster: cd /work/\$USER/casmi26 && bash cluster/zero_pubq.sh"
+  if [ "$bad" = 0 ]; then echo "ZPUBFETCH copied. On the cluster: cd /work/\$USER/casmi26 && bash cluster/zero_pubq.sh"
+  else echo "ZPUBFETCH copied what this machine could take. What it could not (above) is still missing on the cluster: the job would stop again without it"; fi
 elif [ "$bad" != 0 ]; then
   echo "ZPUBFETCH next, if the job cannot take them either: on the laptop, bash cluster/zero_pub_fetch.sh --to-cluster"
 fi
