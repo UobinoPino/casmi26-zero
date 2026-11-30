@@ -25,11 +25,15 @@ checkpoint the bench also gets s: the cosine between the spectrum the simulator 
 measured ones, the mean over the query's spectra.
 
     python -m casmi26.zero.frag --cache CACHE --folds SPLIT --lanes BENCH --out OUT [--procs 28] [--judge judge_fold.pt]
-        [--sim sim_fold.pt] [--more LANE4/lane4_rows.parquet]
+        [--sim sim_fold.pt] [--sims NAME=sim_fold.pt ...] [--more LANE4/lane4_rows.parquet]
 CACHE is the encoder's data (casmi26.zero.encdata), BENCH the folder of casmi26.zero.lanes; --more adds the proposals
 of another lane's file. Writes
 OUT/frag_rows.parquet (mol, smiles, key14, the four columns, cand_mass and, with --judge, x, with --sim, s: one row per
 structure, as written, that a lane proposed for a panel molecule) and OUT/frag.json.
+--sims compares simulators on the same candidates, the pieces cut once: for each NAME the columns sim_NAME (what s
+would be with that simulator), sim_NAME_max, sim_NAME_min (the best and the worst of the query's spectra) and
+sim_NAME_w (the mean weighted by the peaks of each spectrum). The table makes s of the ones it is told to read
+(casmi26.zero.table --sims).
 The log ends with the lines to read (ZFRAG).
 """
 
@@ -140,10 +144,13 @@ def columns(frs: list, spectra: list[tuple], got: list | None = None) -> np.ndar
     return out
 
 
-def judged(frs: list, got: list, values: np.ndarray | None) -> np.ndarray:
+def judged(frs: list, got: list, values: np.ndarray | None, sbytes: np.ndarray | None = None) -> np.ndarray:
     """[candidates] float32: the judge's score, the sum over every peak of the query of the value of the candidate's
     code there (values: [peaks, N_CODES] from casmi26.zero.judge.Scorer.values; got: spectrum_codes). NaN for a
-    structure that cannot be read and for a query the judge gave no values."""
+    structure that cannot be read and for a query the judge gave no values. A judge of rich codes gives
+    casmi26.zero.xrich.N_VALUES values a peak and takes the rich codes (casmi26.zero.xrich.spectrum_codes); one that
+    reads a simulator as well gives S_VALUES more and takes the simulator's bytes of every (candidate, peak) too
+    (sbytes: casmi26.zero.xrich.share_bytes of what its simulator predicts)."""
     out = np.full(len(frs), np.nan, np.float32)
     c = query_codes(frs, [], got)
     if values is None or not c.shape[1]:
@@ -151,24 +158,41 @@ def judged(frs: list, got: list, values: np.ndarray | None) -> np.ndarray:
     if len(values) != c.shape[1]:
         raise ValueError(f"the judge gave values for {len(values)} peaks, the query's spectra have {c.shape[1]}")
     readable = np.array([len(f) > 0 for f in frs], bool)
+    if values.shape[1] != N_CODES:                          # a judge of rich codes
+        from casmi26.zero import xrich
+
+        if values.shape[1] not in (xrich.N_VALUES, xrich.N_VALUES + xrich.S_VALUES) or c.dtype != np.uint16:
+            raise ValueError(f"the judge gave {values.shape[1]} values a peak and the codes are {c.dtype}: a judge of rich codes needs rich codes")
+        if values.shape[1] != xrich.N_VALUES:               # it reads a simulator as well
+            if sbytes is None or sbytes.shape != c.shape:
+                raise ValueError(f"the judge reads what a simulator predicts on every peak, and the candidates come with "
+                                 f"{'no bytes of it' if sbytes is None else f'bytes of shape {sbytes.shape} for codes of shape {c.shape}'}")
+            c = xrich.join(c, sbytes)
+        out[readable] = xrich.total(values, c[readable])
+        return out
     out[readable] = values[np.arange(c.shape[1])[None, :], c[readable]].sum(1)
     return out
 
 
 # ---- the bench: every candidate of every panel molecule -----------------------------------------------
-def _start(cache, sim=None, threads: int = 0) -> None:
+def _start(cache, sim=None, threads: int = 0, sims=(), extra=()) -> None:
     from casmi26.zero.encoder import Data
 
     _STATE["data"] = Data(cache)
     _STATE["index"] = {m: i for i, m in enumerate(_STATE["data"].mols["mol"])}
-    if sim:                                                 # the simulator reads every candidate: a model per worker
+    if sim or sims or extra:                                # the simulator reads every candidate: a model per worker
         import torch
 
         from casmi26.zero import sim as zsim
 
         if threads:
             torch.set_num_threads(threads)                  # a worker among many keeps to its core
-        _STATE["sim"] = zsim.Scorer(sim)
+        if sim:
+            _STATE["sim"] = zsim.Scorer(sim)
+        if sims:
+            _STATE["sims"] = [zsim.Scorer(path) for _, path in sims]
+        if extra:                                           # simulators a judge reads that give no column of their own
+            _STATE["extra"] = [zsim.Scorer(path) for _, path in extra]
 
 
 def _one(job) -> tuple:
@@ -178,34 +202,119 @@ def _one(job) -> tuple:
         data = _STATE["data"]
         i = _STATE["index"].get(mol)
         rows = data.query_rows(i, MAX_SPEC) if i is not None else np.zeros(0, np.int64)
-        frs = [pieces(s, "sim" in _STATE) for s in smiles]
+        simulated = "sim" in _STATE or "sims" in _STATE or "extra" in _STATE
+        frs = [pieces(s, simulated) for s in smiles]
         spectra = spectra_of(data, rows)
-        got = spectrum_codes(frs, spectra)
+        rich = None
+        if _STATE.get("rich"):                              # a judge reads the richer codes: frag's are their first two bits
+            from casmi26.zero import xrich
+
+            rich = xrich.spectrum_codes(frs, spectra)
+            got = [xrich.plain(r) for r in rich]
+        else:
+            got = spectrum_codes(frs, spectra)
         cols = [columns(frs, spectra, got), np.array([mass_of(f) for f in frs], np.float64)]
-        if "values" in _STATE:
-            cols.append(judged(frs, got, _STATE["values"].get(mol)))
+        energy, inst = data.row_energy[rows], data.row_inst[rows]
+        src = _STATE.get("share_src") or {}                 # the simulators a judge reads: their shares come with their cosine
+        said, sim_cols = {}, []
+        if simulated:
+            from casmi26.zero import sim as zsim
         if "sim" in _STATE:
-            cols.append(_STATE["sim"].score(frs, spectra, data.row_energy[rows], data.row_inst[rows]))
+            if src.get("sim"):
+                cos, _, one = zsim.peaks_scorers([_STATE["sim"]], frs, smiles, spectra, energy, inst, want=(0,))
+                said[("sim", 0)] = one[0]
+                sim_cols.append(cos[0].mean(1) if cos.shape[2] else np.full(len(frs), np.nan, np.float32))
+            else:
+                sim_cols.append(_STATE["sim"].score(frs, spectra, energy, inst, smiles=smiles))
+        if "sims" in _STATE:
+            scorers = _STATE["sims"]
+            cos, weight, some = zsim.peaks_scorers(scorers, frs, smiles, spectra, energy, inst, want=src.get("sims", ()))
+            said.update({("sims", k): v for k, v in some.items()})
+            st = zsim.spectrum_stats(cos, weight)                            # [simulators, candidates, STATS]
+            sim_cols.append(np.concatenate(list(st), 1) if len(frs) else np.zeros((0, len(scorers) * len(zsim.STATS)), np.float32))
+        if "extra" in _STATE:
+            some = zsim.peaks_scorers(_STATE["extra"], frs, smiles, spectra, energy, inst, want=range(len(_STATE["extra"])))[2]
+            said.update({("extra", k): v for k, v in some.items()})
+
+        def sbytes(key):                                    # the bytes of the simulator a judge reads (None: it reads none)
+            if key is None:
+                return None
+            from casmi26.zero import xrich
+
+            return xrich.share_bytes(*said[key], [len(mz) for mz, *_ in spectra])
+
+        if "values" in _STATE:
+            cols.append(judged(frs, rich if _STATE.get("values_rich") else got, _STATE["values"].get(mol), sbytes(_STATE.get("values_src"))))
+        for _, values, is_rich, key in _STATE.get("judges", ()):
+            cols.append(judged(frs, rich if is_rich else got, values.get(mol), sbytes(key)))
+        cols += sim_cols
         return mol, np.column_stack(cols), int(sum(len(f) for f in frs)), time.perf_counter() - t
     except Exception as err:  # noqa: BLE001  (a molecule that breaks loses its own values, not the bench's)
         return mol, f"{type(err).__name__}: {err}", 0, time.perf_counter() - t
 
 
-def judge_values(ckpt, data, mols: list) -> tuple[dict, dict]:
-    """({molecule: the judge's values of the peaks of its query}, the checkpoint's notes): one pass of the judge per
-    molecule, before any candidate is looked at."""
+def judge_values(ckpt, data, mols: list) -> tuple[dict, dict, dict | None]:
+    """({molecule: the judge's values of the peaks of its query}, the checkpoint's notes, the simulator it reads or
+    None): one pass of the judge per molecule, before any candidate is looked at."""
     from casmi26.zero import judge as zjudge
 
     scorer = zjudge.Scorer(ckpt)
     index = {m: i for i, m in enumerate(data.mols["mol"])}
     queries = [data.query_rows(index[m], MAX_SPEC) if m in index else np.zeros(0, np.int64) for m in mols]
-    return dict(zip(mols, scorer.values(data, queries))), scorer.note
+    return dict(zip(mols, scorer.values(data, queries))), scorer.note, scorer.shares
 
 
-def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, sim=None, more=()) -> dict:
+def share_sources(readers: list, sim, sims, judge_sims) -> tuple:
+    """Where the bytes of every judge that reads a simulator come from. readers: (the judge's name, what its checkpoint
+    says of its simulator). Returns ({name: key}, the simulators of judge_sims to load): a key is ("sim", 0) for --sim,
+    ("sims", place) for one of --sims, ("extra", place) for one that gives no column of its own. A simulator is the
+    judge's by its weights (casmi26.zero.sim.fingerprint): no other is taken."""
+    from casmi26.zero import sim as zsim
+
+    have = ([(("sim", 0), str(sim))] if sim else []) + [(("sims", k), path) for k, (_, path) in enumerate(sims)]
+    prints = {key: zsim.fingerprint(zsim.Scorer(path).model) for key, path in have}
+    more = {name: zsim.fingerprint(zsim.Scorer(path).model) for name, path in judge_sims}
+    keys, extra = {}, []
+    for name, reads in readers:
+        want = reads.get("weights")
+        found = next((key for key, fp in prints.items() if fp == want), None)
+        if found is None:
+            at = next((n for n, fp in more.items() if fp == want), None)
+            if at is None:
+                raise ValueError(f"the judge {name or ''} reads what the simulator {reads.get('name')} ({reads.get('copy')} copy, step "
+                                 f"{reads.get('step')}) predicts on every peak, and that checkpoint is not among the simulators given "
+                                 "(--sim, --sims or --judge-sims)".replace("judge  reads", "judge reads"))
+            if at not in [n for n, _ in extra]:
+                extra.append((at, dict(judge_sims)[at]))
+            found = ("extra", [n for n, _ in extra].index(at))
+        keys[name] = found
+    return keys, tuple(extra)
+
+
+def sim_names(sims, what: str = "simulator", option: str = "--sims") -> tuple:
+    """((name, path), ...) from NAME=PATH items (or pairs): names of letters, digits and _, none twice."""
+    import re
+
+    out = []
+    for item in sims or ():
+        name, path = item.split("=", 1) if isinstance(item, str) and "=" in item else (item, "") if isinstance(item, str) else item
+        if not re.fullmatch(r"[A-Za-z0-9_]+", str(name)) or not str(path):
+            raise ValueError(f"{option} takes NAME=CHECKPOINT with a name of letters, digits and _, not {item!r}")
+        if name in [n for n, _ in out]:
+            raise ValueError(f"the {what} {name} is named twice")
+        out.append((str(name), str(path)))
+    return tuple(out)
+
+
+def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, sim=None, more=(), sims=(), judges=(), judge_sims=()) -> dict:
+    """judge_sims: NAME=CHECKPOINT of the simulators the judges read (a judge trained with --shares), for those that
+    are not among `sim` and `sims`: they give the judge its bytes and no column of their own."""
     from casmi26.zero import bench
 
     start = time.time()
+    sims = sim_names(sims)
+    judges = sim_names(judges, "judge", "--judges")
+    judge_sims = sim_names(judge_sims, "judge's simulator", "--judge-sims")
     lanes, out = Path(lanes), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     panel = bench.load_panel(folds)
@@ -222,13 +331,42 @@ def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, si
     _log(f"{len(rows):,} structures proposed for {len(by_mol):,} panel molecules", start)
     names = [*COLUMNS, "cand_mass"]
     note = None
+    readers: list = []                                      # the judges that read a simulator, and what each says of it
     _STATE.clear()
     if judge:                                               # the judge speaks once per query, here; the workers sum
         from casmi26.zero.encoder import Data
 
-        _STATE["values"], note = judge_values(judge, Data(cache), [m for m, _ in jobs])
+        _STATE["values"], note, reads = judge_values(judge, Data(cache), [m for m, _ in jobs])
+        _STATE["values_rich"] = bool(note.get("rich"))
+        if reads:
+            readers.append((None, reads))
         names.append("x")
-        _log(f"the judge ({note.get('copy')} copy, step {note.get('step')}) read {len(jobs):,} queries", start)
+        _log(f"the judge ({note.get('copy')} copy, step {note.get('step')}{', rich codes' if note.get('rich') else ''}) read {len(jobs):,} queries", start)
+    notes_j = {}
+    if judges:                                              # several judges on the same candidates: one column each, x_NAME
+        from casmi26.zero.encoder import Data
+
+        store, held = Data(cache), []
+        for name, path in judges:
+            values, notes_j[name], reads = judge_values(path, store, [m for m, _ in jobs])
+            held.append((name, values, bool(notes_j[name].get("rich"))))
+            names.append(f"x_{name}")
+            if reads:
+                readers.append((name, reads))
+        _STATE["judges"] = held
+        _log(f"{len(judges)} judges read {len(jobs):,} queries: "
+             + ", ".join(f"{n} ({notes_j[n].get('copy')} copy, step {notes_j[n].get('step')}{', rich codes' if notes_j[n].get('rich') else ''})"
+                         for n, _ in judges), start)
+    _STATE["rich"] = bool(_STATE.get("values_rich") or any(r for _, _, r in _STATE.get("judges", ())))
+    extra = ()
+    keys, extra = share_sources(readers, sim, sims, judge_sims) if readers else ({}, ())
+    _STATE["values_src"] = keys.get(None)
+    _STATE["judges"] = [(n, v, r, keys.get(n)) for n, v, r in _STATE.get("judges", ())]
+    _STATE["share_src"] = {"sim": ("sim", 0) in keys.values(), "sims": tuple(sorted(k for kind, k in keys.values() if kind == "sims"))}
+    if readers:
+        _log("the simulators the judges read: " + ", ".join(
+            f"{n or 'the judge'} reads {r.get('name')} ({'its own pass' if keys[n][0] == 'extra' else 'the one that gives the column, read once'})"
+            for n, r in readers), start)
     note_s = None
     if sim:
         from casmi26.zero import sim as zsim
@@ -236,6 +374,16 @@ def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, si
         note_s = zsim.Scorer(sim).note                      # read here so that a checkpoint this code cannot read stops the job now
         names.append("s")
         _log(f"the simulator ({note_s.get('copy')} copy, step {note_s.get('step')}) scores every structure", start)
+    notes = {}
+    if sims:
+        from casmi26.zero import sim as zsim
+
+        for name, path in sims:                             # read here so that a checkpoint this code cannot read stops the job now
+            notes[name] = zsim.Scorer(path).note
+            names += [f"sim_{name}{stat}" for stat in zsim.STATS]
+        _log(f"{len(sims)} simulators score every structure, the pieces cut once: "
+             + ", ".join(f"{n} ({notes[n].get('copy')} copy, step {notes[n].get('step')}" + (f"; {notes[n]['options']}" if notes[n].get("options") else "")
+                         + ")" for n, _ in sims), start)
     parts, n_pieces, seconds, broken = [], 0, 0.0, []
 
     def keep(mol, cols, pcs, sec):
@@ -254,14 +402,14 @@ def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, si
         if procs > 1 and len(jobs) > 1:
             import multiprocessing as mp
 
-            init = (str(cache), str(sim) if sim else None, 1)
+            init = (str(cache), str(sim) if sim else None, 1, sims, extra)
             with mp.get_context("fork").Pool(procs, initializer=_start, initargs=init) as pool:              # the values go by the fork
                 for n, result in enumerate(pool.imap_unordered(_one, jobs, chunksize=4), 1):
                     keep(*result)
                     if n % 500 == 0:
                         _log(f"{n:,} of {len(jobs):,} molecules", start)
         else:
-            _start(str(cache), str(sim) if sim else None)
+            _start(str(cache), str(sim) if sim else None, 0, sims, extra)
             for job in jobs:
                 keep(*_one(job))
     finally:
@@ -281,9 +429,17 @@ def run(cache, folds, lanes, out, procs: int = 1, limit: int = 0, judge=None, si
     if judge:
         info["judge"] = {**(note or {}), "ckpt": str(judge), "with_value": round(float(t["x"].notna().mean()), 4) if len(t) else 0.0,
                          "answer": _answer(t, panel, "x")}
+    if judges:
+        info["judges"] = {name: {**notes_j[name], "ckpt": path, "with_value": round(float(t[f"x_{name}"].notna().mean()), 4) if len(t) else 0.0,
+                                 "answer": _answer(t, panel, f"x_{name}")} for name, path in judges}
     if sim:
         info["sim"] = {**(note_s or {}), "ckpt": str(sim), "with_value": round(float(t["s"].notna().mean()), 4) if len(t) else 0.0,
                        "answer": _answer(t, panel, "s")}
+    if sims:
+        info["sims"] = {name: {**notes[name], "ckpt": path, "with_value": round(float(t[f"sim_{name}"].notna().mean()), 4) if len(t) else 0.0,
+                               "answer": _answer(t, panel, f"sim_{name}")} for name, path in sims}
+        if len(sims) > 1 and len(t):                        # all of them read as one: the mean of their cosines
+            info["sims_together"] = _answer(t.assign(_all=t[[f"sim_{n}" for n, _ in sims]].mean(axis=1, skipna=False)), panel, "_all")
     (out / "frag.json").write_text(json.dumps(info, indent=1) + "\n")
     for line in lines(info):
         print(line, flush=True)
@@ -328,12 +484,27 @@ def lines(info: dict) -> list[str]:
         out.append(f"ZFRAG judge ({j.get('copy')} copy, step {j.get('step')}): {j['with_value']:.1%} of the structures have its score"
                    + (f"; by it alone the answer stands at {ja['answer_percentile']:.1%} of its molecule's candidates from the top "
                       f"(frag_pars: {a.get('answer_percentile', float('nan')):.1%}; 50% = chance)" if ja else ""))
+    for name, j in (info.get("judges") or {}).items():
+        ja = j.get("answer") or {}
+        out.append(f"ZFRAG judge {name} ({j.get('copy')} copy, step {j.get('step')}{', rich codes' if j.get('rich') else ''}"
+                   f"{', with the simulator ' + str(j['shares']) if j.get('shares') else ''}): "
+                   f"{j['with_value']:.1%} of the structures have its score"
+                   + (f"; by it alone the answer stands at {ja['answer_percentile']:.2%} of its molecule's candidates from the top" if ja else ""))
     s = info.get("sim")
     if s:
         sa = s.get("answer") or {}
-        out.append(f"ZFRAG simulator ({s.get('copy')} copy, step {s.get('step')}): {s['with_value']:.1%} of the structures have its score"
+        out.append(f"ZFRAG simulator ({s.get('copy')} copy, step {s.get('step')}{'; ' + s['options'] if s.get('options') else ''}): "
+                   f"{s['with_value']:.1%} of the structures have its score"
                    + (f"; by it alone the answer stands at {sa['answer_percentile']:.1%} of its molecule's candidates from the top "
                       f"(frag_pars: {a.get('answer_percentile', float('nan')):.1%}; 50% = chance)" if sa else ""))
+    for name, s in (info.get("sims") or {}).items():
+        sa = s.get("answer") or {}
+        out.append(f"ZFRAG simulator {name} ({s.get('copy')} copy, step {s.get('step')}{'; ' + s['options'] if s.get('options') else ''}): "
+                   f"{s['with_value']:.1%} of the structures have its score" + (f"; by it alone the answer stands at {sa['answer_percentile']:.2%} of its molecule's candidates from the top"
+                               if sa else ""))
+    if info.get("sims_together"):
+        out.append(f"ZFRAG simulators together (the mean of their cosines): the answer stands at "
+                   f"{info['sims_together']['answer_percentile']:.2%} of its molecule's candidates from the top")
     return out
 
 
@@ -344,8 +515,14 @@ def cli(argv=None) -> None:
     ap.add_argument("--judge", default=None, help="a checkpoint of casmi26.zero.judge (the fold copy on the bench): adds the column x")
     ap.add_argument("--sim", default=None, help="a checkpoint of casmi26.zero.sim (the fold copy on the bench): adds the column s")
     ap.add_argument("--more", action="append", default=[], help="another file of proposals (mol, key14, smiles), as lane4_rows.parquet")
+    ap.add_argument("--sims", nargs="+", default=[], metavar="NAME=CHECKPOINT",
+                    help="simulators to compare on the same candidates: adds the columns sim_NAME, sim_NAME_max, sim_NAME_min, sim_NAME_w")
+    ap.add_argument("--judge-sims", nargs="+", default=[], metavar="NAME=CHECKPOINT",
+                    help="the simulators the judges read (a judge trained with --shares), when they are not among --sim and --sims")
+    ap.add_argument("--judges", nargs="+", default=[], metavar="NAME=CHECKPOINT",
+                    help="judges to compare on the same candidates: adds the columns x_NAME (casmi26.zero.table --judge NAME takes one)")
     a = ap.parse_args(argv)
-    run(a.cache, a.folds, a.lanes, a.out, a.procs, a.limit, a.judge, a.sim, tuple(a.more))
+    run(a.cache, a.folds, a.lanes, a.out, a.procs, a.limit, a.judge, a.sim, tuple(a.more), tuple(a.sims), tuple(a.judges), tuple(a.judge_sims))
 
 
 if __name__ == "__main__":

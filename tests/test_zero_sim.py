@@ -469,3 +469,85 @@ def test_a_query_file_gets_the_simulators_score(simulated, chain):
     # ---- the packs of before do not ask for it
     old = infer.run(ph["test"], ph["pack"], tmp / "old" / "submission.csv", pubchem=ph["w"]["pubchem"], procs=1, errors="raise", device="cpu")
     assert "sim" not in old and "s" not in pd.read_parquet(tmp / "old" / "zinfer_candidates.parquet").columns and "fragments" in old
+
+
+# ---- several simulators on the same candidates ----------------------------------------------------------
+def test_several_simulators_are_compared_on_the_same_candidates(simulated, chain):
+    """The bench reads simulators by name, the pieces cut once; the table makes s of the ones it is told to read and
+    holds what they say beyond their mean; the rankers say what those columns are worth."""
+    from casmi26.zero import rank, table
+
+    ph, jd, w, tmp = simulated["ph"], simulated["jd"], simulated["w"], simulated["tmp"]
+    out, lanes = tmp / "rank_sims", ph["tmp"] / "bench"
+    sims = (f"fold={tmp / 's' / 'sim_fold.pt'}", f"every={tmp / 's' / 'sim_all.pt'}")
+    info = frag.run(w["cache"], w["folds"], lanes, out, procs=2, judge=jd["tmp"] / "x" / "judge_fold.pt", sims=sims)
+    rows, one = pd.read_parquet(out / "frag_rows.parquet"), pd.read_parquet(chain["out"] / "frag_rows.parquet")
+    names = [f"sim_{n}{s}" for n in ("fold", "every") for s in sim.STATS]
+    assert list(rows.columns)[-8:] == names and "s" not in rows.columns and all(rows[c].dtype == np.float32 for c in names)
+    pd.testing.assert_frame_equal(rows.drop(columns=names), one.drop(columns="s"))               # nothing else changes
+    assert np.allclose(rows["sim_fold"], one["s"], atol=1e-5, equal_nan=True)                    # a simulator's mean is the s of its own job
+    v = rows.dropna(subset=["sim_fold"])
+    assert len(v) > 0.95 * len(rows) and (v["sim_fold_max"] >= v["sim_fold"] - 1e-6).all() and (v["sim_fold_min"] <= v["sim_fold"] + 1e-6).all()
+    assert (v["sim_fold_w"] <= v["sim_fold_max"] + 1e-6).all() and (v["sim_fold_w"] >= v["sim_fold_min"] - 1e-6).all()
+    assert (v["sim_fold_max"] > v["sim_fold_min"] + 1e-4).mean() > 0.3                            # queries of several spectra
+    assert not np.allclose(v["sim_fold"], v["sim_every"], atol=1e-4)                             # two models, two opinions
+    assert set(info["sims"]) == {"fold", "every"} and info["sims"]["fold"]["copy"] == "fold" and info["sims"]["every"]["copy"] == "all"
+    assert abs(info["sims"]["fold"]["answer"]["answer_percentile"] - chain["frag"]["sim"]["answer"]["answer_percentile"]) < 2e-3
+    said = frag.lines(info)
+    assert sum(x.startswith("ZFRAG simulator fold ") for x in said) == 1 and sum(x.startswith("ZFRAG simulators together") for x in said) == 1
+    # the module's own numbers, molecule by molecule, and one core gives what two give
+    data = Data(w["cache"])
+    index = {m: i for i, m in enumerate(data.mols["mol"])}
+    scorers = [sim.Scorer(tmp / "s" / "sim_fold.pt"), sim.Scorer(tmp / "s" / "sim_all.pt")]
+    for m in rows["mol"].drop_duplicates().iloc[[1, 9]].tolist():
+        g = rows[rows["mol"] == m]
+        q = data.query_rows(index[m], frag.MAX_SPEC)
+        frs = [frag.pieces(s, True) for s in g["smiles"]]
+        cos, weight = sim.cos_table([sc.model for sc in scorers], [sim.struct(f) for f in frs], frag.spectra_of(data, q), data.row_energy[q],
+                                    data.row_inst[q], torch.device("cpu"), batch=3)
+        assert cos.shape[:2] == (2, len(g)) and len(weight) == cos.shape[2] <= len(q) and (weight > 0).all()
+        st = sim.spectrum_stats(cos, weight)
+        assert np.allclose(st[0, :, 0], scorers[0].score(frs, frag.spectra_of(data, q), data.row_energy[q], data.row_inst[q]), atol=1e-5, equal_nan=True)
+        assert np.allclose(np.concatenate(list(st), 1), g[names].to_numpy(), atol=1e-5, equal_nan=True)
+        if cos.shape[2]:
+            assert np.allclose(st[1, :, 3], (cos[1] * weight / weight.sum()).sum(1), atol=1e-6, equal_nan=True)
+    assert np.isnan(sim.spectrum_stats(np.zeros((2, 3, 0), np.float32), np.zeros(0))).all()
+    frag.run(w["cache"], w["folds"], lanes, tmp / "rank_sims1", procs=1, limit=12, sims=sims[:1])
+    few = pd.read_parquet(tmp / "rank_sims1" / "frag_rows.parquet")
+    same = rows[rows["mol"].isin(set(few["mol"]))].reset_index(drop=True)
+    assert few["mol"].nunique() == 12 and "x" not in few.columns and np.allclose(few["sim_fold_w"], same["sim_fold_w"], atol=1e-5, equal_nan=True)
+    with pytest.raises(ValueError, match="named twice"):
+        frag.sim_names(["a=x.pt", "a=y.pt"])
+    with pytest.raises(ValueError, match="NAME=CHECKPOINT"):
+        frag.sim_names(["a-b=x.pt"])
+
+    # the table: one simulator by name gives the table of its own job, and the columns that come with it
+    t0 = chain["table"]
+    t1 = table.build(w["folds"], lanes, ph["tmp"] / "rank", w["cache"], out / "fold", frag=out, sims=["fold"])
+    pd.testing.assert_frame_equal(t1[list(t0.columns)], t0, check_exact=False, atol=2e-4)
+    assert [c for c in t1.columns if c not in t0.columns] == ["s_max", "s_min", "s_w", "s_gap", "s_lr"] and t1.attrs["info"]["sim"]["simulators"] == ["fold"]
+    feats = table.features("K", t1.columns)
+    assert feats[-5:] == table.SIM2 and "s_dis" not in feats and table.features("K", t1.columns, without=("sim2",)) == table.features("K", t0.columns)
+    best = t1.groupby("gid")["s"].transform("max")
+    assert np.allclose(t1["s_gap"], t1["s"] - best, atol=1e-6, equal_nan=True) and (t1["s_gap"].dropna() <= 1e-7).all()
+    lead = t1[(t1["s"] == best) & t1["s"].notna()]
+    assert (lead.groupby("gid")["s_lr"].min() == 0).all() and (t1["s_lr"].dropna() >= 0).all() and (t1["s_lr"].isna() == t1["s"].isna()).all()
+    assert any("ZTABLE simulator (fold):" in x for x in table.lines(t1.attrs["info"]))
+    # two simulators: s is the mean of their cosines, s_dis how far apart they are
+    t2 = table.build(w["folds"], lanes, ph["tmp"] / "rank", w["cache"], out / "both", frag=out, sims=["fold", "every"])
+    fr = rows.drop_duplicates(["mol", "smiles"]).set_index(["mol", "smiles"])
+    got = fr.loc[pd.MultiIndex.from_frame(t2[["mol", "smiles"]]), ["sim_fold", "sim_every"]].to_numpy(np.float64)
+    assert np.allclose(t2["s"], got.mean(1), atol=1e-6, equal_nan=True) and np.allclose(t2["s_dis"], np.abs(got[:, 0] - got[:, 1]) / 2, atol=1e-6, equal_nan=True)
+    feats = table.features("P", t2.columns)
+    mono = dict(zip(feats, table.monotone(feats)))
+    assert mono["s_max"] == mono["s_min"] == mono["s_w"] == mono["s_gap"] == 1 and mono["s_lr"] == -1 and mono["s_dis"] == 0
+    assert any("ZTABLE simulator (fold + every):" in x for x in table.lines(t2.attrs["info"]))
+    with pytest.raises(ValueError, match="no simulator other"):
+        table.build(w["folds"], lanes, ph["tmp"] / "rank", w["cache"], frag=out, sims=["other"])
+    with pytest.raises(ValueError, match="needs --frag"):
+        table.build(w["folds"], lanes, ph["tmp"] / "rank", w["cache"], sims=["fold"])
+    # the rankers read the new groups, and leave each out once
+    res = rank.run(out / "both", w["folds"], lanes, out / "both", procs=2, rounds=30)
+    assert {"ranker K and P", "ranker without sim", "ranker without sim2", "ranker without sdis"} <= set(res["variants"])
+    # a table of the job that ran one simulator alone holds none of this
+    assert not set(table.SIM2 + table.SDIS) & set(t0.columns)

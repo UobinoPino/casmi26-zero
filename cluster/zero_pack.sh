@@ -4,7 +4,11 @@
 #   needs  the encoder (zero_enc.sh: enc_all.pt), the bench (zero_bench.sh: bench.json), Phase 1 (zero_rank.sh: the two
 #          rankers and rank.json), the split, COCONUT and the PubChem table (zero_db.sh), the competition's test.parquet
 #          and, when the rankers read the judge, its all copy (zero_judge.sh: judge_all.pt); when they read the
-#          simulator, its all copy (zero_sim.sh: sim_all.pt)
+#          simulator, its all copy (zero_sim.sh: sim_all.pt). A Phase 1 that is the choice of a comparison
+#          (cluster/zero_pick.sh) names its simulators and its judge in table.json: the pack then takes their all
+#          copies (zero/sim-NAME, zero/judge-NAME; base is today's), a simulator after the first as sim_all_2.pt, ...
+#          A judge trained next to a simulator (ZJUDGE_SHARES, the judge X2) takes that simulator's all copy with it,
+#          as judge_sim_all.pt.
 #   gives  $CASMI_RESULTS/zero/pack: enc_all.pt, rank_K.txt, rank_P.txt, rank.json, table.json, bench.json,
 #          molecules.parquet, coconut.parquet, the training spectra as the library reads them (meta.json, rows.parquet,
 #          mols.parquet, known.parquet, bank_mass.npy, spec_off.npy, spec_mz.npy, spec_it.npy), pack.json and the
@@ -105,6 +109,29 @@ pc=""; for f in "$DBW/pubchem_smiles.parquet" "$DBS/pubchem_smiles.parquet"; do 
 [ -n "$co" ] || { echo "ZPACK FAILED: no COCONUT table visible from $(hostname): the bench had one, the pack must hold the same"; exit 2; }
 [ -n "$pc" ] || { echo "ZPACK FAILED: no PubChem table visible from $(hostname) ($DBW, $DBS): queue the job on the node of zero_db.sh (bash cluster/zero_pack.sh --submit)"; exit 2; }
 zero_env || { echo "ZPACK FAILED: the environment could not be built on $(hostname)"; exit 1; }
+# the simulators and the judge this Phase 1's table was made with: a comparison's choice names them, a Phase 1 of its own does not
+made="$("$ZPY" - "$R/table.json" <<'PY'
+import json
+import sys
+
+try:
+    t = json.load(open(sys.argv[1]))
+except Exception:  # noqa: BLE001  (a Phase 1 of before wrote none)
+    t = {}
+print(" ".join((t.get("sim") or {}).get("simulators") or ["base"]))
+print((t.get("judge") or {}).get("name") or "base")
+PY
+)" || { echo "ZPACK FAILED: what the table of $R was made with could not be read"; exit 1; }
+simnames=($(sed -n 1p <<<"$made")); judgename="$(sed -n 2p <<<"$made")"
+[ "$judgename" = base ] || J="$CASMI_RESULTS/zero/judge-$judgename"
+simdirs=()
+for n in "${simnames[@]}"; do
+  d="$CASMI_RESULTS/zero/sim-$n"; [ "$n" = base ] && d="$S"
+  simdirs+=("$d")
+  [ "$n" = base ] || [ -s "$d/sim_all.pt" ] || { echo "ZPACK FAILED: the table of $R was made with the simulator $n, and there is no sim_all.pt in $d (its all copy: cluster/zero_duo.sh trains it after the fold copy)"; exit 2; }
+done
+[ "$judgename" = base ] || [ -s "$J/judge_all.pt" ] || { echo "ZPACK FAILED: the table of $R was made with the judge $judgename, and there is no judge_all.pt in $J (ZJUDGE_RUN=$judgename bash cluster/zero_judge.sh --submit trains it after the fold copy)"; exit 2; }
+[ "${simnames[*]}" = base ] && [ "$judgename" = base ] || echo "the table of $R names what it was made with: the simulators ${simnames[*]}, the judge $judgename"
 if [ -n "$only" ]; then   # asked for before the older pack's files are touched: the lists this pack can give
   can="$("$ZPY" - "$R/rank.json" "${gate:+$G/gate.json}" "$pubc" <<'PY'
 import json
@@ -133,7 +160,7 @@ files=(enc_all.pt rank_K.txt rank_P.txt rank_D.txt rank.json table.json bench.js
        mols.parquet known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv
        rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt gate.json rehearsal_chain.csv rehearsal_chain4.csv
        pub_col.json pub_keys.parquet pub_off.npy pub_mz.npy pub_it.npy pub.json rehearsal_pub.csv rehearsal_chainpub.csv
-       rehearsal_chain4pub.csv)
+       rehearsal_chain4pub.csv sim_all_2.pt sim_all_3.pt sim_all_4.pt sim_all_5.pt sim_all_6.pt judge_sim_all.pt)
 for l in main derived; do for b in columns rankers; do for k in K P D; do files+=("gate_${l}_${b}_${k}.txt"); done; done; done
 for f in "${files[@]}"; do rm -f "$K/$f"; done   # an older pack's files, one by one: nothing else in the folder is touched
 put() { cp "$1" "$K/$2.tmp" && mv "$K/$2.tmp" "$K/$2" || { echo "ZPACK FAILED: $1 did not fit in $K ($(df -h "$K" | tail -1 | awk '{print $4}') free)"; exit 1; }; }
@@ -151,12 +178,28 @@ fi
 if "$ZPY" -c "import json, sys; sys.exit(0 if any(c in ('x', 'x_z') for v in json.load(open(sys.argv[1]))['features'].values() for c in v) else 1)" "$R/rank.json"; then
   [ -s "$J/judge_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the judge and there is no judge_all.pt in $J (cluster/zero_judge.sh; or Phase 1 again with ZRANK_JUDGE=0)"; exit 2; }
   put "$J/judge_all.pt" judge_all.pt
-  echo "the rankers read the judge: judge_all.pt is in the pack"
+  echo "the rankers read the judge: judge_all.pt is in the pack$([ "$judgename" = base ] || echo " (the judge $judgename, of $J)")"
+  # a judge trained next to a simulator (ZJUDGE_SHARES) reads its shares on Kaggle too: that simulator's all copy goes with it
+  reads="$("$ZPY" -c "import sys, torch; print((torch.load(sys.argv[1], map_location='cpu', weights_only=False).get('shares') or {}).get('name') or '')" "$J/judge_all.pt")" \
+    || { echo "ZPACK FAILED: judge_all.pt of $J could not be read"; exit 1; }
+  if [ -n "$reads" ]; then
+    d="$CASMI_RESULTS/zero/sim-$reads"; [ "$reads" = base ] && d="$S"
+    [ -s "$d/sim_all.pt" ] || { echo "ZPACK FAILED: the judge $judgename reads the simulator $reads and there is no sim_all.pt in $d (its all copy: cluster/zero_duo.sh trains it after the fold copy)"; exit 2; }
+    put "$d/sim_all.pt" judge_sim_all.pt
+    echo "the judge reads the simulator $reads: its all copy is in the pack as judge_sim_all.pt (of $d)"
+  fi
 fi
 if "$ZPY" -c "import json, sys; sys.exit(0 if any(c in ('s', 's_z') for v in json.load(open(sys.argv[1]))['features'].values() for c in v) else 1)" "$R/rank.json"; then
-  [ -s "$S/sim_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the simulator and there is no sim_all.pt in $S (cluster/zero_sim.sh; or Phase 1 again with ZRANK_SIM=0)"; exit 2; }
-  put "$S/sim_all.pt" sim_all.pt
-  echo "the rankers read the simulator: sim_all.pt is in the pack"
+  [ "${#simnames[@]}" -le 6 ] || { echo "ZPACK FAILED: the table of $R was made with ${#simnames[@]} simulators: a pack holds six at most"; exit 2; }
+  k=0
+  for d in "${simdirs[@]}"; do   # the first is sim_all.pt, as in every pack; the ones after it sim_all_2.pt, sim_all_3.pt, ...
+    k=$((k + 1)); to="sim_all.pt"; [ "$k" -gt 1 ] && to="sim_all_$k.pt"
+    [ -s "$d/sim_all.pt" ] || { echo "ZPACK FAILED: the rankers of $R read the simulator and there is no sim_all.pt in $d (cluster/zero_sim.sh; or Phase 1 again with ZRANK_SIM=0)"; exit 2; }
+    put "$d/sim_all.pt" "$to"
+  done
+  if [ "${simnames[*]}" = base ]; then echo "the rankers read the simulator: sim_all.pt is in the pack"
+  elif [ "$k" = 1 ]; then echo "the rankers read the simulator ${simnames[*]}: its all copy is in the pack (sim_all.pt, of ${simdirs[0]})"
+  else echo "the rankers read the simulators ${simnames[*]}: their all copies are in the pack (sim_all.pt$([ "$k" = 2 ] && echo " and sim_all_2.pt")$([ "$k" -gt 2 ] && echo ", then sim_all_2.pt up to sim_all_$k.pt"))"; fi
 fi
 if [ -n "$gate" ]; then   # the chain of the gate's lab, with the strength the lists that follow it use
   # (by the rankers, the chain reads every set in its ranker's order: the derivatives' too, where the list goes by the encoder's)

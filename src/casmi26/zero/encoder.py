@@ -14,7 +14,7 @@ Decoys  per training molecule: 96 known structures (training file and COCONUT) a
         decoy with the answer's fingerprint (a stereoisomer) is masked.
 Loss    cross-entropy of each score over answer + decoys (the embedding also against the batch's other answers), a
         bit loss that weighs rare bits more and easy bits less, the element counts.
-More    four options, all off unless asked for (a model trained without them is the model it was):
+More    five options, all off unless asked for (a model trained without them is the model it was):
         --k-hard N    N more decoys per molecule from casmi26.zero.hard (--hard DIR): the PubChem structures of its
                       window most like it, and its isomers. The fold copy never draws one the split hides
         --np-weight W a natural product (COCONUT lists it, or RDKit's NP-likeness is above 0; --folds SPLIT says which)
@@ -22,6 +22,12 @@ More    four options, all off unless asked for (a model trained without them is 
         --hide-inst P the instrument of a training query is hidden with chance P
         --pair 1      the attention of every layer reads the mass difference of every two peaks (a neutral loss), as a
                       Fourier series of it learnt per layer and head; the first token stands at the neutral mass
+        --sim-share P with chance P a training query is not a measured molecule but a natural product of COCONUT that
+                      no library measured, with the spectra the simulator predicts for it (--sim DIR, the folder of
+                      casmi26.zero.simspec). Its answer is its own row of the known structures; its spectra carry an
+                      instrument value no measured spectrum has, so the model can tell them apart and never meets
+                      that value at the test. The fold copy reads the spectra the simulator's fold copy wrote, and
+                      never a structure with the fingerprint of a panel or margin molecule
 Copies  --copy fold trains on the split's `train` molecules only: the panel and its margin are neither answers nor
         decoys. Its checkpoint is chosen on 1,500 margin molecules (never trained on, not in the panel); the panel is
         scored once at the end, out of fold, and its predictions are saved for the next stages.
@@ -32,6 +38,7 @@ Copies  --copy fold trains on the split's `train` molecules only: the panel and 
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
+        [--sim-share 0.25 --sim DIR]
     python -m casmi26.zero.encoder pick --out OUT          # enc_all.pt = the `all` checkpoint at the fold copy's step
     python -m casmi26.zero.encoder table --out OUT         # the panel table again
 """
@@ -44,7 +51,7 @@ import json
 import math
 import shutil
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -91,6 +98,7 @@ class Config:
     np_weight: float = 1.0    # how often a natural product is drawn, against another molecule
     hide_inst: float = 0.0    # the chance that a training query hides its instrument
     pair: int = 0             # 1: the attention reads the mass difference of every two peaks
+    sim_share: float = 0.0    # the chance that a training query is a simulated natural product (casmi26.zero.simspec)
 
 
 def log(message: str) -> None:
@@ -238,6 +246,50 @@ class Data:
                 "mass": float(mass * shift), "nspec": len(rows)}
 
 
+class Simulated(Data):
+    """The spectra casmi26.zero.simspec wrote for natural products with no measured spectrum, read as the cache is: a
+    molecule here is one of those structures, and its answer a row of the cache's known structures (mol_known)."""
+
+    def __init__(self, folder: str | Path, data: Data, copy: str):
+        folder = Path(folder)
+        if not (folder / "meta.json").exists():
+            raise FileNotFoundError(f"no simulated spectra in {folder} (python -m casmi26.zero.simspec writes them; meta.json comes last)")
+        info = json.loads((folder / "meta.json").read_text())
+        here = [data.meta.get("signature", {}).get("split_md5"), data.meta.get("known"), data.meta.get("coconut_extra")]
+        if info.get("signature", {}).get("cache") != here:
+            raise ValueError(f"{folder} was simulated for another cache or another split than {data.cache}: python -m casmi26.zero.simspec again")
+        if (info.get("sim", {}).get(copy) or {}).get("copy") != copy:
+            raise ValueError(f"the {copy} copy would read spectra the simulator's {(info.get('sim', {}).get(copy) or {}).get('copy')} copy wrote ({folder})")
+        d = folder / copy
+        self.cache, self.meta = d, info
+        r = pd.read_parquet(d / "rows.parquet")
+        if not len(r):
+            raise ValueError(f"{d} holds no simulated spectrum")
+        self.off = np.load(d / "spec_off.npy")
+        self.mz = np.load(d / "spec_mz.npy", mmap_mode="r")
+        self.it = np.load(d / "spec_it.npy", mmap_mode="r")
+        n = len(r)
+        self.row_mol = r["mol"].to_numpy(np.int64)
+        self.row_lib = np.zeros(n, np.int64)
+        self.row_adduct = r["adduct"].to_numpy(np.int64)
+        self.row_prec = r["precursor"].to_numpy(np.float64)
+        self.row_mass = r["mass"].to_numpy(np.float64)
+        self.row_known = np.ones(n, bool)
+        self.row_energy = np.nan_to_num(r["energy"].to_numpy(np.float32), nan=-1.0)
+        self.row_inst = np.full(n, int(info["instrument"]), np.int64)   # no measured spectrum has this value
+        m = pd.read_parquet(d / "mols.parquet")
+        self.mols = m
+        self.mol_mass = m["mass"].to_numpy(np.float64)
+        self.mol_known = m["known_row"].to_numpy(np.int64)
+        self.mol_blocked = m["blocked"].to_numpy(bool)
+        self.mol_elem = (m[[f"n_{e}" for e in ELEMENTS]].to_numpy(np.float32) / ELEMENT_SCALE).astype(np.float32)
+        self.mol_rows = np.argsort(self.row_mol, kind="stable")
+        self.mol_off = _offsets(np.bincount(self.row_mol, minlength=len(m)))
+        if int(info["instrument"]) != len(INSTRUMENTS) or self.mol_known.max(initial=-1) >= len(data.known_mass) \
+                or not np.allclose(data.known_mass[self.mol_known], self.mol_mass, rtol=0, atol=1e-6):
+            raise ValueError(f"{folder} does not fit the known structures of {data.cache}: python -m casmi26.zero.simspec again")
+
+
 def window(sorted_mass: np.ndarray, mass: float, ppm: float) -> tuple[int, int]:
     lo, hi = np.searchsorted(sorted_mass, [mass * (1 - ppm * 1e-6), mass * (1 + ppm * 1e-6)])
     return int(lo), int(hi)
@@ -277,8 +329,9 @@ def collate(samples: list[dict]) -> dict:
     return out
 
 
-def make_stream(data: Data, cfg: Config, copy: str, seed: int):
-    """An endless stream of training batches (a torch IterableDataset: one independent stream per worker)."""
+def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | None = None):
+    """An endless stream of training batches (a torch IterableDataset: one independent stream per worker). sim: the
+    simulated natural products a query is drawn from with the chance cfg.sim_share."""
     import torch
 
     class Stream(torch.utils.data.IterableDataset):
@@ -295,6 +348,15 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
                 self.p = w / w.sum()
             if cfg.k_hard and data.hard_off is None:
                 raise ValueError("k_hard needs the hard decoys: Data.read_hard (--hard DIR)")
+            self.sim_pool = None                                  # the simulated natural products this copy may draw
+            if cfg.sim_share > 0:
+                if sim is None:
+                    raise ValueError("sim_share needs the simulated spectra: Simulated (--sim DIR, python -m casmi26.zero.simspec)")
+                has = np.diff(sim.mol_off) > 0
+                self.sim_pool = np.flatnonzero(has & ~sim.mol_blocked) if copy == "fold" else np.flatnonzero(has)
+                if not len(self.sim_pool):
+                    raise ValueError(f"no simulated natural product the {copy} copy may draw in {sim.cache}")
+                self.sim_cfg = replace(cfg, hide_inst=0.0)        # what says a spectrum is simulated is never hidden
 
         def hard(self, mol: int, rng) -> np.ndarray:
             """k_hard rows of the hard decoys' table for one molecule (-1 where it has fewer); never, for the fold copy,
@@ -321,12 +383,31 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int):
                 s["negh"] = self.hard(mol, rng)
             return s
 
+        def sample_sim(self, j: int, rng) -> dict:
+            """A simulated natural product as a training query: its spectra, its own row of the known structures as the
+            answer, decoys of its mass window as for a measured molecule. The hard decoys are mined for the training
+            file's molecules: it has none."""
+            s = sim.tokens(sim.train_rows(j, cfg.max_spec, rng), self.sim_cfg, rng)
+            pos, mass = int(sim.mol_known[j]), float(sim.mol_mass[j])
+            neg = draw_decoys(self.allowed_mass, mass, cfg.k_known, cfg.ppm, rng)
+            neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
+            neg[neg == pos] = -1
+            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, mass, cfg.k_bank, cfg.ppm, rng), elem=sim.mol_elem[j])
+            if cfg.k_hard:
+                s["negh"] = np.full(cfg.k_hard, -1, np.int64)
+            return s
+
         def __iter__(self):
             info = torch.utils.data.get_worker_info()
             rng = np.random.default_rng([seed, info.id if info else 0])
             b = cfg.batch
             while True:  # 8 batches drawn at once and cut by length: less padding, the same samples
-                samples = [self.sample(int(m), rng) for m in rng.choice(self.pool, 8 * b, p=self.p)]
+                if self.sim_pool is None:
+                    samples = [self.sample(int(m), rng) for m in rng.choice(self.pool, 8 * b, p=self.p)]
+                else:
+                    mols = rng.choice(self.pool, 8 * b, p=self.p)
+                    simulated, picks = rng.random(8 * b) < cfg.sim_share, rng.choice(self.sim_pool, 8 * b)
+                    samples = [self.sample_sim(int(j), rng) if f else self.sample(int(m), rng) for m, j, f in zip(mols, picks, simulated)]
                 order = np.argsort([len(s["mz"]) for s in samples], kind="stable")
                 cuts = [order[i : i + b] for i in range(0, len(order), b)]
                 for j in rng.permutation(len(cuts)):
@@ -380,7 +461,7 @@ def build_model(cfg: Config):
             self.register_buffer("freq", 2 * math.pi / lam)
             self.peak = nn.Linear(2 * f + 2, d)
             self.adduct = nn.Embedding(len(ADDUCTS), d)
-            self.inst = nn.Embedding(len(INSTRUMENTS), d)
+            self.inst = nn.Embedding(len(INSTRUMENTS) + (1 if cfg.sim_share > 0 else 0), d)   # one value more: a simulated spectrum
             self.energy = nn.Linear(3, d)
             self.first = nn.Linear(f + 1, d)
             self.cls = nn.Parameter(torch.zeros(d))
@@ -591,7 +672,7 @@ def gpu_memory(dev) -> str:
 
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
-          log_every: int = 200, hard=None, folds=None, until: int = 0) -> dict:
+          log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None) -> dict:
     import torch
 
     if copy not in ("fold", "all"):
@@ -615,10 +696,15 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError("k_hard > 0 needs the table of the hard decoys (--hard DIR, python -m casmi26.zero.hard)")
     if cfg.np_weight != 1.0 and folds is None:
         raise ValueError("np_weight needs the split, which says which molecules are natural products (--folds SPLIT)")
+    if not 0 <= cfg.sim_share < 1:
+        raise ValueError(f"sim_share is a chance below 1, not {cfg.sim_share}")
+    if cfg.sim_share > 0 and sim is None:
+        raise ValueError("sim_share > 0 needs the simulated spectra (--sim DIR, python -m casmi26.zero.simspec)")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
     if cfg.np_weight != 1.0:
         data.read_np(folds)
-    stream = make_stream(data, cfg, copy, seed)
+    simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
+    stream = make_stream(data, cfg, copy, seed, simulated)
     has = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
     rng = np.random.default_rng(seed)
     margin = np.flatnonzero(has & (data.mol_role == "margin"))
@@ -631,6 +717,14 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         seen = set(data.mol_role[stream.pool]) | set(data.mol_role[owners[owners >= 0]])
         if not seen <= {"train"}:
             raise RuntimeError(f"the fold copy would see molecules with roles {sorted(seen)}")
+        if simulated is not None and data.known_blocked[simulated.mol_known[stream.sim_pool]].any():
+            raise RuntimeError("the fold copy would draw a simulated structure the split hides")
+    if simulated is not None:
+        made = simulated.meta.get("sim", {})
+        log(f"simulated spectra: {len(stream.sim_pool):,} natural products of COCONUT with no measured spectrum "
+            f"({int(np.diff(simulated.mol_off)[stream.sim_pool].sum()):,} spectra, written by the {copy} copy of the simulator {made.get('name')} at its "
+            f"step {(made.get(copy) or {}).get('step')}); {cfg.sim_share:.0%} of the training queries are one of them, with an instrument value of "
+            "their own")
     if cfg.k_hard:
         own = np.diff(data.hard_off)[stream.pool]
         free = own - np.add.reduceat(np.append(data.hard_blocked, False).astype(np.int64), data.hard_off[:-1])[stream.pool] * (own > 0) \
@@ -800,8 +894,9 @@ def cli(argv=None) -> None:
     t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
     for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
                        ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int), ("k-hard", int), ("np-weight", float),
-                       ("hide-inst", float), ("pair", int)):
+                       ("hide-inst", float), ("pair", int), ("sim-share", float)):
         t.add_argument(f"--{name}", type=kind, default=None)
+    t.add_argument("--sim", default=None, help="the folder of casmi26.zero.simspec (with --sim-share)")
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
     t.add_argument("--until", type=int, default=0, help="copy all: stop at the first checkpoint at or after this step")
@@ -812,11 +907,11 @@ def cli(argv=None) -> None:
     if a.cmd == "train":
         cfg = Config()
         for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens", "k_hard", "np_weight",
-                     "hide_inst", "pair"):
+                     "hide_inst", "pair", "sim_share"):
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
-              log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until)
+              log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim)
     elif a.cmd == "pick":
         pick(a.out)
     else:

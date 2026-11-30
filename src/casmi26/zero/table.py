@@ -53,11 +53,16 @@ FEATURES = {"K": ENC + LIB + ABOUT, "P": ENC + ABOUT, "D": ENC + DER + ABOUT}
 FRAG = ["frag_pars", "frag_one", "frag_cut", "frag_z"]    # casmi26.zero.frag; frag_z: frag_pars against the others of the set
 JUDGE = ["x", "x_z"]                                      # casmi26.zero.judge's score; x_z: against the others of the set
 SIM = ["s", "s_z"]                                        # casmi26.zero.sim's cosine; s_z: against the others of the set
-OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM}     # columns a table has only when the bench ran their job
+# what the simulator says beyond its mean, in a table built with --sims: the best and the worst of the query's spectra,
+# the mean weighted by their peaks, the distance from the best of the set and the log of the place in it
+SIM2 = ["s_max", "s_min", "s_w", "s_gap", "s_lr"]
+SDIS = ["s_dis"]                                          # with two simulators or more: how far apart their cosines are
+# columns a table has only when the bench ran their job
+OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS}
 UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
-      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes"}
+      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap"}
 # log of the rank, cleavages a peak needs, rules from the parent, rank of the parent: the lower, the better
-DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank"}
+DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr"}
 LANE_OF = {"K": 2, "P": 3, "D": 4}
 LANE4 = ["steps", "votes", "p_rank", "p_score", "score", "path"]   # what casmi26.zero.lane4 says of a derivative
 
@@ -156,6 +161,45 @@ def sim_columns(gid: np.ndarray, s) -> dict:
     return {"s_z": (_spread(s, starts, sizes) if len(s) else s).astype(np.float32)}
 
 
+SIM_JOIN = (("", "s"), ("_max", "s_max"), ("_min", "s_min"), ("_w", "s_w"))   # casmi26.zero.sim.STATS, and the column each gives
+
+
+def sim_join(by_stat: dict) -> dict:
+    """What several simulators say of the same candidates, as one: {stat of casmi26.zero.sim.STATS: one array per
+    simulator} gives s, s_max, s_min, s_w, the mean over the simulators, and with two or more s_dis, the standard
+    deviation of their cosines. The bench (sim_made) and a query file (casmi26.zero.infer) both make them here."""
+    out = {}
+    for stat, name in SIM_JOIN:
+        out[name] = np.stack([np.asarray(v, np.float64) for v in by_stat[stat]]).mean(0).astype(np.float32)
+    if len(by_stat[""]) > 1:
+        out["s_dis"] = np.stack([np.asarray(v, np.float64) for v in by_stat[""]]).std(0).astype(np.float32)
+    return out
+
+
+def sim_made(fr: pd.DataFrame, sims) -> pd.DataFrame:
+    """The simulator's columns of the pieces' rows, from the simulators named (the columns sim_NAME... of
+    casmi26.zero.frag --sims): s, s_max, s_min, s_w the mean over the simulators, and with two or more s_dis, the
+    standard deviation of their cosines."""
+    sims = list(sims)
+    missing = [n for n in sims if f"sim_{n}" not in fr.columns]
+    if missing or not sims:
+        have = sorted(c[4:] for c in fr.columns if c.startswith("sim_") and not c.endswith(("_max", "_min", "_w")))
+        raise ValueError(f"the pieces' rows have no simulator {', '.join(missing) or '(none asked)'}: they have {', '.join(have) or 'none'}")
+    out = sim_join({stat: [fr[f"sim_{n}{stat}"].to_numpy(np.float64) for n in sims] for stat, _ in SIM_JOIN})
+    return fr[[c for c in fr.columns if not c.startswith("sim_") and c != "s"]].assign(**out)
+
+
+def sim_more(gid: np.ndarray, s) -> dict:
+    """s_gap, the cosine minus the best of the set, and s_lr, the log of the place in the set (the rows of a set
+    contiguous); NaN where the candidate has no value."""
+    starts, sizes = groups(gid)
+    s = np.asarray(s, np.float64)
+    if not len(s):
+        return {"s_gap": s.astype(np.float32), "s_lr": s.astype(np.float32)}
+    rank, _, first = _order(s, gid, starts, sizes)                         # as the encoder's columns are made (relative)
+    return {"s_gap": (s - first).astype(np.float32), "s_lr": np.log(rank).astype(np.float32)}
+
+
 def derived_columns(steps, votes, p_rank, p_score, score, path) -> dict:
     """The columns DER of derivatives, from what casmi26.zero.lane4 says of them (LANE4); NaN where it says nothing."""
     from casmi26.zero import derive
@@ -190,7 +234,7 @@ def query_facts(data, mols: list, max_spec: int = 8) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None) -> pd.DataFrame:
+def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None, sims=None, judge=None) -> pd.DataFrame:
     from casmi26.zero.encoder import Data
 
     start = time.time()
@@ -272,9 +316,18 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     judged = simulated = False
     if frag:                                                             # the same structure, the same values in every world
         fr = pd.read_parquet(Path(frag) / "frag_rows.parquet")
+        more = []
+        if sims:                                                         # s is the mean of the simulators named
+            fr = sim_made(fr, sims)
+            more = ["s_max", "s_min", "s_w", *(["s_dis"] if len(list(sims)) > 1 else [])]
+        if judge:                                                        # x is the score of the judge named
+            if f"x_{judge}" not in fr.columns:
+                raise ValueError(f"--judge {judge}: the pieces' rows hold no column x_{judge} (casmi26.zero.frag --judges {judge}=CHECKPOINT); "
+                                 f"they hold {sorted(c[2:] for c in fr.columns if c.startswith('x_'))}")
+            fr = fr.assign(x=fr[f"x_{judge}"])
         judged, simulated = "x" in fr.columns, "s" in fr.columns         # the job ran with a judge, with a simulator
         fr = fr[["mol", "smiles", "frag_pars", "frag_one", "frag_top", "frag_cut", "cand_mass", *(["x"] if judged else []),
-                 *(["s"] if simulated else [])]]
+                 *(["s"] if simulated else []), *more]]
         t = t.merge(fr.drop_duplicates(["mol", "smiles"]), on=["mol", "smiles"], how="left")
         for name, v in fragment_columns(t["gid"].to_numpy(), t["frag_pars"].to_numpy(), t["cand_mass"].to_numpy(), t["q_mass"].to_numpy()).items():
             t[name] = v
@@ -282,6 +335,13 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
             t["x_z"] = judge_columns(t["gid"].to_numpy(), t["x"].to_numpy())["x_z"]
         if simulated:
             t["s_z"] = sim_columns(t["gid"].to_numpy(), t["s"].to_numpy())["s_z"]
+        if sims:
+            for name, v in sim_more(t["gid"].to_numpy(), t["s"].to_numpy()).items():
+                t[name] = v
+    elif sims:
+        raise ValueError("--sims names simulators of the pieces' rows: it needs --frag")
+    elif judge:
+        raise ValueError("--judge names a judge of the pieces' rows: it needs --frag")
     for name in ("q_nspec", "q_peaks", "q_tims", "q_mass", "n_known", "n_pub"):
         t[name] = t[name].astype(np.float32)
     t = t.drop(columns=["s_fp", "s_emb", "cand"])
@@ -290,11 +350,13 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     if frag:
         info["frag"] = describe_frag(t)
     if judged:
-        info["judge"] = {"with_value": round(float(t["x"].notna().mean()), 4) if len(t) else 0.0,
+        info["judge"] = {**({"name": judge} if judge else {}), "with_value": round(float(t["x"].notna().mean()), 4) if len(t) else 0.0,
                          "sets": {by: first_place(t, by) for by in ("x", "frag_pars", "logit")}}
     if simulated:
         info["sim"] = {"with_value": round(float(t["s"].notna().mean()), 4) if len(t) else 0.0,
                        "sets": {by: first_place(t, by) for by in ("s", "frag_pars", "logit")}}
+        if sims:
+            info["sim"]["simulators"] = list(sims)
     if made is not None:
         made["with_fragments"] = round(float(t.loc[t["set"] == "D", "frag_pars"].notna().mean()), 4) if frag and (t["set"] == "D").any() else None
         info["lane4"] = made
@@ -399,13 +461,14 @@ def lines(info: dict) -> list[str]:
                                for r, d in f["mass_ppm"].items()))
     if info.get("judge"):
         j = info["judge"]
-        out.append(f"ZTABLE judge: {j['with_value']:.1%} of the rows have its score; the answer first by one column alone, "
+        out.append(f"ZTABLE judge{' (' + j['name'] + ')' if j.get('name') else ''}: {j['with_value']:.1%} of the rows have its score; the answer first by one column alone, "
                    "judge | pieces by intensity | encoder (chance): "
                    + ", ".join(f"{name} {d['first']:.1%} | {j['sets']['frag_pars'][name]['first']:.1%} | {j['sets']['logit'][name]['first']:.1%} "
                                f"({d['chance']:.1%})" for name, d in j["sets"]["x"].items()))
     if info.get("sim"):
         j = info["sim"]
-        out.append(f"ZTABLE simulator: {j['with_value']:.1%} of the rows have its score; the answer first by one column alone, "
+        out.append(f"ZTABLE simulator{' (' + ' + '.join(j['simulators']) + ')' if j.get('simulators') else ''}: "
+                   f"{j['with_value']:.1%} of the rows have its score; the answer first by one column alone, "
                    "simulator | pieces by intensity | encoder (chance): "
                    + ", ".join(f"{name} {d['first']:.1%} | {j['sets']['frag_pars'][name]['first']:.1%} | {j['sets']['logit'][name]['first']:.1%} "
                                f"({d['chance']:.1%})" for name, d in j["sets"]["s"].items()))
@@ -419,8 +482,13 @@ def cli(argv=None) -> None:
     ap.add_argument("--folds", required=True); ap.add_argument("--lanes", required=True); ap.add_argument("--lib", default=None)
     ap.add_argument("--cache", required=True); ap.add_argument("--out", required=True); ap.add_argument("--frag", default=None)
     ap.add_argument("--lane4", default=None, help="the folder of casmi26.zero.lane4 run on the table's worlds: adds the set D")
+    ap.add_argument("--sims", nargs="+", default=None, metavar="NAME",
+                    help="simulators of casmi26.zero.frag --sims: s is the mean of their cosines, and the table also holds what they "
+                         "say beyond it (s_max, s_min, s_w, s_gap, s_lr; s_dis with two or more)")
+    ap.add_argument("--judge", default=None, metavar="NAME",
+                    help="a judge of casmi26.zero.frag --judges: x is its score (without it, the score of the job's one judge)")
     a = ap.parse_args(argv)
-    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4)
+    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4, sims=a.sims, judge=a.judge)
     for line in lines(t.attrs["info"]):
         print(line, flush=True)
 

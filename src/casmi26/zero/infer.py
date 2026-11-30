@@ -13,7 +13,9 @@ of fold:
            (casmi26.zero.libev); on a real query the library hides nothing
   pieces   when the pack's rankers read them: how much of the query's spectra each candidate's own pieces explain
            (casmi26.zero.frag), what the judge makes of it (casmi26.zero.judge, the pack's judge_all.pt) and how well
-           the spectrum the simulator predicts for the candidate fits them (casmi26.zero.sim, the pack's sim_all.pt)
+           the spectrum the simulator predicts for the candidate fits them (casmi26.zero.sim, the pack's sim_all.pt;
+           when the bench's table was made of several simulators, casmi26.zero.table --sims, also sim_all_2.pt, ...:
+           the columns are then the ones that table has, the mean of the simulators and what comes free with them)
   columns  casmi26.zero.table.relative, and what the query looks like
   rankers  rank_K.txt and rank_P.txt (casmi26.zero.rank), each with its temperature
   gate     P(candidate) = P(the answer is in its set) x softmax inside its set; the list is the candidates by that
@@ -50,7 +52,8 @@ molecule with it, and would hold the run to the end. Without it nothing is cut. 
 with or without it.
 PACK (cluster/zero_pack.sh): enc_all.pt, rank_K.txt, rank_P.txt, rank.json, bench.json, molecules.parquet (the split's),
 coconut.parquet, the training spectra (the cache of casmi26.zero.encdata, in PACK itself or in PACK/lib) and, when the
-rankers read the judge, judge_all.pt; when they read the simulator, sim_all.pt; for the list derived, rank_D.txt; for
+rankers read the judge, judge_all.pt; when they read the simulator, sim_all.pt (and sim_all_2.pt, ... when the table
+was made of several: table.json names them); for the list derived, rank_D.txt; for
 the lists chain and chain4, gate.json and the chain's models (gate_LIST_BY_SET.txt).
 --errors says what an error may cost. molecule (the default, Kaggle's): a molecule that breaks a step loses that step
 and is counted, a step that breaks as a whole stops the run, because a list that silently lacks a lane would be read on
@@ -96,6 +99,7 @@ N_TEST_ADDUCTS = len(ADDUCTS) - 2
 LIB = ["lib_best", "lib_mean", "lib_same"]
 STRONG = 0.7        # a library similarity that reads as "the training file measured this molecule" (for the log only)
 FRAG = [*zfrag.COLUMNS, "cand_mass"]
+SIM_STATS = [name for _, name in table.SIM_JOIN]     # what a pack whose table was made with --sims gives a candidate, per simulator's stat
 _FRAG: dict = {}    # what the workers of fragment_evidence read (set before the pool forks)
 
 
@@ -486,19 +490,72 @@ def _frag_start() -> None:
     torch.set_num_threads(1)                                  # a worker among many keeps to its core
 
 
+def sim_width(sim) -> int:
+    """The columns fragment_evidence gives for the simulator: none without one, its cosine with one Scorer, and with
+    a list of Scorers (a pack whose table was made with --sims) SIM_STATS and, with two or more, their disagreement."""
+    return 0 if sim is None else 1 if not isinstance(sim, list) else len(SIM_STATS) + (len(sim) > 1)
+
+
+def sim_names(sim) -> list:
+    """The names of those columns."""
+    return [] if sim is None else ["s"] if not isinstance(sim, list) else [*SIM_STATS, *(table.SDIS if len(sim) > 1 else [])]
+
+
+def pack_sims(pack: Path) -> list:
+    """The simulators of a pack whose table was made with --sims: sim_all.pt, then sim_all_2.pt, sim_all_3.pt, ..."""
+    paths = [pack / "sim_all.pt"]
+    while (pack / f"sim_all_{len(paths) + 1}.pt").exists():
+        paths.append(pack / f"sim_all_{len(paths) + 1}.pt")
+    return paths
+
+
 def _frag_one(job) -> tuple:
     i, smiles = job
     try:
-        sim = _FRAG.get("sim")
+        sim, share = _FRAG.get("sim"), _FRAG.get("share")     # share: the simulator the judge reads (a place among `sim`, or its own Scorer)
         store, rows = _FRAG["store"], _FRAG["queries"][i]
-        frs = [zfrag.pieces(x, sim is not None) for x in smiles]
+        frs = [zfrag.pieces(x, sim is not None or share is not None) for x in smiles]
         spectra = zfrag.spectra_of(store, rows)
-        got = zfrag.spectrum_codes(frs, spectra)
+        rich = None
+        if _FRAG.get("rich"):                                 # the pack's judge reads the richer codes: frag's are their first two bits
+            from casmi26.zero import xrich
+
+            rich = xrich.spectrum_codes(frs, spectra)
+            got = [xrich.plain(r) for r in rich]
+        else:
+            got = zfrag.spectrum_codes(frs, spectra)
         cols = [zfrag.columns(frs, spectra, got), np.array([zfrag.mass_of(f) for f in frs], np.float64)]
+        energy, inst = store.row_energy[rows], store.row_inst[rows]
+        here = share if isinstance(share, int) else None      # the judge's simulator gives a column too: it runs once for both
+        said, sim_cols = None, []
+        if isinstance(sim, list):                             # as casmi26.zero.frag --sims and casmi26.zero.table --sims make them
+            from casmi26.zero import sim as zsim
+
+            cos, weight, some = zsim.peaks_scorers(sim, frs, smiles, spectra, energy, inst, want=() if here is None else (here,))
+            said = some.get(here)
+            st = zsim.spectrum_stats(cos, weight)             # [simulators, candidates, STATS]
+            joined = table.sim_join({stat: [st[k][:, a] for k in range(len(sim))] for a, stat in enumerate(zsim.STATS)})
+            sim_cols.append(np.column_stack([joined[name] for name in sim_names(sim)]))
+        elif sim is not None and here is not None:
+            from casmi26.zero import sim as zsim
+
+            cos, _, some = zsim.peaks_scorers([sim], frs, smiles, spectra, energy, inst, want=(0,))
+            said = some[0]
+            sim_cols.append(cos[0].mean(1) if cos.shape[2] else np.full(len(frs), np.nan, np.float32))
+        elif sim is not None:
+            sim_cols.append(sim.score(frs, spectra, energy, inst, smiles=smiles))
+        if share is not None and here is None:                # a simulator of the judge's own: no column, its bytes only
+            from casmi26.zero import sim as zsim
+
+            said = zsim.peaks_scorers([share], frs, smiles, spectra, energy, inst, want=(0,))[2][0]
         if _FRAG.get("values") is not None:
-            cols.append(zfrag.judged(frs, got, _FRAG["values"][i]))
-        if sim is not None:
-            cols.append(sim.score(frs, spectra, store.row_energy[rows], store.row_inst[rows]))
+            sbytes = None
+            if said is not None:
+                from casmi26.zero import xrich
+
+                sbytes = xrich.share_bytes(*said, [len(mz) for mz, *_ in spectra])
+            cols.append(zfrag.judged(frs, got if rich is None else rich, _FRAG["values"][i], sbytes))
+        cols += sim_cols
         return i, np.column_stack(cols), None
     except Exception as err:  # noqa: BLE001
         return i, None, f"{type(err).__name__}: {err}"
@@ -506,16 +563,18 @@ def _frag_one(job) -> tuple:
 
 def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int = 1, failed: list | None = None,
                       values: list | None = None, sim=None, seconds: float | None = None, left: list | None = None,
-                      seed: int = 0) -> np.ndarray:
+                      seed: int = 0, share=None) -> np.ndarray:
     """casmi26.zero.frag for every row of the table: [rows, FRAG] (the bench: casmi26.zero.frag.run, per structure as
     written); with the judge's values of every query's peaks (casmi26.zero.judge.Scorer.values), one more column, its
-    score; with a simulator (casmi26.zero.sim.Scorer), one more, its cosine. A molecule that breaks loses the
-    fragments' evidence only.
+    score; with a simulator (casmi26.zero.sim.Scorer), one more, its cosine; with a list of simulators, the columns
+    sim_names of them together. A molecule that breaks loses the fragments' evidence only.
+    share: for a judge that reads what a simulator predicts on every peak (casmi26.zero.xshare), that simulator: its
+    place among `sim` (0 for the one Scorer), or a Scorer of its own when it gives no column.
     seconds: the time the step may take (None: all it needs). The molecules are then taken in a random order, and the
     ones not done when the time is over keep NaN and are added to `left`; none is waited for beyond it, nor when no
     answer at all has come for STALL seconds, or SLOWER times the longest wait so far (a worker that died takes its
     molecule with it)."""
-    out = np.full((len(t), len(FRAG) + (values is not None) + (sim is not None)), np.nan)
+    out = np.full((len(t), len(FRAG) + (values is not None) + sim_width(sim)), np.nan)
     mol, smiles = t["mol"].to_numpy(), t["smiles"].to_numpy(dtype=object)
     jobs, where = [], {}
     for i, rows in pd.Series(np.arange(len(t))).groupby(mol, sort=True):
@@ -529,13 +588,15 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
     def over() -> bool:
         return seconds is not None and len(results) < len(jobs) and time.time() - start >= seconds
 
-    _FRAG.update(store=store, queries=queries, values=values, sim=sim)
+    _FRAG.update(store=store, queries=queries, values=values, sim=sim, share=share,
+                 rich=values is not None and any(v.shape[1] != zfrag.N_CODES for v in values[:1]))
+    threaded = _frag_start if sim is not None or share is not None else None   # a simulator in every worker: a core each
     try:
         if seconds is None:
             if procs > 1 and len(jobs) > 1:
                 import multiprocessing as mp
 
-                with mp.get_context("fork").Pool(procs, initializer=_frag_start if sim is not None else None) as pool:
+                with mp.get_context("fork").Pool(procs, initializer=threaded) as pool:
                     results = list(pool.imap_unordered(_frag_one, jobs, chunksize=2))
             else:
                 results = [_frag_one(job) for job in jobs]
@@ -544,7 +605,7 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
             if procs > 1 and len(jobs) > 1 and not over():
                 import multiprocessing as mp
 
-                with mp.get_context("fork").Pool(procs, initializer=_frag_start if sim is not None else None) as pool:
+                with mp.get_context("fork").Pool(procs, initializer=threaded) as pool:
                     answers = pool.imap_unordered(_frag_one, jobs, chunksize=1)
                     last, gap = time.time(), 0.0
                     while len(results) < len(jobs) and not over():
@@ -843,7 +904,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     # ---- the fragments' evidence and the judge's score, when a ranker of the pack reads them
     read = {c for kind in ("K", "P", *(["D"] if whole is not None else [])) for c in cfgp["features"].get(kind, [])}
     pieces_read = bool(read & (set(table.FRAG) | set(table.JUDGE) | set(table.SIM)))
-    values = None
+    values, reads = None, None
     if read & set(table.JUDGE):                               # the judge speaks once per query, before any candidate
         try:
             from casmi26.zero import judge as zjudge
@@ -851,26 +912,58 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             scorer = zjudge.Scorer(pack / "judge_all.pt")       # on the CPU, as the bench ran its fold copy
             values = scorer.values(store, asked_lib)
             info["judge"] = dict(scorer.note)
+            reads = scorer.shares                               # the simulator it was trained next to, when it reads one
             del scorer
         except Exception as err:  # noqa: BLE001
             fallback("the judge", err, "no candidate has its score")
     scorer_s = None
+    sim_more = sorted(read & (set(table.SIM2) | set(table.SDIS)))   # the bench's table was made with --sims: what its simulators give together
     if read & set(table.SIM):                                 # the simulator reads every candidate: its model goes to the workers
         try:
             from casmi26.zero import sim as zsim
 
-            scorer_s = zsim.Scorer(pack / "sim_all.pt")       # on the CPU, as the bench ran its fold copy
-            info["sim"] = dict(scorer_s.note)
+            if sim_more:
+                paths = pack_sims(pack)
+                made = (json.loads((pack / "table.json").read_text()).get("sim") or {}).get("simulators") if (pack / "table.json").exists() else None
+                if made and len(made) != len(paths):
+                    raise ValueError(f"the bench's table was made of {len(made)} simulators ({', '.join(made)}) and {pack} holds {len(paths)}")
+                if "s_dis" in read and len(paths) < 2:
+                    raise ValueError(f"the rankers read how far apart two simulators are, and {pack} holds one")
+                scorer_s = [zsim.Scorer(p) for p in paths]    # on the CPU, as the bench ran their fold copies
+                info["sim"] = {**scorer_s[0].note, "simulators": list(made or [p.stem for p in paths]), "steps": [sc.note.get("step") for sc in scorer_s],
+                               **({"options": opts} if any(opts := [sc.note.get("options", "") for sc in scorer_s]) else {})}
+            else:
+                scorer_s = zsim.Scorer(pack / "sim_all.pt")   # on the CPU, as the bench ran its fold copy
+                info["sim"] = dict(scorer_s.note)
         except Exception as err:  # noqa: BLE001
+            scorer_s = None
             fallback("the simulator", err, "no candidate has its score")
+    share = None
+    if values is not None and reads:                          # the judge reads a simulator's shares: that simulator, by its weights
+        try:
+            from casmi26.zero import sim as zsim
+
+            have = scorer_s if isinstance(scorer_s, list) else [] if scorer_s is None else [scorer_s]
+            share = next((k for k, sc in enumerate(have) if zsim.fingerprint(sc.model) == reads.get("weights")), None)
+            if share is None:                                 # not one of the columns' simulators: the pack holds it for the judge
+                own = zsim.Scorer(pack / "judge_sim_all.pt")
+                if zsim.fingerprint(own.model) != reads.get("weights"):
+                    raise ValueError(f"judge_sim_all.pt of {pack} is not the simulator the judge was trained next to ({reads.get('name')}, "
+                                     f"{reads.get('copy')} copy, step {reads.get('step')})")
+                share = own
+            info["judge"]["shares_from"] = "its own simulator in the pack" if not isinstance(share, int) else "the simulator of the column s"
+        except Exception as err:  # noqa: BLE001
+            values, share = None, None
+            info["judge"] = {"shares": reads.get("name")}     # no copy named: the lines say there is no judge
+            fallback("the judge's simulator", err, "no candidate has the judge's score")
 
     def pieces(t: pd.DataFrame, step: str) -> tuple[pd.DataFrame, float]:
         """The columns the candidates' own pieces give, in the time the run has for it; and the seconds one row took."""
         left: list = []
-        got = np.full((len(t), len(FRAG) + (values is not None) + (scorer_s is not None)), np.nan)
+        got = np.full((len(t), len(FRAG) + (values is not None) + sim_width(scorer_s)), np.nan)
         began = time.time()
         try:
-            got = fragment_evidence(store, asked_lib, t, procs, failed, values, scorer_s, seconds=clock.room(), left=left)
+            got = fragment_evidence(store, asked_lib, t, procs, failed, values, scorer_s, seconds=clock.room(), left=left, share=share)
         except Exception as err:  # noqa: BLE001
             fallback("the fragments' evidence", err, "no candidate has it")
         took, asked_here = time.time() - began, int(t["mol"].nunique())
@@ -887,8 +980,16 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             t["x"] = (got[:, len(FRAG)] if values is not None else np.full(len(t), np.nan)).astype(np.float32)
             t["x_z"] = table.judge_columns(gid, t["x"].to_numpy())["x_z"]
         if read & set(table.SIM):
-            t["s"] = (got[:, len(FRAG) + (values is not None)] if scorer_s is not None else np.full(len(t), np.nan)).astype(np.float32)
+            first = len(FRAG) + (values is not None)
+            for j, name in enumerate(sim_names(scorer_s)):
+                t[name] = got[:, first + j].astype(np.float32)
+            for name in ("s", *sim_more):                     # no simulator could be read: its columns are there, empty
+                if name not in t.columns:
+                    t[name] = np.float32(np.nan)
             t["s_z"] = table.sim_columns(gid, t["s"].to_numpy())["s_z"]
+            if sim_more:
+                for name, v in table.sim_more(gid, t["s"].to_numpy()).items():
+                    t[name] = v
         done = int((~t["mol"].isin(left)).sum())
         return t, took / done if done else 0.0
 
@@ -1275,8 +1376,14 @@ def lines(info: dict) -> list[str]:
            *([f"ZINFER fragments: {info['fragments']['with_value']:.1%} of the {info['fragments']['structures']:,} candidates have the "
               f"evidence of their own pieces"
               + ("" if not info.get("judge") else "; NO judge: its score is missing for every candidate" if "copy" not in info["judge"]
-                 else f"; the judge ({info['judge']['copy']} copy, step {info['judge'].get('step')}) scored {info['judge'].get('with_value', 0.0):.1%}")
+                 else f"; the judge ({info['judge']['copy']} copy, step {info['judge'].get('step')}"
+                      + (f", reading the simulator {info['judge']['shares']}: {info['judge'].get('shares_from')}" if info["judge"].get("shares") else "")
+                      + f") scored {info['judge'].get('with_value', 0.0):.1%}")
               + ("" if not info.get("sim") else "; NO simulator: its score is missing for every candidate" if "copy" not in info["sim"]
+                 else f"; the simulator{'s' if len(info['sim']['simulators']) > 1 else ''} {' + '.join(info['sim']['simulators'])} "
+                      f"({info['sim']['copy']} cop{'ies' if len(info['sim']['simulators']) > 1 else 'y'}, step{'s' if len(info['sim']['steps']) > 1 else ''} "
+                      f"{', '.join(str(s) for s in info['sim']['steps'])}) scored {info['sim'].get('with_value', 0.0):.1%}, with the columns of "
+                      "a table of named simulators" if info["sim"].get("simulators")
                  else f"; the simulator ({info['sim']['copy']} copy, step {info['sim'].get('step')}) scored {info['sim'].get('with_value', 0.0):.1%}")]
              if info.get("fragments") else []),
            *([f"ZINFER lane 4: {l4['with_derivatives']:,} of {l4.get('asked', l4['queries']):,} queries have derivatives"
