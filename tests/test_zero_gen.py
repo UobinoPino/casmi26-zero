@@ -1,0 +1,158 @@
+"""The generators of lane 5 (casmi26.zero.gen): symbols, the data without the panel, the noise, the two ways of writing."""
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("rdkit")
+
+from casmi26.zero import fp as zfp  # noqa: E402
+from casmi26.zero import gen  # noqa: E402
+
+TRAIN = ["CCO", "CCCCO", "c1ccccc1O", "CC(=O)Oc1ccccc1C(=O)O", "CCN(CC)CC", "OCC1OC(O)C(O)C(O)C1O", "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+         "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CCCCCCCC(=O)O", "COc1ccc(C=O)cc1O", "NCCc1ccc(O)c(O)c1", "CC(=O)Nc1ccc(O)cc1",
+         "OC(=O)c1ccccc1O", "CCOC(=O)c1ccccc1", "c1ccc2[nH]ccc2c1", "CC1=CC(=O)CC(C)(C)C1", "O=C(O)CCc1ccccc1", "COc1ccccc1OC"]
+HIDDEN = ["CC(C)(C)c1ccc(O)cc1", "O=C(O)C=Cc1ccc(O)cc1"]
+
+
+def _key(smiles):
+    from rdkit import Chem
+
+    return Chem.MolToInchiKey(Chem.MolFromSmiles(smiles))[:14]
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    root = tmp_path_factory.mktemp("gen")
+    folds = root / "folds"
+    folds.mkdir()
+    rows = [{"inchikey14": _key(s), "smiles": s, "canon": s, "parent": s, "trainable": True} for s in TRAIN]
+    rows += [{"inchikey14": _key(s), "smiles": s, "canon": s, "parent": s, "trainable": False} for s in HIDDEN]
+    pd.DataFrame(rows).to_parquet(folds / "molecules.parquet", index=False)
+    # COCONUT lists a hidden structure under its key, another drawn with stereo and without a key that matches, a salt,
+    # a charged structure, a labelled one and a structure of another element
+    coco = pd.DataFrame({"smiles": [HIDDEN[0], "O=C(O)/C=C/c1ccc(O)cc1", "CC(=O)[O-].[Na+]", "C[N+](C)(C)C", "[2H]C(=O)O", "CC[Si](C)(C)C",
+                                    "C[C@H](N)C(=O)OCCCC", "CCCCCCCC(=O)O", "OCC(O)COCCCC"],
+                         "key14": [_key(HIDDEN[0]), "XXXXXXXXXXXXXX", "A", "B", "C", "D", "E", "F", "G"]})
+    coco.to_parquet(root / "coconut.parquet", index=False)
+    info = gen.build_data(folds, root / "data", coconut=root / "coconut.parquet", procs=1, with_np=False, min_count=1, held=2)
+    return root, info
+
+
+def test_symbols_and_clean():
+    for s in ("CC(=O)Oc1ccccc1C(=O)O", "C[N+](=O)[O-]", "Clc1ccc(Br)cc1", "C1CC1C%10CCCCC%10"):
+        assert "".join(gen.tokenize(s)) == s
+    assert gen.tokenize("C?C") is None
+    v = gen.Vocab(sorted(set(gen.tokenize("CC(=O)Oc1ccccc1"))))
+    ids = v.encode("CC(=O)O")
+    assert v.decode([gen.BOS] + ids + [gen.EOS, gen.PAD]) == "CC(=O)O" and v.encode("CCN") is None
+    assert gen.clean("CC(=O)[O-].[Na+]") is None and gen.clean("C[N+](C)(C)CCCCCC") is None and gen.clean("[2H]C(=O)CCCCCO") is None
+    mol, smiles, mass = gen.clean("C[C@H](N)C(=O)OCCCC")
+    assert "@" not in smiles and abs(mass - 145.1103) < 1e-3
+    assert gen.clean("CCO") is None and gen.clean("CCO", 0, 1e9) is not None     # under the mass range
+    assert gen.clean("CCCC[N+](=O)[O-]") is not None                             # a nitro group is neutral as a whole
+
+
+def test_data_hides_the_panel(data):
+    root, info = data
+    df = pd.read_parquet(root / "data" / "mols.parquet")
+    hidden = {gen.clean(s)[1] for s in HIDDEN}
+    assert not hidden & set(df["smiles"]) and info["hidden_left"] == 0
+    assert info["hidden_by_key"][1] == 1 and info["hidden_by_fingerprint"] == 1      # one by its key, its twin by its fingerprint
+    assert gen.clean("C[C@H](N)C(=O)OCCCC")[1] in set(df["smiles"]) and gen.clean("OCC(O)COCCCC")[1] in set(df["smiles"])
+    kept = [s for s in TRAIN if gen.clean(s)]
+    assert 12 <= len(kept) < len(TRAIN) and df["smiles"].is_unique and (df["src"] == 0).sum() == len(kept) and (df["src"] == 1).sum() == 2
+    assert int(df["held"].sum()) == 1
+    assert not df["smiles"].str.contains(r"\.|\+|Si|@|2H").any()
+    t = gen.Table(root / "data")
+    assert [t.smiles(i) for i in range(len(t))] == df["smiles"].tolist() and len(t.vocab) == info["symbols"] + 3
+    assert 16 <= gen.canvas_length(200.0, t.canvas) <= gen.MAX_LEN
+
+
+def test_noise_tables():
+    rng = np.random.default_rng(0)
+    truth = rng.random((400, zfp.NBITS)) < 0.02
+    prob = np.where(truth, rng.beta(5, 2, truth.shape), rng.beta(1, 60, truth.shape))
+    noise = gen.fit_noise(truth, prob)
+    assert noise["n"] == 400 and np.allclose(noise["on_cum"][..., -1], 1) and np.allclose(noise["off"].sum(-1), 1)
+    on = np.flatnonzero(truth[0])
+    kept = []
+    for _ in range(200):
+        bits, buckets = gen.corrupt(on, noise, rng)
+        assert len(bits) == len(set(bits.tolist())) <= gen.MAX_BITS and buckets.min() >= 1 and buckets.max() <= gen.TOP
+        assert (np.diff(buckets) <= 0).all()
+        kept.append(np.isin(on, bits).mean())
+    shown = float((prob[truth] >= gen.TAU).mean())
+    assert abs(np.mean(kept) - shown) < 0.05                           # true bits are shown as often as the encoder shows them
+    z = np.full(zfp.NBITS, -8.0)
+    z[[5, 9, 77]] = [3.0, 0.0, -1.0]
+    bits, buckets = gen.condition_from_logits(z)
+    assert bits.tolist() == [5, 9, 77] and buckets.tolist() == [9, 5, 2]
+    c = gen.pack_conditions([(bits, buckets), gen.condition_from_bits(np.array([1]))], [100.0, 200.0])
+    assert c["bits"].shape == (2, 3) and c["bits"][1].tolist() == [1, zfp.NBITS, zfp.NBITS]
+    assert "default" in gen.noise_report(gen.default_noise()) and "panel molecules" in gen.noise_report(noise)
+
+
+def _tiny(kind, vocab):
+    torch.manual_seed(0)
+    return gen.Config(kind=kind, dim=48, layers=2, heads=4, ff=96, cond_layers=1, dropout=0.0, batch=8, vocab=vocab)
+
+
+def test_one_symbol_at_a_time_is_the_whole_forward(data):
+    """The cache of the beam search gives the logits of the whole causal forward."""
+    t = gen.Table(data[0] / "data")
+    cfg = _tiny("g", len(t.vocab))
+    model = gen.build_model(cfg).eval()
+    ids = t.vocab.encode(t.smiles(3))
+    x = torch.tensor([[gen.BOS] + ids])
+    c = {k: torch.from_numpy(v) for k, v in gen.pack_conditions([gen.condition_from_bits(np.array([3, 40, 900]))], [180.0]).items()}
+    with torch.no_grad():
+        mem, mask = model.memory(c["bits"], c["buckets"], c["mass"])
+        whole = model(x, mem, mask)
+        cache = [{} for _ in model.blocks]
+        steps = [model(x[:, i : i + 1], mem, mask, cache=cache, offset=i)[:, 0] for i in range(x.shape[1])]
+    assert torch.allclose(whole[0], torch.stack(steps, 1)[0], atol=1e-4)
+    # padding the condition changes nothing
+    c2 = {k: torch.from_numpy(v) for k, v in gen.pack_conditions([gen.condition_from_bits(np.array([3, 40, 900])),
+                                                                 gen.condition_from_bits(np.arange(9))], [180.0, 50.0]).items()}
+    with torch.no_grad():
+        mem2, mask2 = model.memory(c2["bits"], c2["buckets"], c2["mass"])
+        assert torch.allclose(model(x, mem2[:1], mask2[:1]), whole, atol=1e-4)
+
+
+def test_finish_adds_up_the_writings():
+    mass = 46.04186                                                   # ethanol
+    df, st = gen.finish([("CCO", math.log(0.2)), ("OCC", math.log(0.3)), ("COC", math.log(0.4)), ("CCCO", math.log(0.9)), ("C(C", 0.0),
+                         ("", 0.0)], mass)
+    assert df["smiles"].tolist() == ["CCO", "COC"] and abs(math.exp(df["score"].iloc[0]) - 0.5) < 1e-9
+    assert st["writings"] == 6 and abs(st["valid"] - 4 / 6) < 1e-9 and abs(st["right_mass"] - 3 / 6) < 1e-9
+    df, _ = gen.finish([("CCO", None), ("OCC", None), ("COC", None)], mass)
+    assert df["smiles"].tolist() == ["CCO", "COC"] and abs(math.exp(df["score"].iloc[0]) - 2) < 1e-9
+
+
+@pytest.mark.parametrize("kind", ["g", "f"])
+def test_a_generator_learns_its_structures(data, tmp_path, kind):
+    """A small model trained on the fixture's structures writes one back from its true bits; the files of a run."""
+    root, _ = data
+    res = gen.train(root / "data", tmp_path / kind, kind=kind, steps=900, workers=0, device="cpu",
+                    overrides={"dim": 64, "layers": 2, "heads": 4, "ff": 128, "cond_layers": 1, "batch": 16, "lr": 2e-3, "dropout": 0.0,
+                               "uncond": 0.05}, name=f"{kind}t")
+    assert res["steps"] == 900 and (tmp_path / kind / "gen.pt").exists() and (tmp_path / kind / "gen.json").exists()
+    model, vocab, cfg, state = gen.load(tmp_path / kind / "gen.pt", torch.device("cpu"))
+    assert cfg.kind == kind and state["name"] == f"{kind}t" and len(vocab) == cfg.vocab
+    t = gen.Table(root / "data")
+    from rdkit import Chem
+
+    hits = 0
+    g = torch.Generator().manual_seed(0)
+    picks = [i for i in range(len(t)) if not t.held[i]][:8]
+    for i in picks:
+        on = np.flatnonzero(zfp._generator().GetFingerprintAsNumPy(Chem.MolFromSmiles(t.smiles(i))))
+        df, st = gen.generate(model, vocab, kind, gen.condition_from_bits(on), float(t.mass[i]), state["canvas"], torch.device("cpu"),
+                              width=8, samples=16, steps=24, generator=g)
+        hits += bool(len(df)) and df["smiles"].iloc[0] == t.smiles(i)
+        assert st["writings"] > 0
+    assert hits >= (6 if kind == "g" else 4), hits

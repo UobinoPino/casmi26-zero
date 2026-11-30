@@ -1,0 +1,1145 @@
+"""G and F, the generators of lane 5: a structure written from what the encoder predicts, when no database holds it.
+
+Both read the same condition and write the structure as a SMILES without stereo (the metric ignores it):
+  condition  the fingerprint bits the encoder E gives a probability of 0.1 or more (casmi26.zero.fp: 4,096 bits), each
+             as one token = the bit and its probability in tenths, at most 192 of them, and the neutral mass. Two
+             transformer layers read them.
+  G          writes one symbol at a time (a causal transformer, 8 layers of 512, that attends to the condition). At the
+             test a beam search gives its most probable writings; the writings of one structure add up, so every
+             structure has a probability.
+  F          writes the whole sequence at once, by discrete flow matching (the scheme of MSFlow, trained here from
+             zero): the same transformer without the causal mask, told the time t. Training replaces each symbol by a
+             random one with chance 1 - t and asks for the right ones back; at the test it starts from random symbols
+             and in --steps steps moves them to the predicted ones, pushed towards the condition (classifier-free
+             guidance: one training example in ten has no bits). A structure's score is how many of the
+             samples wrote it.
+Neither is ever shown a spectrum. They train on structures alone: the trainable molecules of the split, COCONUT and a
+sample of PubChem in the test's mass range (natural-product-like structures drawn --np-weight times as often). Every
+structure of the panel and of its margin is taken out, by its key and by its fingerprint, so what is measured on the
+panel is measured on structures neither generator has seen: the test's situation when no database holds the answer.
+The bits of a training example are the structure's true bits made wrong the way E is wrong: from E's out-of-fold
+predictions on the panel (gold left out: it is the molecules the generators are judged on first), how often a true
+bit of a given frequency gets which probability, and how often a false one does, for four levels of how good a
+prediction is as a whole. One example in ten has its true bits untouched.
+
+    python -m casmi26.zero.gen data --folds SPLIT --out DATA [--pubchem pubchem_smiles.parquet] [--coconut coconut.parquet]
+        [--pubchem-n 10000000] [--procs 28]
+    python -m casmi26.zero.gen train --data DATA --out OUT --kind g|f [--minutes 765] [--pred ENC/panel_pred_fold.npz
+        --folds SPLIT] [--workers 10]
+    python -m casmi26.zero.gen margin --ckpt OUT/gen.pt --pred ENC/panel_pred_fold.npz --folds SPLIT [--out OUT]
+DATA/mols.parquet   smiles (no stereo, canonical), mass, src (0 training file, 1 COCONUT, 2 PubChem), np (NP-likeness),
+                    ntok, held (2,000 structures never trained on: the checks while training)
+DATA/vocab.json     the symbols; DATA/data.json: counts, and the line that gives F its sequence length from the mass
+OUT/gen.pt          the model (the average of its weights over training), with its vocabulary and its noise tables
+OUT/panel_gen.parquet  what it wrote for the panel molecules of the margin test: mol, place, smiles, score
+The lines to read start with ZGEN. The margin test: for panel molecules, with E's out-of-fold bits, in how many the
+right structure (the metric's key) is among the structures written with the query's mass (+-10 ppm), by place; and the
+same with the true bits, which is the ceiling a better encoder would reach.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy as copylib
+import json
+import math
+import re
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from casmi26.zero import fp as zfp
+
+PAD, BOS, EOS = 0, 1, 2
+SPECIAL = ("<pad>", "<bos>", "<eos>")
+MAX_LEN = 160                     # symbols of a structure, at most
+MAX_BITS = 192                    # bit tokens of a condition, at most
+TAU = 0.1                         # a bit under this probability is not shown
+NBUCKET = 10                      # 0: not shown; 1..9: the probability in tenths
+TOP = NBUCKET - 1
+QUALITY = 4                       # levels of how good a whole prediction is
+CLASSES = 6                       # classes of bits by how often they are on
+MASS_LO, MASS_HI = 100.0, 1250.0
+MAX_HEAVY = 100
+PPM = 10.0
+KEEP = 100                        # structures kept per molecule
+ELEMENTS = frozenset(("C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I"))
+TOKEN = re.compile(r"\[[^\]]+\]|Br|Cl|%\d\d|[BCNOSPFIbcnosp]|\d|[()=#\-+\\/:~.@*$]")
+NFREQ = 32
+
+
+def log(message: str) -> None:
+    print(f"[zgen {time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+# ---- structures as symbols -------------------------------------------------------------------------
+def tokenize(smiles: str) -> list | None:
+    """The symbols of a SMILES, None when a character is not one of them."""
+    toks = TOKEN.findall(smiles)
+    return toks if "".join(toks) == smiles else None
+
+
+class Vocab:
+    def __init__(self, tokens: list):
+        self.tokens = list(SPECIAL) + [t for t in tokens if t not in SPECIAL]
+        self.index = {t: i for i, t in enumerate(self.tokens)}
+
+    def __len__(self) -> int:
+        return len(self.tokens)
+
+    def encode(self, smiles: str) -> list | None:
+        toks = tokenize(smiles)
+        if toks is None:
+            return None
+        try:
+            return [self.index[t] for t in toks]
+        except KeyError:
+            return None
+
+    def decode(self, ids) -> str:
+        out = []
+        for i in ids:
+            i = int(i)
+            if i in (PAD, EOS):
+                break
+            if i != BOS:
+                out.append(self.tokens[i])
+        return "".join(out)
+
+
+def clean(smiles, lo: float = MASS_LO, hi: float = MASS_HI):
+    """(mol, SMILES without stereo, mass) of a structure a generator may write: one neutral piece of the test's elements,
+    no isotope label, in the mass range; None otherwise."""
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+
+    if not isinstance(smiles, str) or not smiles or "." in smiles:
+        return None
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    charge = 0
+    for a in mol.GetAtoms():
+        if a.GetSymbol() not in ELEMENTS or a.GetIsotope() or a.GetNumRadicalElectrons():
+            return None
+        charge += a.GetFormalCharge()
+    if charge or not 2 <= mol.GetNumHeavyAtoms() <= MAX_HEAVY:
+        return None
+    try:
+        Chem.RemoveStereochemistry(mol)
+        mass = float(Descriptors.ExactMolWt(mol))
+        if not lo <= mass <= hi:
+            return None
+        return mol, Chem.MolToSmiles(mol), mass
+    except Exception:  # noqa: BLE001 - RDKit raises several exception types
+        return None
+
+
+def canvas_length(mass, line) -> int:
+    """How many symbols F writes for a molecule of this mass (the rest of them are padding)."""
+    return int(min(MAX_LEN, max(16, math.ceil(line[0] + line[1] * float(mass)) + 4)))
+
+
+# ---- the data ---------------------------------------------------------------------------------------
+_EXCLUDED: frozenset = frozenset()
+_WITH_NP = True
+
+
+def _clean_chunk(smiles: list):
+    from rdkit import RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    gen = zfp._generator()
+    rows, counts = [], Counter()
+    for s in smiles:
+        c = clean(s)
+        if c is None:
+            continue
+        mol, canon, mass = c
+        toks = tokenize(canon)
+        if toks is None or len(toks) > MAX_LEN - 8:
+            continue
+        if _EXCLUDED and np.packbits(gen.GetFingerprintAsNumPy(mol).astype(bool)).tobytes() in _EXCLUDED:
+            rows.append(None)                                   # a structure with a hidden molecule's fingerprint
+            continue
+        score = np.nan
+        if _WITH_NP:
+            try:
+                from casmi26.zero.keys import np_score
+
+                score = np_score(mol)
+            except Exception:  # noqa: BLE001
+                score = np.nan
+        counts.update(toks)
+        rows.append((canon, mass, score, len(toks)))
+    return rows, counts
+
+
+def _pubchem_sample(path, n: int, seed: int):
+    """About n rows of the PubChem table in the mass range, drawn evenly along the mass axis (the table is sorted by
+    mass, so the row groups outside the range are never read)."""
+    import pyarrow.parquet as pq
+
+    pf = pq.ParquetFile(path)
+    col = pf.schema_arrow.names.index("mass")
+    groups, total = [], 0
+    for g in range(pf.num_row_groups):
+        md = pf.metadata.row_group(g)
+        st = md.column(col).statistics
+        if st is None or not st.has_min_max or (st.max >= MASS_LO and st.min <= MASS_HI):
+            groups.append(g)
+            total += md.num_rows
+    rate = min(1.0, n / max(total, 1))
+    rng = np.random.default_rng(seed)
+    names = [c for c in ("smiles", "key14", "mass") if c in pf.schema_arrow.names]
+    for start in range(0, len(groups), 16):
+        t = pf.read_row_groups(groups[start : start + 16], columns=names).to_pandas()
+        keep = t["mass"].between(MASS_LO, MASS_HI).to_numpy() & (rng.random(len(t)) < rate)
+        yield t.loc[keep, [c for c in names if c != "mass"]], total
+
+
+def build_data(folds, out, pubchem=None, coconut=None, pubchem_n: int = 10_000_000, procs: int = 8, seed: int = 0,
+               with_np: bool = True, min_count: int = 20, held: int = 2000) -> dict:
+    global _EXCLUDED, _WITH_NP
+    from multiprocessing import get_context
+
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    s = pd.read_parquet(Path(folds) / "molecules.parquet")
+    trainable = s["trainable"].fillna(False).astype(bool).to_numpy()
+    hidden = s[~trainable]
+    keys = set(hidden["inchikey14"].dropna().astype(str))
+    margin = Path(folds) / "margin_keys.txt"
+    if margin.exists():
+        keys |= {k.strip() for k in margin.read_text().split() if k.strip()}
+    drawn = [x for col in ("canon", "parent", "smiles") if col in hidden for x in hidden[col].dropna().astype(str)]
+    fps, ok = zfp.packed_many(drawn, procs)
+    _EXCLUDED = frozenset(row.tobytes() for row, o in zip(fps, ok) if o)
+    _WITH_NP = with_np
+    log(f"hidden from the generators: {len(hidden):,} structures of the panel and its margin ({len(keys):,} keys, "
+        f"{len(_EXCLUDED):,} fingerprints)")
+
+    def source_frames():
+        t = s[trainable]
+        smi = t["canon"].where(t["canon"].notna(), t["smiles"]) if "canon" in t else t["smiles"]
+        yield 0, pd.DataFrame({"smiles": smi.to_numpy(dtype=object), "key14": t["inchikey14"].to_numpy(dtype=object)})
+        if coconut and Path(coconut).exists():
+            c = pd.read_parquet(coconut)
+            yield 1, c[[x for x in ("smiles", "key14") if x in c]]
+        if pubchem and Path(pubchem).exists():
+            for frame, total in _pubchem_sample(pubchem, pubchem_n, seed):
+                yield 2, frame
+
+    rows, counts = {"smiles": [], "mass": [], "np": [], "ntok": [], "src": []}, Counter()
+    seen = {0: 0, 1: 0, 2: 0}
+    by_key = {0: 0, 1: 0, 2: 0}
+    by_fp = 0
+    pool = get_context("fork").Pool(procs) if procs > 1 else None
+    try:
+        for src, frame in source_frames():
+            seen[src] += len(frame)
+            if "key14" in frame:
+                hide = frame["key14"].astype(str).isin(keys).to_numpy()
+                by_key[src] += int(hide.sum())
+                frame = frame[~hide]
+            smiles = [x for x in frame["smiles"] if isinstance(x, str)]
+            parts = [smiles[i : i + 4000] for i in range(0, len(smiles), 4000)]
+            for got, cnt in (pool.imap(_clean_chunk, parts) if pool else map(_clean_chunk, parts)):
+                counts.update(cnt)
+                for r in got:
+                    if r is None:
+                        by_fp += 1
+                        continue
+                    rows["smiles"].append(r[0])
+                    rows["mass"].append(r[1])
+                    rows["np"].append(r[2])
+                    rows["ntok"].append(r[3])
+                    rows["src"].append(src)
+            log(f"source {src}: {seen[src]:,} read, {len(rows['smiles']):,} structures so far")
+    finally:
+        if pool:
+            pool.close()
+            pool.join()
+    df = pd.DataFrame(rows)
+    df["src"] = df["src"].astype(np.int8)
+    df["np"] = df["np"].astype(np.float32)
+    df["ntok"] = df["ntok"].astype(np.int16)
+    n_all = len(df)
+    df = df.drop_duplicates("smiles", keep="first").reset_index(drop=True)
+    rare = sorted(t for t, c in counts.items() if c < min_count)
+    if rare:
+        bad = df["smiles"].str.contains("|".join(re.escape(t) for t in rare), regex=True).to_numpy()
+        df = df[~bad].reset_index(drop=True)
+    tokens = sorted(t for t, c in counts.items() if c >= min_count)
+    if not len(df):
+        raise SystemExit("ZGEN FAILED: no structure left for the generators")
+    # no hidden structure may be left: the same check the workers made, on the SMILES themselves
+    left = 0
+    for col in ("canon", "smiles"):
+        if col in hidden:
+            got = [clean(x) for x in hidden[col].dropna().astype(str).head(20000)]
+            left += int(df["smiles"].isin({g[1] for g in got if g}).sum())
+    rng = np.random.default_rng(seed)
+    df["held"] = False
+    df.loc[rng.choice(len(df), min(held, len(df) // 10), replace=False), "held"] = True
+    # F's sequence length from the mass: a line through the 99th percentile of the lengths per 50 Da
+    bins = (df["mass"] // 50).astype(int)
+    g = df.groupby(bins)["ntok"]
+    q99, size = g.quantile(0.99), g.size()
+    use = size >= max(20, min(200, len(df) // 50))
+    if use.sum() >= 2:
+        slope, icpt = np.polyfit((q99.index[use] + 0.5) * 50.0, q99[use].to_numpy(), 1)
+    else:
+        slope, icpt = 0.0, float(df["ntok"].quantile(0.99))
+    line = [float(icpt), float(slope)]
+    df.to_parquet(out / "mols.parquet", index=False)
+    (out / "vocab.json").write_text(json.dumps({"tokens": tokens}) + "\n")
+    info = {"structures": len(df), "by_source": {str(k): int(v) for k, v in df["src"].value_counts().sort_index().items()},
+            "read": seen, "hidden_by_key": by_key, "hidden_by_fingerprint": by_fp, "before_duplicates_and_rare_symbols": n_all,
+            "rare_symbols": rare, "symbols": len(tokens), "hidden_left": left, "canvas": line, "held": int(df["held"].sum()),
+            "natural_products": int(((df["np"] > 0) | (df["src"] == 1)).sum()), "median_symbols": float(df["ntok"].median()),
+            "seconds": round(time.time() - start, 1)}
+    (out / "data.json").write_text(json.dumps(info, indent=1) + "\n")
+    for line_ in data_report(info):
+        print(line_, flush=True)
+    return info
+
+
+def data_report(info: dict) -> list[str]:
+    names = {"0": "training file", "1": "COCONUT", "2": "PubChem"}
+    parts = ", ".join(f"{names.get(k, k)} {v:,}" for k, v in info["by_source"].items())
+    hk = sum(info["hidden_by_key"].values()) if isinstance(info["hidden_by_key"], dict) else info["hidden_by_key"]
+    return [
+        f"ZGEN data: {info['structures']:,} structures ({parts}); {info['natural_products']:,} look like natural products; "
+        f"{info['symbols']} symbols, a structure is {info['median_symbols']:.0f} of them (median)",
+        f"ZGEN data: taken out because the panel or its margin has them: {hk:,} by key, {info['hidden_by_fingerprint']:,} by "
+        f"fingerprint; left in the table: {info['hidden_left']} (must be 0)",
+        f"ZGEN data: F writes {info['canvas'][0]:.1f} + {info['canvas'][1]:.4f} x mass symbols (+4); {info['held']:,} structures held "
+        f"for the checks; {info['seconds'] / 60:.1f} minutes",
+    ]
+
+
+class Table:
+    """The structures as one block of bytes: the workers of the stream share it without copying it."""
+
+    def __init__(self, data):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        data = Path(data)
+        t = pq.read_table(data / "mols.parquet")
+        col = t.column("smiles").combine_chunks()
+        if isinstance(col, pa.ChunkedArray):
+            col = col.chunk(0) if col.num_chunks == 1 else pa.concat_arrays(col.chunks)
+        wide = pa.types.is_large_string(col.type)
+        bufs = col.buffers()
+        self._col = col
+        self.off = np.frombuffer(bufs[1], np.int64 if wide else np.int32)[col.offset : col.offset + len(col) + 1]
+        self.blob = np.frombuffer(bufs[2], np.uint8)
+        self.mass = t.column("mass").to_numpy().astype(np.float64)
+        self.src = t.column("src").to_numpy()
+        self.np = np.nan_to_num(t.column("np").to_numpy().astype(np.float32), nan=-9.0)
+        self.held = t.column("held").to_numpy().astype(bool)
+        self.vocab = Vocab(json.loads((data / "vocab.json").read_text())["tokens"])
+        self.info = json.loads((data / "data.json").read_text())
+        self.canvas = self.info["canvas"]
+
+    def __len__(self) -> int:
+        return len(self.mass)
+
+    def smiles(self, i: int) -> str:
+        return self.blob[self.off[i] : self.off[i + 1]].tobytes().decode()
+
+
+# ---- the condition: bits as the encoder gives them -----------------------------------------------------
+def bucket_of(p: np.ndarray) -> np.ndarray:
+    return np.where(p < TAU, 0, np.minimum((p * 10.0).astype(np.int64), TOP))
+
+
+def default_noise() -> dict:
+    """Mild errors, for a run without the encoder's predictions (rehearsals)."""
+    on = np.zeros((QUALITY, CLASSES, NBUCKET))
+    on[..., 0], on[..., TOP], on[..., 5] = 0.15, 0.6, 0.25
+    off = np.zeros((QUALITY, CLASSES, NBUCKET))
+    off[..., 0], off[..., 2] = 0.998, 0.002
+    return _noise_tables(np.arange(zfp.NBITS) * CLASSES // zfp.NBITS, on, off, 0)
+
+
+def _noise_tables(cls, on, off, n: int) -> dict:
+    off_rate = off[..., 1:].sum(-1)
+    off_in = off[..., 1:] / np.maximum(off_rate[..., None], 1e-12)
+    return {"cls": np.asarray(cls, np.int64), "on": on, "off": off, "on_cum": np.cumsum(on, -1), "off_rate": off_rate,
+            "off_cum": np.cumsum(off_in, -1), "n": int(n)}
+
+
+def fit_noise(truth: np.ndarray, prob: np.ndarray) -> dict:
+    """How the encoder is wrong: truth [n, bits] 0/1, prob [n, bits] its out-of-fold probabilities."""
+    truth = np.asarray(truth, bool)
+    n, nb = truth.shape
+    order = np.argsort(truth.mean(0), kind="stable")
+    cls = np.empty(nb, np.int64)
+    cls[order] = np.arange(nb) * CLASSES // nb
+    p = np.clip(prob.astype(np.float64), 1e-6, 1 - 1e-6)
+    bad = -(np.where(truth, np.log(p), np.log1p(-p))).mean(1)
+    q = np.empty(n, np.int64)
+    q[np.argsort(bad, kind="stable")] = np.arange(n) * QUALITY // max(n, 1)
+    flat = ((q[:, None] * CLASSES + cls[None, :]) * NBUCKET + bucket_of(p)).ravel()
+    size = QUALITY * CLASSES * NBUCKET
+    t = truth.ravel()
+    on = np.bincount(flat[t], minlength=size).reshape(QUALITY, CLASSES, NBUCKET).astype(np.float64)
+    off = np.bincount(flat[~t], minlength=size).reshape(QUALITY, CLASSES, NBUCKET).astype(np.float64)
+    on[..., TOP] += 1e-3                                            # a class no molecule has: its bits are shown as sure
+    off[..., 0] += 1e-3
+    return _noise_tables(cls, on / on.sum(-1, keepdims=True), off / off.sum(-1, keepdims=True), n)
+
+
+def corrupt(on_bits: np.ndarray, noise: dict, rng) -> tuple[np.ndarray, np.ndarray]:
+    """A structure's true bits as the encoder would give them: (bits, buckets), the surest first."""
+    q = int(rng.integers(QUALITY))
+    cls = noise["cls"]
+    b = (rng.random(len(on_bits))[:, None] > noise["on_cum"][q][cls[on_bits]]).sum(1)
+    keep = b > 0
+    bits, buckets = on_bits[keep], np.minimum(b[keep], TOP)
+    false = rng.random(len(cls)) < noise["off_rate"][q][cls]
+    false[on_bits] = False
+    idx = np.flatnonzero(false)
+    if len(idx):
+        fb = 1 + (rng.random(len(idx))[:, None] > noise["off_cum"][q][cls[idx]]).sum(1)
+        bits, buckets = np.concatenate([bits, idx]), np.concatenate([buckets, np.minimum(fb, TOP)])
+    order = np.lexsort((rng.random(len(bits)), -buckets))[:MAX_BITS]
+    return bits[order].astype(np.int64), buckets[order].astype(np.int64)
+
+
+def condition_from_logits(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(bits, buckets) of one query from the encoder's logits, the surest first."""
+    p = 1.0 / (1.0 + np.exp(-np.asarray(z, np.float64)))
+    idx = np.flatnonzero(p >= TAU)
+    idx = idx[np.argsort(-p[idx], kind="stable")][:MAX_BITS]
+    return idx.astype(np.int64), bucket_of(p[idx])
+
+
+def condition_from_bits(on_bits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    on_bits = np.asarray(on_bits, np.int64)[:MAX_BITS]
+    return on_bits, np.full(len(on_bits), TOP, np.int64)
+
+
+def pack_conditions(conds: list, masses) -> dict:
+    k = max(1, max(len(b) for b, _ in conds))
+    bits = np.full((len(conds), k), zfp.NBITS, np.int64)
+    buckets = np.zeros((len(conds), k), np.int64)
+    for i, (b, u) in enumerate(conds):
+        bits[i, : len(b)], buckets[i, : len(b)] = b, u
+    return {"bits": bits, "buckets": buckets, "mass": np.asarray(masses, np.float32)}
+
+
+# ---- the stream of training examples -----------------------------------------------------------------
+@dataclass
+class Config:
+    kind: str = "g"
+    dim: int = 512
+    layers: int = 8
+    heads: int = 8
+    ff: int = 2048
+    cond_layers: int = 2
+    dropout: float = 0.0              # the examples are noisy already: wrong bits, a new writing every time
+    batch: int = 256
+    lr: float = 3e-4
+    weight_decay: float = 0.01
+    warmup: float = 0.03
+    ema: float = 0.999
+    uncond: float = -1.0              # the share of examples without bits; -1: 0.1 for F (its guidance), 0 for G
+    clean: float = 0.1
+    random_smiles: float = -1.0       # the share of examples written from a random atom; -1: 0.9 for G, 0 for F
+    np_weight: float = 3.0
+    vocab: int = 0
+
+
+def make_stream(table: Table, noise: dict, cfg: Config, seed: int):
+    import torch
+
+    w = np.where((table.src != 2) | (table.np > 0), cfg.np_weight, 1.0)
+    w[table.held] = 0.0
+    cum = np.cumsum(w)
+    vocab, line = table.vocab, table.canvas
+
+    class Stream(torch.utils.data.IterableDataset):
+        def sample(self, i: int, rng, gen):
+            from rdkit import Chem
+
+            canon = table.smiles(i)
+            mol = Chem.MolFromSmiles(canon)
+            if mol is None:
+                return None
+            ids = None
+            if rng.random() < cfg.random_smiles:
+                try:
+                    ids = vocab.encode(Chem.MolToSmiles(mol, canonical=False, doRandom=True))
+                except Exception:  # noqa: BLE001
+                    ids = None
+            if ids is None or len(ids) > MAX_LEN - 2:
+                ids = vocab.encode(canon)
+            if ids is None or len(ids) > MAX_LEN - 2:
+                return None
+            on = np.flatnonzero(gen.GetFingerprintAsNumPy(mol))
+            r = rng.random()
+            if r < cfg.uncond:
+                cond = (np.zeros(0, np.int64), np.zeros(0, np.int64))
+            elif r < cfg.uncond + cfg.clean:
+                cond = condition_from_bits(rng.permutation(on))
+            else:
+                cond = corrupt(on, noise, rng)
+            mass = float(table.mass[i]) * (1.0 + 3e-6 * float(rng.standard_normal()))
+            return {"ids": ids, "cond": cond, "mass": mass, "len": max(len(ids), canvas_length(mass, line)) if cfg.kind == "f" else len(ids)}
+
+        def __iter__(self):
+            from rdkit import RDLogger
+
+            RDLogger.DisableLog("rdApp.*")
+            info = torch.utils.data.get_worker_info()
+            rng = np.random.default_rng([seed, info.id if info else 0])
+            gen = zfp._generator()
+            while True:
+                got = []
+                while len(got) < cfg.batch * 16:
+                    i = min(int(np.searchsorted(cum, rng.random() * cum[-1], side="right")), len(cum) - 1)
+                    s = self.sample(i, rng, gen)
+                    if s is not None:
+                        got.append(s)
+                got.sort(key=lambda s: s["len"])
+                batches = [got[j : j + cfg.batch] for j in range(0, len(got), cfg.batch)]
+                for j in rng.permutation(len(batches)):
+                    yield collate(batches[j], cfg.kind)
+
+    return Stream()
+
+
+def collate(samples: list, kind: str) -> dict:
+    import torch
+
+    c = pack_conditions([s["cond"] for s in samples], [s["mass"] for s in samples])
+    if kind == "g":
+        width = max(len(s["ids"]) for s in samples) + 2
+        x = np.full((len(samples), width), PAD, np.int64)
+        for i, s in enumerate(samples):
+            x[i, 0] = BOS
+            x[i, 1 : 1 + len(s["ids"])] = s["ids"]
+            x[i, 1 + len(s["ids"])] = EOS
+    else:
+        width = min(MAX_LEN, max(s["len"] for s in samples))
+        x = np.full((len(samples), width), PAD, np.int64)
+        for i, s in enumerate(samples):
+            x[i, : len(s["ids"])] = s["ids"][:width]
+    c["x"] = x
+    return {k: torch.from_numpy(v) for k, v in c.items()}
+
+
+# ---- the two networks --------------------------------------------------------------------------------
+def build_model(cfg: Config):
+    import torch
+    import torch.nn.functional as F
+    from torch import nn
+
+    d, causal = cfg.dim, cfg.kind == "g"
+    mass_freq = 2 * math.pi / torch.logspace(math.log10(0.02), math.log10(2000.0), NFREQ)
+    time_freq = 2 * math.pi * torch.arange(1, NFREQ + 1, dtype=torch.float32) / 4.0
+
+    class Attention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q, self.k, self.v, self.o = nn.Linear(d, d), nn.Linear(d, d), nn.Linear(d, d), nn.Linear(d, d)
+
+        def split(self, x):
+            b, n, _ = x.shape
+            return x.view(b, n, cfg.heads, d // cfg.heads).transpose(1, 2)
+
+        def forward(self, x, mem=None, mask=None, causal=False, cache=None):
+            q = self.split(self.q(x))
+            if mem is None:
+                k, v = self.split(self.k(x)), self.split(self.v(x))
+                if cache is not None:                          # one new symbol: the earlier ones are in the cache
+                    if "k" in cache:
+                        k, v = torch.cat([cache["k"], k], 2), torch.cat([cache["v"], v], 2)
+                    cache["k"], cache["v"] = k, v
+                    causal = False
+            elif cache is not None and "k" in cache:
+                k, v = cache["k"], cache["v"]
+            else:
+                k, v = self.split(self.k(mem)), self.split(self.v(mem))
+                if cache is not None:
+                    cache["k"], cache["v"] = k, v
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal and mask is None)
+            return self.o(y.transpose(1, 2).reshape(x.shape))
+
+    class Block(nn.Module):
+        def __init__(self, cross: bool):
+            super().__init__()
+            self.n1, self.sa = nn.LayerNorm(d), Attention()
+            self.cross = cross
+            if cross:
+                self.n2, self.ca = nn.LayerNorm(d), Attention()
+            self.n3 = nn.LayerNorm(d)
+            self.ff = nn.Sequential(nn.Linear(d, cfg.ff), nn.GELU(), nn.Linear(cfg.ff, d))
+            self.drop = nn.Dropout(cfg.dropout)
+
+        def forward(self, x, mem=None, mem_mask=None, self_mask=None, causal=False, cache=None):
+            sa = None if cache is None else cache.setdefault("sa", {})
+            x = x + self.drop(self.sa(self.n1(x), mask=self_mask, causal=causal, cache=sa))
+            if self.cross:
+                ca = None if cache is None else cache.setdefault("ca", {})
+                x = x + self.drop(self.ca(self.n2(x), mem=mem, mask=mem_mask, cache=ca))
+            return x + self.drop(self.ff(self.n3(x)))
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.causal = causal
+            self.tok = nn.Embedding(cfg.vocab, d)
+            self.pos = nn.Embedding(MAX_LEN + 2, d)
+            self.bit = nn.Embedding(zfp.NBITS + 1, d, padding_idx=zfp.NBITS)
+            self.bucket = nn.Embedding(NBUCKET, d)
+            self.mass = nn.Sequential(nn.Linear(2 * NFREQ, d), nn.GELU(), nn.Linear(d, d))
+            self.cond = nn.ModuleList(Block(False) for _ in range(cfg.cond_layers))
+            self.cond_norm = nn.LayerNorm(d)
+            self.time = None if causal else nn.Sequential(nn.Linear(2 * NFREQ, d), nn.GELU(), nn.Linear(d, d))
+            self.blocks = nn.ModuleList(Block(True) for _ in range(cfg.layers))
+            self.norm = nn.LayerNorm(d)
+            self.head = nn.Linear(d, cfg.vocab)
+            self.register_buffer("mass_freq", mass_freq, persistent=False)
+            self.register_buffer("time_freq", time_freq, persistent=False)
+
+        def memory(self, bits, buckets, mass):
+            """What the condition says: (memory [B, 1 + K, d], who may be read [B, 1, 1, 1 + K])."""
+            a = mass.double().unsqueeze(-1) * self.mass_freq.double()      # 0.02 Da at 1,000 Da: more than a float holds
+            m = self.mass(torch.cat([a.sin(), a.cos()], -1).to(self.tok.weight.dtype)).unsqueeze(1)
+            x = torch.cat([m, self.bit(bits) + self.bucket(buckets)], 1)
+            there = torch.cat([torch.ones_like(bits[:, :1], dtype=torch.bool), bits != zfp.NBITS], 1)[:, None, None, :]
+            for block in self.cond:
+                x = block(x, self_mask=there)
+            return self.cond_norm(x), there
+
+        def forward(self, x, mem, mem_mask, t=None, cache=None, offset: int = 0):
+            pos = torch.arange(offset, offset + x.shape[1], device=x.device)
+            h = self.tok(x) + self.pos(pos)
+            if self.time is not None:
+                a = t.float().unsqueeze(-1) * self.time_freq
+                h = h + self.time(torch.cat([a.sin(), a.cos()], -1).to(h.dtype)).unsqueeze(1)
+            for i, block in enumerate(self.blocks):
+                h = block(h, mem, mem_mask, causal=self.causal, cache=None if cache is None else cache[i])
+            return self.head(self.norm(h))
+
+    return Net()
+
+
+def loss_of(model, b: dict, cfg: Config):
+    """The training loss of one batch (tensors on the model's device)."""
+    import torch
+    import torch.nn.functional as F
+
+    mem, mask = model.memory(b["bits"], b["buckets"], b["mass"])
+    x = b["x"]
+    if cfg.kind == "g":
+        logits = model(x[:, :-1], mem, mask)
+        return F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), x[:, 1:].reshape(-1), ignore_index=PAD)
+    t = torch.rand(x.shape[0], device=x.device) * (1 - 1e-3)
+    keep = torch.rand(x.shape, device=x.device) < t[:, None]
+    xt = torch.where(keep, x, torch.randint_like(x, cfg.vocab))
+    logits = model(xt, mem, mask, t=t)
+    return F.cross_entropy(logits.float().reshape(-1, logits.shape[-1]), x.reshape(-1))
+
+
+# ---- writing structures ------------------------------------------------------------------------------
+def _autocast(dev):
+    import torch
+
+    return torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda")
+
+
+def beam_search(model, cond: dict, width: int = 256, max_len: int = MAX_LEN) -> list[tuple[list, float]]:
+    """G's most probable writings for one condition (tensors of batch 1): [(symbols, log-probability)], best first."""
+    import torch
+
+    dev = cond["bits"].device
+    with torch.no_grad(), _autocast(dev):
+        mem, mask = model.memory(cond["bits"], cond["buckets"], cond["mass"])
+        cache = [{} for _ in model.blocks]
+        seqs = torch.full((1, 1), BOS, dtype=torch.long, device=dev)
+        scores = torch.zeros(1, device=dev)
+        done: list = []
+        floor = -math.inf
+        for step in range(max_len + 1):
+            n = seqs.shape[0]
+            logits = model(seqs[:, -1:], mem.expand(n, -1, -1), mask.expand(n, -1, -1, -1), cache=cache, offset=step)[:, -1]
+            logp = torch.log_softmax(logits.float(), -1)
+            logp[:, PAD] = -math.inf
+            logp[:, BOS] = -math.inf
+            if step == max_len:
+                logp[:, :] = -math.inf                              # out of room: nothing more may be written
+            cand = (scores[:, None] + logp).flatten()
+            top = cand.topk(min(width, cand.numel()))
+            ok = torch.isfinite(top.values)
+            src, tok, val = (top.indices // logp.shape[1])[ok], (top.indices % logp.shape[1])[ok], top.values[ok]
+            ended = tok == EOS
+            for i in ended.nonzero().flatten().tolist():
+                done.append((seqs[src[i], 1:].tolist(), float(val[i])))
+            if len(done) >= width:
+                done.sort(key=lambda d: -d[1])
+                done = done[:width]
+                floor = done[-1][1]
+            alive = ~ended
+            if not bool(alive.any()):
+                break
+            src, tok, scores = src[alive], tok[alive], val[alive]
+            if float(scores.max()) < floor:                         # no writing still open can enter the list
+                break
+            seqs = torch.cat([seqs[src], tok[:, None]], 1)
+            for layer in cache:
+                for part in layer.values():
+                    part["k"], part["v"] = part["k"].index_select(0, src), part["v"].index_select(0, src)
+        done.sort(key=lambda d: -d[1])
+        return done[:width]
+
+
+def flow_sample(model, cond: dict, length: int, n: int = 100, steps: int = 64, guidance: float = 1.5, temperature: float = 1.0,
+                generator=None) -> list[list]:
+    """F's samples for one condition (tensors of batch 1): n sequences of `length` symbols."""
+    import torch
+
+    dev = cond["bits"].device
+    vocab = model.head.out_features
+    with torch.no_grad(), _autocast(dev):
+        mem, mask = model.memory(cond["bits"], cond["buckets"], cond["mass"])
+        mem, mask = mem.expand(n, -1, -1), mask.expand(n, -1, -1, -1)
+        if guidance != 1.0:
+            none = torch.full_like(cond["bits"][:, :1], zfp.NBITS)
+            mem0, mask0 = model.memory(none, torch.zeros_like(none), cond["mass"])
+            mem0, mask0 = mem0.expand(n, -1, -1), mask0.expand(n, -1, -1, -1)
+        x = torch.randint(0, vocab, (n, length), device=dev, generator=generator)
+        h = 1.0 / steps
+        for s in range(steps):
+            t = torch.full((n,), s * h, device=dev)
+            logits = model(x, mem, mask, t=t).float()
+            if guidance != 1.0:
+                base = model(x, mem0, mask0, t=t).float()
+                logits = base + guidance * (logits - base)
+            if s == steps - 1:
+                x = logits.argmax(-1)
+                break
+            p = torch.softmax(logits / temperature, -1)
+            new = torch.multinomial(p.view(-1, vocab), 1, generator=generator).view(n, length)
+            jump = torch.rand((n, length), device=dev, generator=generator) < h / (1.0 - s * h)
+            x = torch.where(jump, new, x)
+    return x.tolist()
+
+
+def finish(writings: list, mass: float, ppm: float = PPM, keep: int = KEEP) -> tuple[pd.DataFrame, dict]:
+    """The structures among the writings [(SMILES, log-probability or None)]: readable, of the query's mass, one row
+    each, best first. A structure's score is the log of its writings' summed probability (G) or of how many samples
+    wrote it (F)."""
+    from rdkit import RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    tol = ppm * 1e-6 * mass
+    score: dict = {}
+    valid = right = 0
+    for text, lp in writings:
+        c = clean(text, 0.0, 1e9) if text else None
+        if c is None:
+            continue
+        valid += 1
+        if abs(c[2] - mass) > tol:
+            continue
+        right += 1
+        p = math.exp(lp) if lp is not None else 1.0
+        score[c[1]] = score.get(c[1], 0.0) + p
+    rows = sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:keep]
+    df = pd.DataFrame({"smiles": [r[0] for r in rows], "score": [math.log(max(r[1], 1e-300)) for r in rows]})
+    n = max(len(writings), 1)
+    return df, {"writings": len(writings), "valid": valid / n, "right_mass": right / n, "structures": len(score)}
+
+
+def generate(model, vocab: Vocab, kind: str, cond: tuple, mass: float, line, dev, width: int = 256, samples: int = 100,
+             steps: int = 64, guidance: float = 1.5, generator=None) -> tuple[pd.DataFrame, dict]:
+    """The structures one generator writes for one query."""
+    import torch
+
+    c = {k: torch.from_numpy(v).to(dev) for k, v in pack_conditions([cond], [mass]).items()}
+    if kind == "g":
+        writings = [(vocab.decode(ids), lp) for ids, lp in beam_search(model, c, width)]
+    else:
+        writings = [(vocab.decode(ids), None) for ids in flow_sample(model, c, canvas_length(mass, line), samples, steps, guidance,
+                                                                    generator=generator)]
+    return finish(writings, mass)
+
+
+# ---- checkpoints -------------------------------------------------------------------------------------
+def save(path: Path, model, cfg: Config, table: Table, noise: dict, extra: dict) -> None:
+    import torch
+
+    tmp = path.with_suffix(".tmp")
+    torch.save({"model": model.state_dict(), "cfg": asdict(cfg), "tokens": table.vocab.tokens[len(SPECIAL):], "canvas": table.canvas,
+                "noise": {k: (v if isinstance(v, int) else np.asarray(v)) for k, v in noise.items()}, **extra}, tmp)
+    tmp.replace(path)
+
+
+def load(path, dev=None):
+    """(model, vocabulary, config, the whole checkpoint) of a trained generator."""
+    import torch
+
+    dev = dev or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    state = torch.load(path, map_location=dev, weights_only=False)
+    cfg = Config(**state["cfg"])
+    model = build_model(cfg).to(dev)
+    model.load_state_dict(state["model"])
+    model.eval()
+    return model, Vocab(state["tokens"]), cfg, state
+
+
+# ---- the margin test ---------------------------------------------------------------------------------
+def _place(args) -> int:
+    """The place (from 1) of the first structure that is the answer, 0 when none is. An answer is a structure with the
+    metric's key of one of the molecule's asked structures; a structure with the InChIKey block of one of those has that
+    key (the block ignores stereo and labels), which spares it the tautomer canonicalisation."""
+    smiles, answers, file_keys = args
+    from rdkit import Chem, RDLogger
+
+    from casmi26.metric import metric_key
+
+    RDLogger.DisableLog("rdApp.*")
+    for i, s in enumerate(smiles):
+        try:
+            mol = Chem.MolFromSmiles(s)
+            key = Chem.MolToInchiKey(mol)[:14] if mol is not None else None
+        except Exception:  # noqa: BLE001
+            key = None
+        if key and key in file_keys:
+            return i + 1
+        if metric_key(s) in answers:
+            return i + 1
+    return 0
+
+
+def _summary(places: np.ndarray) -> dict:
+    n = max(len(places), 1)
+    hit = places > 0
+    out = {f"in{k}": float((hit & (places <= k)).sum() / n) for k in (1, 10, 25, 100)}
+    out["mrr25"] = float(np.where(hit & (places <= 25), 1.0 / np.maximum(places, 1), 0.0).sum() / n)
+    out["n"] = int(len(places))
+    return out
+
+
+def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n_role: int = 300, n_true: int = 150,
+                width: int = 256, samples: int = 100, steps: int = 64, guidance: float = 1.5, procs: int = 8, seed: int = 0,
+                dev=None, name: str = "") -> dict:
+    import torch
+
+    from casmi26.zero import bench
+
+    dev = dev or next(model.parameters()).device
+    start = time.time()
+    panel = bench.load_panel(folds)
+    s = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "inchikey14", "metric_key"])
+    s = s[s["mol"].isin(set(panel.frame["mol"]))]
+    by_mol = {m: g for m, g in s.groupby("mol")}
+    fast = []
+    for m, ans in zip(panel.frame["mol"], panel.answers):
+        g = by_mol.get(m)
+        fast.append(frozenset(g.loc[g["metric_key"].isin(ans), "inchikey14"].dropna().astype(str)) if g is not None else frozenset())
+    z = np.load(pred, allow_pickle=False)
+    row = {str(m): j for j, m in enumerate(z["mol"])}
+    rng = np.random.default_rng(seed)
+    chosen = []
+    for role in ("gold", "silver", "bronze"):
+        idx = np.array([i for i, (m, r) in enumerate(zip(panel.frame["mol"], panel.frame["role"])) if r == role and str(m) in row], int)
+        if role != "gold" and len(idx) > n_role:
+            idx = np.sort(rng.choice(idx, n_role, replace=False))
+        chosen += idx.tolist()
+    true_set = set(np.array(chosen)[np.sort(rng.choice(len(chosen), min(n_true, len(chosen)), replace=False))].tolist()) if chosen else set()
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    model.eval()
+    rows, tasks, stats = [], [], []
+    for count, i in enumerate(chosen):
+        mol = panel.frame["mol"].iloc[i]
+        j = row[str(mol)]
+        runs = [("encoder", condition_from_logits(z["z"][j].astype(np.float32)), float(z["mass"][j]))]
+        if i in true_set and bool(panel.frame["readable"].iloc[i]):
+            runs.append(("true", condition_from_bits(np.flatnonzero(zfp.unpack(panel.fp[i]))), float(panel.frame["mass"].iloc[i])))
+        for which, cond, mass in runs:
+            df, st = generate(model, vocab, cfg.kind, cond, mass, line, dev, width, samples, steps, guidance, gen)
+            tasks.append((df["smiles"].tolist(), panel.answers[i], fast[i]))
+            stats.append({"i": i, "bits": which, **st})
+            if which == "encoder":
+                rows.append(df.assign(mol=str(mol), place=np.arange(1, len(df) + 1)))
+        if count and count % 100 == 0:
+            log(f"margin test: {count:,} of {len(chosen):,} molecules, {(time.time() - start) / 60:.1f} minutes")
+    if procs > 1 and len(tasks) > 8:
+        from multiprocessing import get_context
+
+        with get_context("spawn").Pool(procs) as pool:
+            places = pool.map(_place, tasks, chunksize=4)
+    else:
+        places = [_place(t) for t in tasks]
+    st = pd.DataFrame(stats)
+    st["place"] = places
+    st["role"] = panel.frame["role"].to_numpy()[st["i"].to_numpy()] if len(st) else []
+    res = {"name": name, "kind": cfg.kind, "molecules": len(chosen), "minutes": round((time.time() - start) / 60, 1), "groups": {}}
+    for which in ("encoder", "true"):
+        g = st[st["bits"] == which] if len(st) else st
+        for role in ("gold", "silver", "bronze", "all"):
+            r = g if role == "all" else g[g["role"] == role]
+            if len(r):
+                res["groups"][f"{which}/{role}"] = {**_summary(r["place"].to_numpy()), "valid": float(r["valid"].mean()),
+                                                    "right_mass": float(r["right_mass"].mean()), "structures": float(r["structures"].median())}
+    if out is not None and rows:
+        pd.concat(rows, ignore_index=True)[["mol", "place", "smiles", "score"]].to_parquet(Path(out) / "panel_gen.parquet", index=False)
+        (Path(out) / "margin.json").write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
+def margin_report(res: dict) -> list[str]:
+    label = f"{res['name'] or res['kind']} ({'one symbol at a time' if res['kind'] == 'g' else 'flow matching'})"
+    lines = []
+    for key, g in res["groups"].items():
+        which, role = key.split("/")
+        bits = "the encoder's bits" if which == "encoder" else "the true bits (the ceiling)"
+        lines.append(f"ZGEN {label} | {bits} | {role} ({g['n']:,}): the answer first {g['in1']:.1%}, in 10 {g['in10']:.1%}, in 25 "
+                     f"{g['in25']:.1%}, in 100 {g['in100']:.1%} | MRR@25 {g['mrr25']:.4f} | writings readable {g['valid']:.0%}, of the "
+                     f"query's mass {g['right_mass']:.0%}; structures per molecule {g['structures']:.0f} (median)")
+    enc = res["groups"].get("encoder/all")
+    if enc:
+        verdict = "passes" if enc["in100"] >= 0.05 else "does NOT pass"
+        lines.append(f"ZGEN {label} | test 1 {verdict}: with the encoder's bits the answer is among the first 100 for {enc['in100']:.1%} of "
+                     f"{enc['n']:,} panel molecules (the bar is 5%); {res['minutes']:.0f} minutes")
+    return lines
+
+
+# ---- training ----------------------------------------------------------------------------------------
+def noise_from(pred, folds) -> dict:
+    """The noise tables from the encoder's out-of-fold predictions on the panel, gold left out."""
+    from casmi26.zero import bench
+
+    panel = bench.load_panel(folds)
+    z = np.load(pred, allow_pickle=False)
+    row = {str(m): j for j, m in enumerate(z["mol"])}
+    use = [(i, row[str(m)]) for i, (m, r, ok) in enumerate(zip(panel.frame["mol"], panel.frame["role"], panel.frame["readable"]))
+           if r != "gold" and ok and str(m) in row]
+    if len(use) < 50:
+        log(f"only {len(use)} panel molecules with predictions: the default noise")
+        return default_noise()
+    truth = zfp.unpack(panel.fp[[i for i, _ in use]]) > 0.5
+    prob = 1.0 / (1.0 + np.exp(-z["z"][[j for _, j in use]].astype(np.float32)))
+    return fit_noise(truth, prob)
+
+
+def noise_report(noise: dict) -> str:
+    if not noise.get("n"):
+        return "ZGEN noise: the default tables (no predictions of the encoder were given)"
+    on, off = noise["on"], noise["off"]
+    shown = 1.0 - on[..., 0].mean(1)
+    sure = on[..., 7:].sum(-1).mean(1)
+    false = off[..., 1:].sum(-1).mean(1) * zfp.NBITS
+    return ("ZGEN noise: from the encoder on " + f"{noise['n']:,} panel molecules, best quarter to worst: a true bit is shown "
+            + " / ".join(f"{x:.0%}" for x in shown) + ", given 0.7 or more " + " / ".join(f"{x:.0%}" for x in sure)
+            + "; false bits shown per molecule " + " / ".join(f"{x:.0f}" for x in false))
+
+
+def held_check(model, table: Table, cfg: Config, dev, n: int = 48, seed: int = 0) -> dict:
+    """With their true bits, how many held structures the generator writes back (first place / anywhere)."""
+    from rdkit import Chem, RDLogger
+
+    import torch
+
+    RDLogger.DisableLog("rdApp.*")
+    idx = np.flatnonzero(table.held)
+    idx = idx[np.random.default_rng(seed).permutation(len(idx))[:n]]
+    gen = zfp._generator()
+    g = torch.Generator(device=dev).manual_seed(seed)
+    first = anywhere = 0
+    valid = []
+    for i in idx:
+        canon = table.smiles(int(i))
+        mol = Chem.MolFromSmiles(canon)
+        cond = condition_from_bits(np.flatnonzero(gen.GetFingerprintAsNumPy(mol)))
+        df, st = generate(model, table.vocab, cfg.kind, cond, float(table.mass[i]), table.canvas, dev, width=16, samples=24, steps=32,
+                          generator=g)
+        valid.append(st["valid"])
+        got = df["smiles"].tolist()
+        first += bool(got) and got[0] == canon
+        anywhere += canon in got
+    n = max(len(idx), 1)
+    return {"n": int(len(idx)), "first": first / n, "anywhere": anywhere / n, "valid": float(np.mean(valid)) if valid else 0.0}
+
+
+def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pred=None, folds=None, workers: int = 8, seed: int = 0,
+          device: str | None = None, check_minutes: float = 90.0, overrides: dict | None = None, test: dict | None = None,
+          name: str = "") -> dict:
+    import torch
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    torch.manual_seed(seed)
+    table = Table(data)
+    cfg = Config(kind=kind, vocab=len(table.vocab), **(overrides or {}))
+    if cfg.random_smiles < 0:      # F writes every position at once: one writing per structure, or it would mix several
+        cfg.random_smiles = 0.9 if kind == "g" else 0.0
+    if cfg.uncond < 0:
+        cfg.uncond = 0.0 if kind == "g" else 0.1
+    noise = noise_from(pred, folds) if pred and folds and Path(pred).exists() else default_noise()
+    print(noise_report(noise), flush=True)
+    model = build_model(cfg).to(dev)
+    ema = copylib.deepcopy(model).eval()
+    for p in ema.parameters():
+        p.requires_grad_(False)
+    params = sum(p.numel() for p in model.parameters())
+    log(f"{name or kind}: {'one symbol at a time' if kind == 'g' else 'flow matching'}, {params / 1e6:.1f} million parameters, "
+        f"{len(table):,} structures, {len(table.vocab)} symbols, {minutes:.0f} minutes on {dev}")
+    decay = [p for n_, p in model.named_parameters() if p.ndim >= 2]
+    rest = [p for n_, p in model.named_parameters() if p.ndim < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}, {"params": rest, "weight_decay": 0.0}], lr=cfg.lr,
+                            betas=(0.9, 0.98))
+    stream = make_stream(table, noise, cfg, seed)
+    loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
+                                         persistent_workers=False)
+    amp = dev.type == "cuda"
+    budget = minutes * 60.0
+    t0 = last = time.time()
+    next_check = check_minutes * 60.0
+    step, seen, agg, since = 0, 0, 0.0, 0
+    curve = []
+    model.train()
+    batches = iter(loader)
+    while True:
+        elapsed = time.time() - t0
+        frac = step / steps if steps else elapsed / max(budget, 1e-9)
+        if frac >= 1.0:
+            break
+        lr = cfg.lr * (frac / cfg.warmup if frac < cfg.warmup else 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * (frac - cfg.warmup) / (1 - cfg.warmup))))
+        for group in opt.param_groups:
+            group["lr"] = lr
+        b = {k: v.to(dev, non_blocking=True) for k, v in next(batches).items()}
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            loss = loss_of(model, b, cfg)
+        if not torch.isfinite(loss):
+            log(f"step {step:,}: the loss is not a number, the batch is skipped")
+            opt.zero_grad(set_to_none=True)
+            continue
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        with torch.no_grad():
+            k = min(cfg.ema, (1 + step) / (10 + step))
+            for pe, pm in zip(ema.parameters(), model.parameters()):
+                pe.lerp_(pm, 1 - k)
+        step += 1
+        seen += b["x"].shape[0]
+        agg += float(loss.detach())
+        since += 1
+        now = time.time()
+        if now - last >= 120 or step == 1:
+            log(f"step {step:,} | loss {agg / since:.4f} | {seen / max(now - t0, 1e-9):,.0f} structures/s | lr {lr:.2e} | "
+                f"{(now - t0) / 60:.0f} of {minutes:.0f} minutes")
+            curve.append({"step": step, "minutes": round((now - t0) / 60, 1), "loss": round(agg / since, 4)})
+            agg, since, last = 0.0, 0, now
+        if now - t0 >= next_check:
+            next_check += check_minutes * 60.0
+            c = held_check(ema, table, cfg, dev, seed=seed)
+            if curve:
+                curve[-1].update({"held_first": c["first"], "held_anywhere": c["anywhere"]})
+            log(f"step {step:,} | held structures, true bits ({c['n']}): written first {c['first']:.0%}, written at all {c['anywhere']:.0%}, "
+                f"writings readable {c['valid']:.0%}")
+            save(out / "gen.pt", ema, cfg, table, noise, {"step": step, "name": name})
+            model.train()
+    stop = getattr(batches, "_shutdown_workers", None)          # the stream is endless: its workers are told to stop
+    if stop:
+        stop()
+    del batches, loader
+    check = held_check(ema, table, cfg, dev, seed=seed)
+    save(out / "gen.pt", ema, cfg, table, noise, {"step": step, "name": name})
+    res = {"name": name, "kind": kind, "steps": step, "structures_seen": seen, "minutes": round((time.time() - t0) / 60, 1), "parameters": params,
+           "per_second": round(seen / max(time.time() - t0, 1e-9)), "held": check, "curve": curve, "cfg": asdict(cfg), "noise_n": noise.get("n", 0)}
+    label = f"{name or kind} ({'one symbol at a time' if kind == 'g' else 'flow matching'})"
+    print(f"ZGEN {label}: {step:,} steps, {seen / 1e6:.1f} million examples ({seen / max(len(table), 1):.1f} passes) in {res['minutes']:.0f} "
+          f"minutes, {res['per_second']:,} structures/s, {params / 1e6:.1f} million parameters", flush=True)
+    print(f"ZGEN {label} | held structures with their true bits ({check['n']}): written first {check['first']:.0%}, written at all "
+          f"{check['anywhere']:.0%}, writings readable {check['valid']:.0%}", flush=True)
+    (out / "gen.json").write_text(json.dumps(res, indent=1) + "\n")     # the model is whole: the margin test can be run again alone
+    if pred and folds and Path(pred).exists():
+        m = margin_test(ema, table.vocab, cfg, table.canvas, pred, folds, out=out, seed=seed, dev=dev, name=name, **(test or {}))
+        res["margin"] = m
+        for line in margin_report(m):
+            print(line, flush=True)
+        (out / "gen.json").write_text(json.dumps(res, indent=1) + "\n")
+    log(f"done: {out}")
+    return res
+
+
+def cli(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("data")
+    d.add_argument("--folds", required=True)
+    d.add_argument("--out", required=True)
+    d.add_argument("--pubchem", default=None)
+    d.add_argument("--coconut", default=None)
+    d.add_argument("--pubchem-n", type=int, default=10_000_000)
+    d.add_argument("--procs", type=int, default=8)
+    d.add_argument("--seed", type=int, default=0)
+    d.add_argument("--np", type=int, default=1, help="0: no NP-likeness (faster; every PubChem structure is drawn alike)")
+    d.add_argument("--min-count", type=int, default=20)
+    t = sub.add_parser("train")
+    t.add_argument("--data", required=True)
+    t.add_argument("--out", required=True)
+    t.add_argument("--kind", choices=("g", "f"), required=True)
+    t.add_argument("--name", default="")
+    t.add_argument("--minutes", type=float, default=765.0)
+    t.add_argument("--steps", type=int, default=0, help="stop after this many steps instead of the minutes (tests)")
+    t.add_argument("--pred", default=None, help="the encoder's panel_pred_fold.npz: the noise tables and the margin test")
+    t.add_argument("--folds", default=None)
+    t.add_argument("--workers", type=int, default=8)
+    t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--device", default=None)
+    t.add_argument("--check-minutes", type=float, default=90.0)
+    for name, kind in (("dim", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float), ("np-weight", float)):
+        t.add_argument(f"--{name}", type=kind, default=None)
+    m = sub.add_parser("margin")
+    m.add_argument("--ckpt", required=True)
+    m.add_argument("--pred", required=True)
+    m.add_argument("--folds", required=True)
+    m.add_argument("--out", default=None)
+    m.add_argument("--device", default=None)
+    for p in (t, m):
+        p.add_argument("--test-n", type=int, default=None, help="silver and bronze molecules of the margin test (gold: all)")
+        p.add_argument("--test-true", type=int, default=None)
+        p.add_argument("--width", type=int, default=None)
+        p.add_argument("--samples", type=int, default=None)
+        p.add_argument("--flow-steps", type=int, default=None)
+        p.add_argument("--guidance", type=float, default=None)
+        p.add_argument("--procs", type=int, default=None)
+    a = ap.parse_args(argv)
+    if a.cmd == "data":
+        build_data(a.folds, a.out, a.pubchem, a.coconut, a.pubchem_n, a.procs, a.seed, bool(a.np), a.min_count)
+        return
+    test = {k: v for k, v in (("n_role", a.test_n), ("n_true", a.test_true), ("width", a.width), ("samples", a.samples),
+                              ("steps", a.flow_steps), ("guidance", a.guidance), ("procs", a.procs)) if v is not None}
+    if a.cmd == "train":
+        over = {k: v for k, v in (("dim", a.dim), ("layers", a.layers), ("heads", a.heads), ("ff", a.ff), ("batch", a.batch), ("lr", a.lr),
+                                  ("np_weight", a.np_weight)) if v is not None}
+        train(a.data, a.out, a.kind, a.minutes, a.steps, a.pred, a.folds, a.workers, a.seed, a.device, a.check_minutes, over, test, a.name)
+        return
+    import torch
+
+    dev = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    model, vocab, cfg, state = load(a.ckpt, dev)
+    res = margin_test(model, vocab, cfg, state["canvas"], a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), **test)
+    for line in margin_report(res):
+        print(line, flush=True)
+
+
+if __name__ == "__main__":
+    cli()
