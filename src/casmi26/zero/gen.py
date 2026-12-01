@@ -836,7 +836,7 @@ def _summary(places: np.ndarray) -> dict:
 
 def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n_role: int = 300, n_true: int = 150,
                 width: int = 256, samples: int = 100, steps: int = 64, guidance: float = 1.5, procs: int = 8, seed: int = 0,
-                dev=None, name: str = "", n_gold: int = 0) -> dict:
+                dev=None, name: str = "", n_gold: int = 0, fold: int | None = None) -> dict:
     import torch
 
     from casmi26.zero import bench
@@ -856,7 +856,8 @@ def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n
     rng = np.random.default_rng(seed)
     chosen = []
     for role in ("gold", "silver", "bronze"):
-        idx = np.array([i for i, (m, r) in enumerate(zip(panel.frame["mol"], panel.frame["role"])) if r == role and str(m) in row], int)
+        idx = np.array([i for i, (m, r, f) in enumerate(zip(panel.frame["mol"], panel.frame["role"], panel.frame["fold"]))
+                        if r == role and str(m) in row and (fold is None or int(f) == fold)], int)
         cap = n_role if role != "gold" else n_gold                  # gold: all of it, unless a rehearsal asks for a few
         if cap and len(idx) > cap:
             idx = np.sort(rng.choice(idx, cap, replace=False))
@@ -1054,6 +1055,181 @@ def probe_report(res: dict) -> list[str]:
         out.append(f"{label} | written for {wr['encoder']['n']} gold molecules (the query's mass for all): true bits: {cell2('true')} | simulated bits: "
                    f"{cell2('sim')} | the encoder's bits: {cell2('encoder')}")
     out.append(f"{label} | {res['minutes']:.0f} minutes")
+    return out
+
+
+# ---- tuning on the encoder's own bits ------------------------------------------------------------------
+def _panel_items(panel, z, vocab: Vocab, keep) -> list:
+    """The panel molecules `keep` picks, each with the encoder's logits for it, the query's mass and its writing."""
+    row = {str(m): j for j, m in enumerate(z["mol"])}
+    items = []
+    for i, (m, ok) in enumerate(zip(panel.frame["mol"], panel.frame["readable"])):
+        if not ok or str(m) not in row or not keep(i):
+            continue
+        c = clean(panel.frame["smiles"].iloc[i], 0.0, 1e9)
+        ids = vocab.encode(c[1]) if c else None
+        if ids is None or len(ids) > MAX_LEN - 2:
+            continue
+        j = row[str(m)]
+        mass = float(z["mass"][j]) if np.isfinite(z["mass"][j]) else float(panel.frame["mass"].iloc[i])
+        items.append({"i": i, "smiles": c[1], "ids": ids, "z": z["z"][j].astype(np.float32), "mass": mass})
+    return items
+
+
+def _answer_loss(model, items: list, cfg: Config, dev, batch: int = 64) -> float:
+    """G's loss per symbol on the right answers of `items`, with the encoder's bits (the median over the molecules)."""
+    import torch
+    import torch.nn.functional as F
+
+    if cfg.kind != "g" or not items:
+        return float("nan")
+    out = []
+    model.eval()
+    for a in range(0, len(items), batch):
+        part = items[a : a + batch]
+        b = collate([{"ids": it["ids"], "cond": condition_from_logits(it["z"]), "mass": it["mass"], "len": len(it["ids"])} for it in part], "g")
+        b = {k: v.to(dev) for k, v in b.items()}
+        with torch.no_grad(), _autocast(dev):
+            mem, mask = model.memory(b["bits"], b["buckets"], b["mass"])
+            logits = model(b["x"][:, :-1], mem, mask)
+        ce = F.cross_entropy(logits.float().transpose(1, 2), b["x"][:, 1:], reduction="none", ignore_index=PAD)
+        n = (b["x"][:, 1:] != PAD).sum(1).clamp(min=1)
+        out += (ce.sum(1) / n).cpu().tolist()
+    return float(np.median(out))
+
+
+def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: float = 1e-4, batch: int = 128, real: float = 0.5,
+         jitter: float = 0.3, workers: int = 8, seed: int = 0, device: str | None = None, test: dict | None = None,
+         check: int = 500) -> dict:
+    """A trained generator learns the encoder's own errors: it trains on, half and half, the panel molecules outside
+    fold `holdout` with the bits the encoder gave for them out of fold (their logits shaken a little, another
+    writing every time) and the simulated examples it knows. Then the held fold, which no panel group shares with the
+    others, says what that is worth: the same molecules written before and after, with the encoder's bits. Every
+    `check` steps the held fold's loss on the right answer is read, which shows whether more steps would still help."""
+    import torch
+    from rdkit import Chem, RDLogger
+
+    from casmi26.zero import bench
+
+    RDLogger.DisableLog("rdApp.*")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    torch.manual_seed(seed)
+    start = time.time()
+    base, vocab, cfg, state = load(ckpt, dev)
+    name = state.get("name", "") or cfg.kind
+    table = Table(data)
+    if state["tokens"] != table.vocab.tokens[len(SPECIAL):]:
+        raise SystemExit(f"ZGEN FAILED: {ckpt} was trained with other symbols than {data} has")
+    panel = bench.load_panel(folds)
+    z = np.load(pred, allow_pickle=False)
+    fold = panel.frame["fold"].to_numpy()
+    items = _panel_items(panel, z, vocab, lambda i: int(fold[i]) != holdout)
+    held = _panel_items(panel, z, vocab, lambda i: int(fold[i]) == holdout)
+    if len(items) < 50 or not held:
+        raise SystemExit(f"ZGEN FAILED: {len(items)} panel molecules to train on and {len(held)} in fold {holdout}: nothing to measure")
+    n_real = max(1, min(batch - 1, int(round(batch * real))))
+    sim_cfg = Config(**{**asdict(cfg), "batch": batch - n_real})
+    if sim_cfg.random_smiles < 0:
+        sim_cfg.random_smiles = 0.9 if cfg.kind == "g" else 0.0
+    if sim_cfg.uncond < 0:
+        sim_cfg.uncond = 0.0 if cfg.kind == "g" else 0.1
+    loader = torch.utils.data.DataLoader(make_stream(table, state["noise"], sim_cfg, seed + 7), batch_size=None, num_workers=workers,
+                                         prefetch_factor=4 if workers else None)
+    batches = iter(loader)
+    rng = np.random.default_rng(seed)
+
+    def real_batch() -> dict:
+        got = []
+        for k in rng.integers(len(items), size=n_real):
+            it = items[int(k)]
+            ids = None
+            if rng.random() < sim_cfg.random_smiles:
+                try:
+                    ids = vocab.encode(Chem.MolToSmiles(Chem.MolFromSmiles(it["smiles"]), canonical=False, doRandom=True))
+                except Exception:  # noqa: BLE001
+                    ids = None
+            if ids is None or len(ids) > MAX_LEN - 2:
+                ids = it["ids"]
+            zz = it["z"] + rng.normal(0.0, jitter, len(it["z"])).astype(np.float32) if jitter > 0 else it["z"]
+            mass = it["mass"] * (1.0 + 1e-6 * float(rng.standard_normal()))
+            got.append({"ids": ids, "cond": condition_from_logits(zz), "mass": mass,
+                        "len": max(len(ids), canvas_length(mass, table.canvas)) if cfg.kind == "f" else len(ids)})
+        return collate(got, cfg.kind)
+
+    loss_before = _answer_loss(base, held, cfg, dev)
+    model = copylib.deepcopy(base).train()
+    ema = copylib.deepcopy(base).eval()
+    for q in ema.parameters():
+        q.requires_grad_(False)
+    decay = [q for q in model.parameters() if q.ndim >= 2]
+    rest = [q for q in model.parameters() if q.ndim < 2]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}, {"params": rest, "weight_decay": 0.0}], lr=lr, betas=(0.9, 0.98))
+    amp = dev.type == "cuda"
+    log(f"{name}: tuning on {len(items):,} panel molecules with the encoder's bits, fold {holdout} held ({len(held):,}); {steps:,} steps of "
+        f"{n_real} such and {batch - n_real} simulated")
+    curve, agg, last, along = [], [0.0, 0.0, 0], time.time(), []
+    for step in range(1, steps + 1):
+        for group in opt.param_groups:
+            group["lr"] = lr * min(1.0, step / 100.0) * (0.55 + 0.45 * math.cos(math.pi * step / steps))
+        br = {k: v.to(dev) for k, v in real_batch().items()}
+        bs = {k: v.to(dev, non_blocking=True) for k, v in next(batches).items()}
+        with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
+            lr_, ls_ = loss_of(model, br, cfg), loss_of(model, bs, cfg)
+        loss = lr_ + ls_
+        if not torch.isfinite(loss):
+            opt.zero_grad(set_to_none=True)
+            continue
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        with torch.no_grad():
+            k = min(0.995, (1 + step) / (10 + step))
+            for pe, pm in zip(ema.parameters(), model.parameters()):
+                pe.lerp_(pm, 1 - k)
+        agg[0] += float(lr_.detach()); agg[1] += float(ls_.detach()); agg[2] += 1
+        if step == 1 or step == steps or time.time() - last >= 60:
+            curve.append({"step": step, "real": round(agg[0] / agg[2], 4), "simulated": round(agg[1] / agg[2], 4)})
+            log(f"step {step:,} of {steps:,} | loss with the encoder's bits {curve[-1]['real']:.4f} | simulated {curve[-1]['simulated']:.4f}")
+            agg, last = [0.0, 0.0, 0], time.time()
+        if cfg.kind == "g" and check > 0 and step % check == 0 and step < steps:
+            along.append({"step": step, "loss": round(_answer_loss(ema, held, cfg, dev), 4)})
+            log(f"step {step:,}: the held fold's loss on the right answer {along[-1]['loss']:.4f} (it was {loss_before:.4f})")
+    stop = getattr(batches, "_shutdown_workers", None)
+    if stop:
+        stop()
+    del batches, loader
+    save(out / "gen.pt", ema, cfg, table, state["noise"], {"step": int(state.get("step", 0)) + steps, "name": name, "tuned": {"holdout": holdout, "steps": steps}})
+    loss_after = _answer_loss(ema, held, cfg, dev)
+    t = {"n_role": 120, "n_true": 0, **(test or {})}
+    before = margin_test(base, vocab, cfg, state["canvas"], pred, folds, out=None, seed=seed, dev=dev, name=name, fold=holdout, **t)
+    after = margin_test(ema, vocab, cfg, state["canvas"], pred, folds, out=out, seed=seed, dev=dev, name=name, fold=holdout, **t)
+    res = {"name": name, "kind": cfg.kind, "holdout": holdout, "trained_on": len(items), "held": len(held), "steps": steps, "lr": lr,
+           "batch": batch, "real": n_real, "jitter": jitter, "curve": curve, "held_loss": {"before": loss_before, "after": loss_after, "along": along},
+           "before": before["groups"], "after": after["groups"], "minutes": round((time.time() - start) / 60, 1)}
+    (out / "tune.json").write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
+def tune_report(res: dict) -> list[str]:
+    label = f"ZGEN {res['name']} tune, fold {res['holdout']} held"
+    c = res["curve"]
+    out = [f"{label} | trained on {res['trained_on']:,} panel molecules with the encoder's own bits ({res['real']} of {res['batch']} a step, the rest "
+           f"simulated), {res['steps']:,} steps; loss with the encoder's bits {c[0]['real']:.2f} -> {c[-1]['real']:.2f}, simulated "
+           f"{c[0]['simulated']:.2f} -> {c[-1]['simulated']:.2f}; {res['minutes']:.0f} minutes"]
+    hl = res["held_loss"]
+    if hl["before"] == hl["before"]:
+        out.append(f"{label} | the held fold, never trained on ({res['held']:,} molecules): loss per symbol on the right answer with the encoder's "
+                   f"bits {hl['before']:.2f} before -> {hl['after']:.2f} after"
+                   + ("; along the way " + ", ".join(f"{a['loss']:.2f} at {a['step']:,}" for a in hl["along"]) if hl.get("along") else ""))
+    for role in ("gold", "silver", "bronze", "all"):
+        b, a = res["before"].get(f"encoder/{role}"), res["after"].get(f"encoder/{role}")
+        if b and a:
+            out.append(f"{label} | written with the encoder's bits, {role} ({a['n']}), before -> after: in 100 {b['in100']:.1%} -> {a['in100']:.1%}, "
+                       f"in 10 {b['in10']:.1%} -> {a['in10']:.1%}, first {b['in1']:.1%} -> {a['in1']:.1%}, MRR@25 {b['mrr25']:.4f} -> "
+                       f"{a['mrr25']:.4f}; writings of the query's mass {b['right_mass']:.0%} -> {a['right_mass']:.0%}")
     return out
 
 
@@ -1299,7 +1475,23 @@ def cli(argv=None) -> None:
     pr.add_argument("--out", default=None)
     pr.add_argument("--device", default=None)
     pr.add_argument("--n-write", type=int, default=None, help="gold molecules the generator writes for, with each kind of bits (default 60)")
-    for p in (t, m, pr):
+    tu = sub.add_parser("tune")
+    tu.add_argument("--ckpt", required=True)
+    tu.add_argument("--data", required=True)
+    tu.add_argument("--pred", required=True)
+    tu.add_argument("--folds", required=True)
+    tu.add_argument("--out", required=True)
+    tu.add_argument("--holdout", type=int, required=True, help="the fold of the panel that is not trained on and says what the tuning is worth")
+    tu.add_argument("--steps", type=int, default=3000)
+    tu.add_argument("--lr", type=float, default=1e-4)
+    tu.add_argument("--check", type=int, default=500, help="steps between two readings of the held fold's loss")
+    tu.add_argument("--batch", type=int, default=128)
+    tu.add_argument("--real", type=float, default=0.5, help="the share of a step's examples that carry the encoder's own bits")
+    tu.add_argument("--jitter", type=float, default=0.3)
+    tu.add_argument("--workers", type=int, default=8)
+    tu.add_argument("--seed", type=int, default=0)
+    tu.add_argument("--device", default=None)
+    for p in (t, m, pr, tu):
         p.add_argument("--test-n", type=int, default=None, help="silver and bronze molecules of the margin test (gold: all)")
         p.add_argument("--test-true", type=int, default=None)
         p.add_argument("--test-gold", type=int, default=None, help="gold molecules of the margin test (default: all; rehearsals take a few)")
@@ -1314,6 +1506,12 @@ def cli(argv=None) -> None:
         return
     test = {k: v for k, v in (("n_role", a.test_n), ("n_true", a.test_true), ("n_gold", a.test_gold), ("width", a.width),
                               ("samples", a.samples), ("steps", a.flow_steps), ("guidance", a.guidance), ("procs", a.procs)) if v is not None}
+    if a.cmd == "tune":
+        keep = {k: v for k, v in test.items() if k in ("n_role", "n_true", "n_gold", "width", "samples", "steps", "guidance", "procs")}
+        for line in tune_report(tune(a.ckpt, a.data, a.pred, a.folds, a.out, a.holdout, a.steps, a.lr, a.batch, a.real, a.jitter, a.workers,
+                                     a.seed, a.device, keep, a.check)):
+            print(line, flush=True)
+        return
     if a.cmd == "train":
         over = {k: v for k, v in (("dim", a.dim), ("layers", a.layers), ("heads", a.heads), ("ff", a.ff), ("batch", a.batch), ("lr", a.lr),
                                   ("np_weight", a.np_weight)) if v is not None}

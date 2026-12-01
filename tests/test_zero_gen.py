@@ -213,3 +213,42 @@ def test_the_probe_s_pieces():
     assert got == {"filled": 4, "true": 2, "recall": 2 / 3, "precision": 0.5, "sure": 2, "sure_true": 1}
     assert "probe" in gen.probe_report({"name": "g", "kind": "g", "molecules": 0, "true_bits": 0.0, "shown": 0.0, "places": {}, "loss": {},
                                         "written": {}, "minutes": 0.0})[0]
+
+
+def test_the_tuning_s_pieces(data):
+    """The panel molecules a tuning trains on and holds, and the loss of the right answer with the encoder's bits."""
+    import inspect
+    import types
+
+    import torch
+
+    vocab = gen.Table(data[0] / "data").vocab
+    smiles = ["CCO", "CCN", "c1ccccc1O", "not a molecule", "CC(=O)O"]
+    frame = pd.DataFrame({"mol": [f"m{i}" for i in range(5)], "smiles": smiles, "readable": [True, True, True, False, True],
+                          "fold": [0, 1, 0, 1, 2], "mass": [46.04, 45.06, 94.04, 0.0, 60.02]})
+    panel = types.SimpleNamespace(frame=frame)
+    rng = np.random.default_rng(0)
+    z = {"mol": np.array(["m0", "m1", "m2", "m3"]), "z": rng.normal(-3, 2, (4, zfp.NBITS)).astype(np.float16),
+         "mass": np.array([46.0, np.nan, 94.0, 1.0], np.float32)}
+    fold = frame["fold"].to_numpy()
+    items = gen._panel_items(panel, z, vocab, lambda i: fold[i] != 0)
+    held = gen._panel_items(panel, z, vocab, lambda i: fold[i] == 0)
+    assert [it["i"] for it in items] == [1]                 # m3 cannot be read, m4 has no prediction
+    assert [it["i"] for it in held] == [0, 2]
+    assert items[0]["mass"] == pytest.approx(45.06)         # no query mass: the structure's
+    assert held[0]["mass"] == pytest.approx(46.0)
+    assert all(it["ids"] == vocab.encode(it["smiles"]) for it in items + held)
+    cfg = _tiny("g", len(vocab))
+    model = gen.build_model(cfg)
+    loss = gen._answer_loss(model, held, cfg, torch.device("cpu"))
+    assert math.isfinite(loss) and loss > 0
+    assert math.isnan(gen._answer_loss(model, [], cfg, torch.device("cpu")))
+    assert inspect.signature(gen.margin_test).parameters["fold"].default is None
+    res = {"name": "g1", "holdout": 2, "trained_on": 2700, "batch": 128, "real": 64, "steps": 3000, "minutes": 31.0, "held": 680,
+           "curve": [{"step": 1, "real": 0.8, "simulated": 0.25}, {"step": 3000, "real": 0.4, "simulated": 0.26}],
+           "held_loss": {"before": 0.77, "after": 0.6, "along": [{"step": 500, "loss": 0.7}]},
+           "before": {"encoder/gold": {"n": 38, "in1": 0.0, "in10": 0.0, "in25": 0.0, "in100": 0.02, "mrr25": 0.0, "right_mass": 0.04}},
+           "after": {"encoder/gold": {"n": 38, "in1": 0.05, "in10": 0.1, "in25": 0.1, "in100": 0.2, "mrr25": 0.07, "right_mass": 0.3}}}
+    lines = gen.tune_report(res)
+    assert len(lines) == 3 and "0.77 before -> 0.60 after; along the way 0.70 at 500" in lines[1]
+    assert "in 100 2.0% -> 20.0%" in lines[2] and "gold (38)" in lines[2]
