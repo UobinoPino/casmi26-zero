@@ -9,6 +9,7 @@ way on the bench and on a query file, where they are worth what the page says.
 import json
 import multiprocessing
 import os
+import time
 import shutil
 
 import numpy as np
@@ -382,9 +383,16 @@ _REAL: dict = {}
 
 
 def _dies_on_one(job):
-    """casmi26.zero.infer._frag_one in a worker the system kills on one molecule (as it kills one that asks for too much memory)."""
+    """casmi26.zero.infer._frag_one in a worker the system kills on one molecule (as it kills one that asks for too much
+    memory): every time, or only the first `times` times (a file counts them, the workers share nothing else)."""
     if job[0] == _REAL["victim"] and multiprocessing.current_process().name != "MainProcess":
-        os._exit(1)
+        count = _REAL.get("count")
+        if count is None:
+            os._exit(1)
+        with open(count, "a") as f:
+            f.write("x")
+        if os.path.getsize(count) <= _REAL["times"]:
+            os._exit(1)
     return _REAL["frag_one"](job)
 
 
@@ -397,13 +405,16 @@ def test_a_worker_that_dies_does_not_hold_a_run_that_has_a_time_limit(phase, mon
         infer.run(phase["test"], phase["pack"], tmp / "main" / "submission.csv", procs=2, **kw)
         ref = pd.read_parquet(tmp / "main" / "zinfer_candidates.parquet")
     n = ref["molecule_id"].nunique()
-    _REAL.update(frag_one=infer._frag_one, victim=2)
+    _REAL.update(frag_one=infer._frag_one, victim=2, count=None)
     monkeypatch.setattr(infer, "_frag_one", _dies_on_one)
-    monkeypatch.setattr(infer, "STALL", 12.0)
+    monkeypatch.setattr(infer, "STALL", 60.0)
+    began = time.time()
     info = infer.run(phase["test"], phase["pack"], tmp / "dead" / "submission.csv", procs=2, hours=4.0, **kw)       # it ends, and says so
     assert info["time"]["short"] == {"the pieces of K and P": {"left": 1, "of": n}} and info["failed"] == [] and info["fallbacks"] == []
     said = capsys.readouterr().out
-    assert "the pieces STALLED: no answer for " in said and " s, 1 molecules are left out" in said
+    assert said.count("1 worker died, 1 molecules had no answer and are asked again (the queries at the places 2)") == infer.AGAIN
+    assert "the pieces STALLED: 1 worker died, 1 molecules are left out" in said and "no answer for" not in said
+    assert time.time() - began < 55                                                                               # a death is seen, not waited out
     got = pd.read_parquet(tmp / "dead" / "zinfer_candidates.parquet")
     lost = got["mol"] == 2
     assert lost.any() and got.loc[lost, "cand_mass"].isna().all() and len(got) == len(ref)
@@ -413,3 +424,15 @@ def test_a_worker_that_dies_does_not_hold_a_run_that_has_a_time_limit(phase, mon
         assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c                                # the others: as ever
     assert pd.read_csv(tmp / "dead" / "submission.csv")["molecule_id"].tolist() == phase["asked"]
     assert any(x.startswith("ZINFER TIME SHORT") for x in infer.lines(info))
+    # a worker that dies once (the memory of a moment): its molecule is asked again and the run is whole
+    _REAL.update(count=str(tmp / "deaths.txt"), times=1)
+    info = infer.run(phase["test"], phase["pack"], tmp / "once" / "submission.csv", procs=2, hours=4.0, **kw)
+    said = capsys.readouterr().out
+    assert said.count("are asked again") == 1 and "STALLED" not in said and os.path.getsize(tmp / "deaths.txt") == 2
+    assert info["time"]["short"] == {} and info["failed"] == [] and info["fallbacks"] == []
+    assert not any("TIME SHORT" in x for x in infer.lines(info))
+    once = pd.read_parquet(tmp / "once" / "zinfer_candidates.parquet")
+    a, b = once.sort_values(by).reset_index(drop=True), ref.sort_values(by).reset_index(drop=True)
+    for c in ("frag_pars", "frag_one", "frag_cut", "frag_z", "cand_mass", "final"):
+        assert np.array_equal(a[c].to_numpy(), b[c].to_numpy(), equal_nan=True), c                                # every molecule: as ever
+    assert (tmp / "once" / "submission.csv").read_text() == (tmp / "main" / "submission.csv").read_text()

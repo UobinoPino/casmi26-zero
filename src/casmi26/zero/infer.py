@@ -46,9 +46,10 @@ it does without the column (it reads the sets as the lab did: by the encoder's o
 cost a query at a time are then held to it: the candidates' pieces, and lane 4 with the pieces of its derivatives,
 which come last so that the main list is whole before any derivative is asked for. When the time is short, the
 queries not reached (a random draw) lose that step and are counted (ZINFER TIME SHORT); the last 15% of the time is
-kept for the rankers, the metric keys and the files. Under a limit a step also stops waiting when no answer has come
-for a quarter of an hour (and for eight times the longest wait so far): a worker the system killed takes its
-molecule with it, and would hold the run to the end. Without it nothing is cut. A run that is not cut gives the same lists
+kept for the rankers, the metric keys and the files. Under a limit a worker the system killed is seen at once (the
+pool puts another in its place): the molecule it took with it is asked again, twice at most, and only then left out.
+A step also stops waiting when no answer has come for a quarter of an hour (and for eight times the longest wait so
+far), and asks once more for what is missing. Without a limit nothing is cut. A run that is not cut gives the same lists
 with or without it.
 PACK (cluster/zero_pack.sh): enc_all.pt, rank_K.txt, rank_P.txt, rank.json, bench.json, molecules.parquet (the split's),
 coconut.parquet, the training spectra (the cache of casmi26.zero.encdata, in PACK itself or in PACK/lib) and, when the
@@ -95,6 +96,7 @@ TAIL = 0.15         # the share of a run's time kept for what follows the steps 
 DEARER = 1.25       # a derivative's pieces are counted this much dearer than a K or P candidate's were, when lane 4 is given its time
 STALL = 900.0       # seconds without any answer after which a step that has a time limit stops waiting for the molecules still out
 SLOWER = 8.0        # ... or this many times the longest wait between two answers so far, when that is longer
+AGAIN = 2           # times the molecules a pool lost with a worker the system killed are asked again, in a pool of their own
 N_TEST_ADDUCTS = len(ADDUCTS) - 2
 LIB = ["lib_best", "lib_mean", "lib_same"]
 STRONG = 0.7        # a library similarity that reads as "the training file measured this molecule" (for the log only)
@@ -561,6 +563,41 @@ def _frag_one(job) -> tuple:
         return i, None, f"{type(err).__name__}: {err}"
 
 
+def _frag_pool(jobs: list, procs: int, start_fn, late) -> tuple[list, str | None]:
+    """The jobs' answers from a pool of workers that is not waited for once late() says the time is over. A worker the
+    system kills takes its molecule with it and the pool puts a new one in its place: when the answers still out are
+    no more than the workers that died, they are not waited for. Nor is any when no answer has come for STALL seconds,
+    or SLOWER times the longest wait so far. Returns the answers and, when some are missing for one of those two
+    reasons, the reason."""
+    import multiprocessing as mp
+
+    results, why = [], None
+    with mp.get_context("fork").Pool(min(procs, len(jobs)), initializer=start_fn) as pool:
+        def pids() -> set:
+            try:
+                return {w.pid for w in pool._pool}
+            except Exception:  # noqa: BLE001
+                return set()
+
+        seen, dead = pids(), 0
+        answers = pool.imap_unordered(_frag_one, jobs, chunksize=1)
+        last, gap = time.time(), 0.0
+        while len(results) < len(jobs) and not late():
+            try:
+                results.append(answers.next(timeout=min(2.0, STALL)))
+                gap, last = max(gap, time.time() - last), time.time()
+            except mp.TimeoutError:                           # a molecule that takes long is not waited for past the time
+                now = pids()
+                dead, seen = dead + len(now - seen), seen | now
+                if dead and len(jobs) - len(results) <= dead:
+                    why = f"{dead} worker{'s' if dead > 1 else ''} died"
+                    break
+                if time.time() - last > max(STALL, SLOWER * gap):                  # (leaving the pool stops its workers)
+                    why = f"no answer for {time.time() - last:.0f} s"
+                    break
+    return results, why
+
+
 def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int = 1, failed: list | None = None,
                       values: list | None = None, sim=None, seconds: float | None = None, left: list | None = None,
                       seed: int = 0, share=None) -> np.ndarray:
@@ -571,9 +608,9 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
     share: for a judge that reads what a simulator predicts on every peak (casmi26.zero.xshare), that simulator: its
     place among `sim` (0 for the one Scorer), or a Scorer of its own when it gives no column.
     seconds: the time the step may take (None: all it needs). The molecules are then taken in a random order, and the
-    ones not done when the time is over keep NaN and are added to `left`; none is waited for beyond it, nor when no
-    answer at all has come for STALL seconds, or SLOWER times the longest wait so far (a worker that died takes its
-    molecule with it)."""
+    ones not done when the time is over keep NaN and are added to `left`; none is waited for beyond it. The molecules
+    a pool lost (_frag_pool: a worker that died, or no answer for too long) are asked again in a pool of their own,
+    AGAIN times after a death and once after a silence, and are left out only then."""
     out = np.full((len(t), len(FRAG) + (values is not None) + sim_width(sim)), np.nan)
     mol, smiles = t["mol"].to_numpy(), t["smiles"].to_numpy(dtype=object)
     jobs, where = [], {}
@@ -603,20 +640,25 @@ def fragment_evidence(store: Store, queries: list, t: pd.DataFrame, procs: int =
         else:
             jobs = [jobs[k] for k in np.random.default_rng(seed).permutation(len(jobs))]
             if procs > 1 and len(jobs) > 1 and not over():
-                import multiprocessing as mp
+                def late() -> bool:
+                    return time.time() - start >= seconds
 
-                with mp.get_context("fork").Pool(procs, initializer=threaded) as pool:
-                    answers = pool.imap_unordered(_frag_one, jobs, chunksize=1)
-                    last, gap = time.time(), 0.0
-                    while len(results) < len(jobs) and not over():
-                        try:
-                            results.append(answers.next(timeout=min(2.0, STALL)))
-                            gap, last = max(gap, time.time() - last), time.time()
-                        except mp.TimeoutError:                       # a molecule that takes long is not waited for past the time
-                            if time.time() - last > max(STALL, SLOWER * gap):      # (leaving the pool stops its workers)
-                                print(f"the pieces STALLED: no answer for {time.time() - last:.0f} s, {len(jobs) - len(results):,} molecules "
-                                      "are left out (a worker may have died)", flush=True)
-                                break
+                todo, asked = jobs, 0
+                while todo and not late():
+                    got, why = _frag_pool(todo, procs, threaded, late)
+                    results += got
+                    done = {r[0] for r in got}
+                    todo = [job for job in todo if job[0] not in done]
+                    if not todo or why is None:
+                        break
+                    names = ", ".join(str(job[0]) for job in todo[:8]) + (", ..." if len(todo) > 8 else "")
+                    if asked >= (AGAIN if "died" in why else 1) or late():
+                        print(f"the pieces STALLED: {why}, {len(todo):,} molecules are left out (a worker may have died): the queries "
+                              f"at the places {names}", flush=True)
+                        break
+                    asked += 1
+                    print(f"the pieces: {why}, {len(todo):,} molecules had no answer and are asked again (the queries at the places "
+                          f"{names})", flush=True)
             else:
                 for job in jobs:
                     if over():
