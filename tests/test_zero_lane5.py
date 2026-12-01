@@ -17,7 +17,8 @@ pytest.importorskip("lightgbm")
 torch = pytest.importorskip("torch")
 
 from casmi26.metric import metric_key  # noqa: E402
-from casmi26.zero import bench, encdata, encoder, gen, infer, lane5  # noqa: E402
+from casmi26.zero import bench, encdata, encoder, gen, infer, lane5, lanes  # noqa: E402
+from casmi26.zero import fp as zfp  # noqa: E402
 import test_zero_encoder  # noqa: E402
 from test_zero_encoder import world  # noqa: E402
 from test_zero_gen import TRAIN, _key, _tiny  # noqa: E402
@@ -101,7 +102,7 @@ def test_the_generator_is_shown_what_the_encoder_says_of_each_query(small, tmp_p
     assert [f["step"] for f in info["failed"]] == ["lane 5"] and info["failed"][0]["molecule"] == str(store.molecules[todo[1]])
     assert info["fallback"] and info["generator"] == {"name": "tiny", "step": 7, "tuned": {"holdout": -1, "steps": 5}}
     w = pd.read_parquet(out.with_name(lane5.FILE))
-    assert list(w.columns) == ["molecule_id", "mol", "place", "smiles", "score"] and len(w) == 1 + 3 * (n - 3)
+    assert list(w.columns) == ["molecule_id", "mol", "place", "smiles", "score", "enc"] and len(w) == 1 + 3 * (n - 3) and w["enc"].isna().all()
     sub = pd.read_csv(out).set_index("molecule_id")["smiles"]
     names = [str(m) for m in store.molecules]
     assert list(sub.index) == names and sub["empty"] == "C" and sub[names[todo[1]]] == "C" and sub[names[todo[2]]] == "C"
@@ -206,7 +207,7 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
     monkeypatch.setenv("ZERO_INPUT", str(inp))
     monkeypatch.setenv("CASMI_DATA_DIR", str(data))
     source = (Path(__file__).parents[1] / "kaggle" / "zero" / "zero.py").read_text()
-    for line in ('\nLIST = "main"\n', '\nAT = 3 ', '\nTAKE = 3 ', '\nSURE = 0.0 ', '\nSURE_AT = 1 ', '\nSURE_TAKE = 1\n'):
+    for line in ('\nLIST = "main"\n', '\nAT = 3 ', '\nTAKE = 3 ', '\nSURE = 0.0 ', '\nSURE_AT = 1 ', '\nSURE_TAKE = 1\n', '\nWIDTH = 256 ', '\nRERANK = -1.0 '):
         assert source.count(line) == 1                              # what scripts/ship_zero.sh sets
 
     def kernel(which, out):
@@ -306,3 +307,68 @@ def test_a_rule_that_reads_how_sure_the_generator_is(small, tmp_path):
     text = "\n".join(gen.worth_report(res))
     assert "the best rule by sureness" in text and "sure at 0.9 or more, the first 1 writings from place 1 on; the others the first 2 from place 2 on" in text
     assert "world E" in text and "how sure the generator is, every: >= 0.9: " in text
+
+
+def test_the_writings_ordered_by_what_the_encoder_says_of_them(small, tmp_path, monkeypatch, capsys):
+    """With rerank, a molecule's structures are ordered by the encoder's match plus so much of the generator's own
+    score: on a query file as on the bench, where the same numbers are made for all the writings at once."""
+    k = small
+    assert np.allclose(lane5.order_key(np.array([1.0, np.nan, 3.0]), np.array([-1.0, -0.1, -4.0]), 0.5), [0.5, -np.inf, 1.0])
+    assert np.allclose(lane5.order_key(np.array([1.0, np.nan]), np.array([-1.0, -0.1]), float("inf")), [-1.0, -0.1])
+    store = infer.Store(k["test"])
+    members, dev, _, ab = infer.load_encoders(k["pack"] / "enc_all.pt", "cpu")
+    z, e, qmass, todo = infer.encode_queries(store, [store.query_rows(i, k["cfg"].max_spec) for i in range(len(store.molecules))], members, dev, ab)
+    tower = lanes.Tower(k["pack"] / "enc_all.pt", "cpu")
+    wrote = ["OC(=O)c1ccccc1O", "CCO", "c1ccccc1O", "CCCCCCCC(=O)O", "not a structure"]
+    i = int(todo[0])
+    enc = lane5.encoder_match(tower, z[i], e[i], wrote)
+    fps, ok = zfp.packed_many(wrote[:4])
+    s_ = lanes.window_scores(fps, tower(fps), z[i], e[i], tower)
+    assert np.allclose(enc[:4], s_["logit"], atol=1e-5) and np.isnan(enc[4]) and len(set(np.round(enc[:4], 4))) == 4
+    many = lane5._match_all(tower, fps, np.tile(z[i], (4, 1)), np.tile(e[i], (4, 1)))    # the bench's way: every row its own query
+    assert np.allclose(many, enc[:4], atol=1e-4)
+
+    def fake(model, vocab, kind, cond, mass, line, dev, width=256, *a, **kw):
+        return pd.DataFrame({"smiles": wrote[:4], "score": [-0.1, -1.0, -2.0, -3.0]}), {"writings": width, "valid": 1.0, "right_mass": 1.0, "structures": 4}
+
+    monkeypatch.setattr(gen, "generate", fake)
+    out = tmp_path / "submission.csv"
+    info = lane5.run(k["test"], k["pack"], k["gen"], out, device="cpu", procs=1, rerank=0.0)
+    w = pd.read_parquet(out.with_name(lane5.FILE))
+    first = w[w["mol"] == i]
+    assert first["place"].tolist() == [1, 2, 3, 4] and first["smiles"].tolist() == [wrote[j] for j in np.argsort(-enc[:4])]
+    assert np.allclose(first["enc"], np.sort(enc[:4])[::-1], atol=1e-5) and info["rerank"] == 0.0 and not info["failed"]
+    sub = pd.read_csv(out).set_index("molecule_id")["smiles"]
+    assert sub[str(store.molecules[i])] == ";".join(first["smiles"])
+    assert "ZINFER lane 5 order: the encoder's match + 0 x the generator's log-probability; " in capsys.readouterr().out
+    info = lane5.run(k["test"], k["pack"], k["gen"], out, device="cpu", procs=1, rerank=1e6)       # the generator's order comes back
+    w = pd.read_parquet(out.with_name(lane5.FILE))
+    assert w[w["mol"] == i]["smiles"].tolist() == wrote[:4] and info["new_firsts"] == 0
+    with pytest.raises(ValueError):
+        lane5.write(k["test"], k["pack"], k["gen"], out, rerank=-1.0)
+
+    # on the bench: the panel's writings, all at once
+    panel = k["panel"]
+    mols = pd.read_parquet(k["folds"] / "molecules.parquet", columns=["mol", "smiles"]).drop_duplicates("mol").set_index("mol")
+    known = {str(m) for m in np.load(k["pred"], allow_pickle=False)["mol"]}
+    names = [m for m in panel.frame["mol"] if str(m) in known]
+    rows = []
+    for j, m in enumerate(names):
+        right = mols.loc[m, "smiles"]
+        if j % 3 == 0:
+            rows.append((m, 1, right, -0.1))
+        elif j % 3 == 1:                                            # the answer is the generator's second
+            rows += [(m, 1, "CCCCCCCCCCCC", -0.5), (m, 2, right, -1.0)]
+    (tmp_path / "w").mkdir()
+    pd.DataFrame(rows, columns=["mol", "place", "smiles", "score"]).to_parquet(tmp_path / "w" / "panel_gen.parquet", index=False)
+    res = lane5.measure([tmp_path / "w"], k["pred"], k["pack"] / "enc_all.pt", k["folds"], tmp_path / "rerank.json", procs=1)
+    kinds = np.arange(len(names)) % 3
+    own = ((kinds == 0).sum() + 0.5 * (kinds == 1).sum()) / len(names)
+    v = res["roles"]["every"]
+    assert res["molecules"] == len(names) and v["n"] == len(names) and v["own"] == pytest.approx(own)
+    assert v["by_lam"]["inf"]["mrr"] == pytest.approx(own) and v["by_lam"]["inf"]["first"] == pytest.approx((kinds == 0).mean())
+    assert own <= v["by_lam"]["0.0"]["mrr"] <= ((kinds < 2).sum()) / len(names) + 1e-9       # the encoder can only lift the second writings
+    assert v["by_lam"]["0.0"]["mrr"] > own + 0.05                    # ... and it knows these molecules' spectra well enough to
+    assert v["held"] is not None and (tmp_path / "rerank.json").exists()
+    text = "\n".join(lane5.measure_report(res))
+    assert "ZGEN rerank | every" in text and "the generator's own order" in text and "L inf (its own order)" in text

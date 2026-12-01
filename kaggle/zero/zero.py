@@ -19,7 +19,8 @@ alone; a list's name followed by g (chain4g) is that list with each molecule's f
 (the rule gen worth measures on the bench; with SURE, the molecules whose first writing has that probability or more
 take SURE_TAKE writings from place SURE_AT on instead, and TAKE may be 0). The list the writings come into is made on the CPU, as its own kernel
 makes it, and compared with the cluster's before they come in.
-scripts/ship_zero.sh sets LIST, PACK, AT, TAKE and the three of SURE.
+scripts/ship_zero.sh sets LIST, PACK, AT, TAKE, the three of SURE, WIDTH (the beam's width) and RERANK (0 or more: a molecule's
+writings are ordered by what the encoder says of each, plus that much of the generator's own log-probability).
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -53,6 +54,8 @@ TAKE = 3                                                                    # ..
 SURE = 0.0                                                                  # from this probability of its first writing the generator is sure (0: not read)
 SURE_AT = 1                                                                 # ... and then SURE_TAKE writings come in from place SURE_AT on
 SURE_TAKE = 1
+WIDTH = 256                                                                 # the beam of lane 5 (the bench's writings: 256)
+RERANK = -1.0                                                               # 0 or more: the writings are ordered by the encoder's match + this much of G's own
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
 LANE5 = LIST == "gen" or LIST.endswith("g")                                 # a list with lane 5: gen, or another list's name and a g
@@ -174,14 +177,16 @@ if LANE5:
     from casmi26.zero import lane5  # noqa: E402
 
     if BASE is None:                                          # the writings alone: nothing stands behind them
-        g = lane5.run(test, pack, weights, OUT, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV)
+        g = lane5.run(test, pack, weights, OUT, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV, width=WIDTH,
+                      rerank=RERANK if RERANK >= 0 else None)
         print(f"ZINFER molecules that broke a step: {len(g['failed'])} | steps that fell back: {int(bool(g.get('fallback')))}", flush=True)
         print(f"ZINFER SUBMISSION written: {OUT.parent.name}/{OUT.name} ({g['molecules']:,} molecules, list {LIST})", flush=True)
         info, broke = g, len(g["failed"])
     else:
         try:
             g = lane5.run(test, pack, weights, OUT, base=OUT, at=AT, take=TAKE, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV,
-                          sure=SURE, sure_at=SURE_AT, sure_take=SURE_TAKE)
+                          sure=SURE, sure_at=SURE_AT, sure_take=SURE_TAKE, width=WIDTH,
+                          rerank=RERANK if RERANK >= 0 else None)
             broke += len(g["failed"])
             print(f"ZINFER lane 5 molecules that broke: {len(g['failed'])}", flush=True)
         except Exception as err:  # noqa: BLE001

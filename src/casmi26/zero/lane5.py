@@ -17,12 +17,21 @@ Three things are made of them:
           probability or more, the first `sure_take` writings come in from place `sure_at` on instead (gen worth
           chooses the three numbers on the bench); `take` may then be 0, and the other lists stay as they are.
 
+The generator orders its writings by its own probability, which never looks at the spectrum again. With `rerank`
+(a number L, 0 or more) a molecule's structures are ordered instead by what the encoder says of each for this query,
+the score that orders the candidates of the other lanes (casmi26.zero.lanes.window_scores: its fingerprint against the
+predicted bits and its embedding against the query's, with the encoder's own scales), plus L times the generator's
+log-probability. `measure` says on the bench what that is worth for each L, on the panel's out-of-fold writings:
+
+    python -m casmi26.zero.lane5 measure --writings DIR --pred panel_pred_fold.npz --ckpt enc_fold.pt --folds DIR
+
 The beam search needs a GPU: about 2 s a molecule on an L4 at width 256, minutes on a CPU. Without one the width
 falls to CPU_WIDTH and the log says FALLBACK. The writing is held to `hours`: the molecules it does not reach have no
 writing, and the log says TIME SHORT.
 
     python -m casmi26.zero.lane5 --test test.parquet --pack PACK --gen gen.pt --out submission.csv
                                  [--base submission_of_a_list.csv --at 3 --take 3 [--sure 0.9 --sure-at 1 --sure-take 1]]
+                                 [--rerank L] [--width W]
 """
 from __future__ import annotations
 
@@ -38,20 +47,50 @@ GUESSES = 25
 WIDTH = 256         # the beam's width: the bench's
 CPU_WIDTH = 16      # ... and what a machine without a GPU can afford
 FILE = "zgen_writings.parquet"
+LAMS = (0.0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0, float("inf"))   # the generator's weight next to the encoder's match (inf: its own order)
 
 
 def _log(message: str, start: float) -> None:
     print(f"[lane5 {time.time() - start:7.0f}s] {message}", flush=True)
 
 
+def encoder_match(tower, z, e, smiles: list, procs: int = 1) -> np.ndarray:
+    """What the encoder says of each structure for one query (z: its predicted bits' logits, e: its embedding): the
+    logit the other lanes order their candidates by. nan for a structure without a fingerprint."""
+    from casmi26.zero import fp as zfp
+    from casmi26.zero import lanes
+
+    out = np.full(len(smiles), np.nan, np.float32)
+    if not len(smiles):
+        return out
+    fps, ok = zfp.packed_many(list(smiles), procs)
+    if ok.any():
+        s = lanes.window_scores(fps[ok], tower(fps[ok]), np.asarray(z, np.float32), np.asarray(e, np.float32), tower)
+        out[ok] = s["logit"]
+    return out
+
+
+def order_key(enc: np.ndarray, score: np.ndarray, lam: float) -> np.ndarray:
+    """What a molecule's structures are ordered by, the highest first: the encoder's match plus lam times the
+    generator's log-probability (lam inf: the generator's alone). A structure without a match comes last."""
+    if not np.isfinite(lam):
+        return np.asarray(score, np.float64)
+    return np.where(np.isfinite(enc), np.asarray(enc, np.float64) + lam * np.asarray(score, np.float64), -np.inf)
+
+
 def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: int = 0, device: str | None = None,
-          enveda: bool = True) -> dict:
+          enveda: bool = True, rerank: float | None = None) -> dict:
     """G's writings for the molecules of a query file, in the parquet file `out`. Returns what was done; a molecule
-    that breaks is counted (failed) and has no writing."""
+    that breaks is counted (failed) and has no writing. rerank: None keeps the generator's order."""
     import torch
 
     from casmi26.zero import fp as zfp
-    from casmi26.zero import gen, infer
+    from casmi26.zero import gen, infer, lanes
+
+    if rerank is not None and not rerank >= 0:
+        raise ValueError(f"rerank is the generator's weight next to the encoder's match, 0 or more, not {rerank}")
+    if rerank is not None and not np.isfinite(rerank):
+        rerank = None
 
     start = time.time()
     out = Path(out)
@@ -65,9 +104,10 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
         raise ValueError(f"the encoder says {first.nbits} bits, the generator reads {zfp.NBITS}")
     queries = [store.query_rows(i, first.max_spec) for i in range(n)]
     failed: list = []
-    z, _, qmass, todo = infer.encode_queries(store, queries, members, dev, ab, failed)
+    z, e, qmass, todo = infer.encode_queries(store, queries, members, dev, ab, failed)
     todo = todo[np.isfinite(qmass[todo]) & (qmass[todo] > 0)]
     del members
+    tower = lanes.Tower(Path(pack) / "enc_all.pt", str(dev)) if rerank is not None else None
     model, vocab, cfg, state = gen.load(ckpt, dev)
     fallback = None
     if dev.type != "cuda" and width > CPU_WIDTH:
@@ -79,7 +119,7 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
          + f") on {dev}, beam {width}", start)
     limit_s = hours * 3600.0 if hours and hours > 0 else None
     rows, stats, left = [], [], 0
-    took = []
+    took, moved = [], 0
     for count, i in enumerate(todo.tolist()):
         if limit_s is not None and time.time() - start > limit_s:
             left = len(todo) - count
@@ -102,11 +142,20 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
         if df is None:
             continue
         stats.append({"mol": i, "bits": int(len(cond[0])), **st, "kept": int(len(df))})
+        df = df.assign(enc=np.nan)
+        if tower is not None and len(df):
+            try:
+                df["enc"] = encoder_match(tower, z[i], e[i], df["smiles"].tolist())
+                first = df["smiles"].iloc[0]
+                df = df.iloc[np.argsort(-order_key(df["enc"].to_numpy(), df["score"].to_numpy(), rerank), kind="stable")]
+                moved += int(df["smiles"].iloc[0] != first)
+            except Exception as err:  # noqa: BLE001
+                failed.append((i, "lane 5 (the encoder's match)", f"{type(err).__name__}: {err}"))
         if len(df):
             rows.append(df.assign(mol=i, place=np.arange(1, len(df) + 1), molecule_id=str(names[i])))
         if count and count % 50 == 0:
             _log(f"{count:,} of {len(todo):,} molecules, {float(np.mean(took)):.1f} s each", start)
-    cols = ["molecule_id", "mol", "place", "smiles", "score"]
+    cols = ["molecule_id", "mol", "place", "smiles", "score", "enc"]
     table = pd.concat(rows, ignore_index=True)[cols] if rows else pd.DataFrame({c: [] for c in cols})
     table.to_parquet(out, index=False)
     st = pd.DataFrame(stats)
@@ -115,6 +164,7 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
             "right_mass": float(st["right_mass"].mean()) if len(st) else 0.0, "bits": float(st["bits"].median()) if len(st) else 0.0,
             "width": int(width), "device": str(dev), "seconds": round(time.time() - start, 1),
             "each": round(float(np.mean(took)), 2) if took else 0.0, "left": int(left), "fallback": fallback,
+            "rerank": rerank, "new_firsts": int(moved),
             "generator": {"name": state.get("name"), "step": int(state.get("step", 0)), "tuned": tuned or None},
             "failed": [{"molecule": str(names[i]), "step": step, "error": text} for i, step, text in failed], "names": [str(x) for x in names]}
     return info
@@ -216,6 +266,9 @@ def lines(info: dict) -> list[str]:
            + (f", tuned on {'the whole panel' if (g['tuned'].get('holdout', 0) or 0) < 0 else 'a part of the panel'}" if g.get("tuned") else
               ", NOT tuned on the encoder's own bits")
            + f" | beam {info['width']} on {info['device']}, {info['each']:.1f} s a molecule, {info['seconds'] / 60:.0f} minutes"]
+    if info.get("rerank") is not None:
+        out.append(f"ZINFER lane 5 order: the encoder's match + {info['rerank']:g} x the generator's log-probability; "
+                   f"{info['new_firsts']:,} of {info['written']:,} molecules have another first structure than the generator's")
     if info.get("fallback"):
         out.append(f"ZINFER FALLBACK: lane 5, {info['fallback']}")
     if info.get("left"):
@@ -237,11 +290,12 @@ def lines(info: dict) -> list[str]:
 
 
 def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: float = 0.0, width: int = WIDTH, procs: int = 4,
-        limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1) -> dict:
+        limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1,
+        rerank: float | None = None) -> dict:
     """The writings of a query file and the submission made of them: alone, or inside the list `base`. `out` is the
     submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json)."""
     out = Path(out)
-    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda)
+    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank)
     names = info.pop("names")
     writings = pd.read_parquet(out.with_name(FILE))
     if base is None:
@@ -258,7 +312,131 @@ def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: flo
     return info
 
 
+def _match_all(tower, fps: np.ndarray, zs: np.ndarray, es: np.ndarray) -> np.ndarray:
+    """encoder_match for many structures at once, each with its own query's z and e (rows of zs, es)."""
+    from casmi26.zero import fp as zfp
+
+    emb = tower(fps)
+    out = np.zeros(len(fps), np.float32)
+    for a in range(0, len(fps), 2048):
+        sl = slice(a, a + 2048)
+        f = (zfp.unpack(fps[sl]) * zs[sl].astype(np.float32)).sum(1)
+        out[sl] = tower.scale_fp * f + tower.scale_emb * (emb[sl] * es[sl].astype(np.float32)).sum(1)
+    return out
+
+
+def measure(writings: list, pred, ckpt, folds, out=None, procs: int = 8, top: int = GUESSES, device: str | None = "cpu") -> dict:
+    """What ordering the generator's writings by the encoder's match is worth on the bench: the writings alone
+    (panel_gen.parquet of the margin tests, each molecule written by weights that never saw it), ordered by the match
+    of the fold copy of the encoder (pred: its z and e for the panel; ckpt: its towers) plus L times the generator's
+    log-probability, for every L of LAMS. MRR@25 by role over the same molecules gen worth counts; the L chosen on
+    the folds of one parity is measured on the others."""
+    from casmi26.zero import bench, lanes
+    from casmi26.zero import fp as zfp
+
+    start = time.time()
+    panel = bench.load_panel(folds)
+    at = panel.index()
+    files = []
+    for w in writings:
+        w = Path(w)
+        files += sorted(w.glob("*/panel_gen.parquet")) or sorted(w.glob("panel_gen.parquet")) if w.is_dir() else [w]
+    if not files:
+        raise SystemExit(f"ZGEN FAILED: no panel_gen.parquet under {', '.join(map(str, writings))}")
+    g = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    pz = np.load(pred, allow_pickle=False)
+    row = {str(m): j for j, m in enumerate(pz["mol"])}
+    zs, es = pz["z"], pz["e"]                                    # read once: an npz gives its arrays anew at every look
+    g = g[g["mol"].isin(at) & g["mol"].astype(str).isin(row)].sort_values(["mol", "place"], kind="stable").reset_index(drop=True)
+    fold = panel.frame["fold"].to_numpy().astype(np.int64)
+    role = panel.frame["role"].to_numpy()
+    done = sorted({int(fold[at[m]]) for m in g["mol"].unique()})
+    asked = np.array([str(m) in row and int(f) in done for m, f in zip(panel.frame["mol"], fold)], bool)
+    i_of = g["mol"].map(at).to_numpy(np.int64)
+    cache = bench.KeyCache()
+    keys = cache.get(g["smiles"], procs)
+    hit = np.fromiter((isinstance(k, str) and k in panel.answers[i] for k, i in zip(keys, i_of)), bool, len(g))
+    fps, ok = zfp.packed_many(g["smiles"].tolist(), procs)
+    j_of = g["mol"].astype(str).map(row).to_numpy(np.int64)
+    tower = lanes.Tower(ckpt, device)
+    enc = np.full(len(g), np.nan, np.float32)
+    for a in range(0, len(g), 8192):                             # the queries' z and e are read a block at a time
+        sl = np.arange(a, min(a + 8192, len(g)))
+        sl = sl[ok[sl]]
+        if len(sl):
+            order = np.argsort(j_of[sl], kind="stable")
+            sl = sl[order]
+            enc[sl] = _match_all(tower, fps[sl], zs[j_of[sl]], es[j_of[sl]])
+    score = g["score"].to_numpy(np.float64)
+    starts = np.flatnonzero(np.r_[True, i_of[1:] != i_of[:-1]])
+    ends = np.r_[starts[1:], len(g)]
+    res = {"molecules": int(asked.sum()), "folds": done, "files": len(files), "structures": int(len(g)), "lams": {}, "roles": {}}
+    rr = {}
+    for lam in LAMS:
+        key = order_key(enc, score, lam)
+        r = np.zeros(len(panel))
+        firsts = 0
+        for a, b in zip(starts, ends):
+            o = np.argsort(-key[a:b], kind="stable")
+            h = np.flatnonzero(hit[a:b][o])
+            if len(h) and h[0] < top:
+                r[i_of[a]] = 1.0 / (h[0] + 1)
+            firsts += int(o[0] != 0)
+        rr[lam] = r
+        res["lams"][str(lam)] = {"new_firsts": firsts}
+    for name in ("gold", "silver", "bronze", "every"):
+        sel = asked & ((role == name) | (name == "every"))
+        if not sel.any():
+            continue
+        table = {str(lam): {"mrr": float(rr[lam][sel].mean()), "first": float((rr[lam][sel] == 1.0).mean())} for lam in LAMS}
+        best = max(LAMS, key=lambda lam: rr[lam][sel].mean())
+        held = []
+        for side in (0, 1):
+            a_, b_ = sel & (fold % 2 == side), sel & (fold % 2 != side)
+            if a_.any() and b_.any():
+                pick = max(LAMS, key=lambda lam, a_=a_: rr[lam][a_].mean())
+                held.append(float(rr[pick][b_].mean() - rr[float("inf")][b_].mean()))
+        res["roles"][name] = {"n": int(sel.sum()), "by_lam": table, "best": best if np.isfinite(best) else "inf",
+                              "own": float(rr[float("inf")][sel].mean()), "held": float(np.mean(held)) if held else None}
+    res["minutes"] = round((time.time() - start) / 60, 1)
+    if out is not None:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
+def measure_report(res: dict) -> list[str]:
+    label = "ZGEN rerank"
+    out = [f"{label} | {res['molecules']:,} panel molecules of the folds {', '.join(map(str, res['folds']))}, {res['structures']:,} written structures "
+           f"({res['files']} files): the writings alone, ordered by the encoder's match + L x the generator's log-probability"]
+    for name, v in res["roles"].items():
+        cells = ", ".join(f"L {'inf (its own order)' if k == 'inf' else k}: {c['mrr']:.4f}" for k, c in v["by_lam"].items())
+        out.append(f"{label} | {name} ({v['n']:,}) MRR@25 | {cells}")
+        b = v["by_lam"][str(float(v["best"]))] if v["best"] != "inf" else v["by_lam"]["inf"]
+        out.append(f"{label} | {name}: the generator's own order {v['own']:.4f} (the answer first {v['by_lam']['inf']['first']:.1%}) | the best, L {v['best']}: "
+                   f"{b['mrr']:.4f} ({b['mrr'] - v['own']:+.4f}; the answer first {b['first']:.1%})"
+                   + (f" | the L chosen on half the folds, measured on the other half: {v['held']:+.4f}" if v["held"] is not None else ""))
+    out.append(f"{label} | {res['minutes']:.0f} minutes")
+    return out
+
+
 def cli(argv=None) -> None:
+    import sys
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "measure":
+        m = argparse.ArgumentParser(description="what ordering the writings by the encoder's match is worth on the bench")
+        m.add_argument("--writings", nargs="+", required=True, help="folders of margin tests (panel_gen.parquet), or the files")
+        m.add_argument("--pred", required=True, help="the fold copy's predictions for the panel (panel_pred_fold.npz)")
+        m.add_argument("--ckpt", required=True, help="the fold copy of the encoder (enc_fold.pt)")
+        m.add_argument("--folds", required=True)
+        m.add_argument("--out", default=None)
+        m.add_argument("--procs", type=int, default=8)
+        m.add_argument("--device", default="cpu")
+        a = m.parse_args(argv[1:])
+        for line in measure_report(measure(a.writings, a.pred, a.ckpt, a.folds, a.out, a.procs, device=a.device)):
+            print(line, flush=True)
+        return
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--test", required=True)
     p.add_argument("--pack", required=True)
@@ -270,6 +448,7 @@ def cli(argv=None) -> None:
     p.add_argument("--sure", type=float, default=0.0, help="the probability of its first writing from which the generator counts as sure of a molecule")
     p.add_argument("--sure-at", type=int, default=1)
     p.add_argument("--sure-take", type=int, default=1)
+    p.add_argument("--rerank", type=float, default=None, help="order by the encoder's match + this much of the generator's log-probability")
     p.add_argument("--hours", type=float, default=0.0)
     p.add_argument("--width", type=int, default=WIDTH)
     p.add_argument("--procs", type=int, default=4)
@@ -277,7 +456,7 @@ def cli(argv=None) -> None:
     p.add_argument("--device", default=None)
     a = p.parse_args(argv)
     run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device, sure=a.sure, sure_at=a.sure_at,
-        sure_take=a.sure_take)
+        sure_take=a.sure_take, rerank=a.rerank)
 
 
 if __name__ == "__main__":
