@@ -399,9 +399,10 @@ def fit_noise(truth: np.ndarray, prob: np.ndarray) -> dict:
     return _noise_tables(cls, on / on.sum(-1, keepdims=True), off / off.sum(-1, keepdims=True), n)
 
 
-def corrupt(on_bits: np.ndarray, noise: dict, rng) -> tuple[np.ndarray, np.ndarray]:
-    """A structure's true bits as the encoder would give them: (bits, buckets), the surest first."""
-    q = int(rng.integers(QUALITY))
+def corrupt(on_bits: np.ndarray, noise: dict, rng, q: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """A structure's true bits as the encoder would give them: (bits, buckets), the surest first. q: the quarter of the
+    encoder's molecules to imitate (0 its best), drawn when not given."""
+    q = int(rng.integers(QUALITY)) if q is None else int(q)
     cls = noise["cls"]
     b = (rng.random(len(on_bits))[:, None] > noise["on_cum"][q][cls[on_bits]]).sum(1)
     keep = b > 0
@@ -920,6 +921,142 @@ def margin_report(res: dict) -> list[str]:
 
 
 # ---- training ----------------------------------------------------------------------------------------
+# ---- the probe: where the generator and the encoder part ------------------------------------------------
+def _places_of(cond, truth_on) -> dict:
+    bits, buckets = cond
+    hit = np.isin(bits, truth_on)
+    sure = buckets >= 7
+    return {"filled": int(len(bits)), "true": int(hit.sum()), "recall": float(hit.sum() / max(len(truth_on), 1)),
+            "precision": float(hit.mean()) if len(bits) else 0.0, "sure": int(sure.sum()), "sure_true": int((hit & sure).sum())}
+
+
+def probe(model, vocab: Vocab, cfg: Config, state: dict, pred, folds, out=None, n_role: int = 60, n_write: int = 60, width: int = 256,
+          samples: int = 100, steps: int = 64, guidance: float = 1.5, procs: int = 8, seed: int = 0, dev=None, name: str = "") -> dict:
+    """On panel molecules, the same query mass for all, three kinds of bits side by side: the true ones, the simulated
+    ones (the true bits spoiled by the tables the generator trained on, one draw per quarter of the encoder's
+    molecules) and the encoder's. (1) What the places of the condition hold. (2) G's loss per symbol on the right
+    answer: the simulated bits are what it trained on, so a much higher loss with the encoder's says the simulation
+    does not look like the encoder. (3) What the generator writes for n_write gold molecules with each."""
+    import torch
+    import torch.nn.functional as F
+
+    from casmi26.zero import bench
+
+    dev = dev or next(model.parameters()).device
+    start = time.time()
+    noise = state["noise"]
+    panel = bench.load_panel(folds)
+    s = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "inchikey14", "metric_key"])
+    s = s[s["mol"].isin(set(panel.frame["mol"]))]
+    by_mol = {m: g for m, g in s.groupby("mol")}
+    z = np.load(pred, allow_pickle=False)
+    row = {str(m): j for j, m in enumerate(z["mol"])}
+    rng = np.random.default_rng(seed)
+    chosen = []
+    for role in ("gold", "silver", "bronze"):
+        idx = np.array([i for i, (m, r, ok) in enumerate(zip(panel.frame["mol"], panel.frame["role"], panel.frame["readable"]))
+                        if r == role and ok and str(m) in row], int)
+        if role != "gold" and len(idx) > n_role:
+            idx = np.sort(rng.choice(idx, n_role, replace=False))
+        chosen += idx.tolist()
+    gold = [i for i in chosen if panel.frame["role"].iloc[i] == "gold"]
+    write = set(np.asarray(gold)[np.sort(rng.choice(len(gold), min(n_write, len(gold)), replace=False))].tolist()) if gold else set()
+    kinds = ["true", *[f"sim{q}" for q in range(QUALITY)], "encoder"]
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    model.eval()
+    rows, tasks, wrote = [], [], []
+    for count, i in enumerate(chosen):
+        mol = panel.frame["mol"].iloc[i]
+        j = row[str(mol)]
+        truth = np.flatnonzero(zfp.unpack(panel.fp[i]))
+        mass = float(z["mass"][j]) if np.isfinite(z["mass"][j]) else float(panel.frame["mass"].iloc[i])
+        conds = {"true": condition_from_bits(rng.permutation(truth)), "encoder": condition_from_logits(z["z"][j].astype(np.float32))}
+        for q in range(QUALITY):
+            conds[f"sim{q}"] = corrupt(truth, noise, rng, q)
+        rec = {"i": i, "role": panel.frame["role"].iloc[i], "bits": int(len(truth)),
+               "shown": int((z["z"][j].astype(np.float32) >= math.log(TAU / (1 - TAU))).sum())}
+        for k in kinds:
+            rec.update({f"{k}_{a}": b for a, b in _places_of(conds[k], truth).items()})
+        c0 = clean(panel.frame["smiles"].iloc[i], 0.0, 1e9)
+        ids = vocab.encode(c0[1]) if c0 else None
+        if cfg.kind == "g" and ids is not None and len(ids) <= MAX_LEN - 2:
+            c = {k: torch.from_numpy(v).to(dev) for k, v in pack_conditions([conds[k] for k in kinds], [mass] * len(kinds)).items()}
+            x = torch.tensor([[BOS] + ids + [EOS]], device=dev).expand(len(kinds), -1)
+            with torch.no_grad(), _autocast(dev):
+                mem, mask = model.memory(c["bits"], c["buckets"], c["mass"])
+                logits = model(x[:, :-1], mem, mask)
+            ce = F.cross_entropy(logits.float().transpose(1, 2), x[:, 1:], reduction="none").mean(1).cpu().numpy()
+            rec.update({f"{k}_loss": float(v) for k, v in zip(kinds, ce)})
+        rows.append(rec)
+        if i in write:
+            g = by_mol.get(mol)
+            fast = frozenset(g.loc[g["metric_key"].isin(panel.answers[i]), "inchikey14"].dropna().astype(str)) if g is not None else frozenset()
+            q = int(rng.integers(QUALITY))
+            for k in ("true", f"sim{q}", "encoder"):
+                df, st = generate(model, vocab, cfg.kind, conds[k], mass, state["canvas"], dev, width, samples, steps, guidance, gen)
+                tasks.append((df["smiles"].tolist(), panel.answers[i], fast))
+                wrote.append({"i": i, "bits": k if k in ("true", "encoder") else "sim", "right_mass": st["right_mass"], "valid": st["valid"]})
+        if count and count % 100 == 0:
+            log(f"probe: {count:,} of {len(chosen):,} molecules, {(time.time() - start) / 60:.1f} minutes")
+    if procs > 1 and len(tasks) > 8:
+        from multiprocessing import get_context
+
+        with get_context("spawn").Pool(procs) as pool:
+            places = pool.map(_place, tasks, chunksize=4)
+    else:
+        places = [_place(t) for t in tasks]
+    t = pd.DataFrame(rows)
+    w = pd.DataFrame(wrote)
+    res = {"name": name, "kind": cfg.kind, "molecules": int(len(t)), "true_bits": float(t["bits"].median()) if len(t) else 0.0,
+           "shown": float(t["shown"].median()) if len(t) else 0.0, "places": {}, "loss": {}, "written": {},
+           "minutes": round((time.time() - start) / 60, 1)}
+    for k in kinds:
+        if len(t):
+            res["places"][k] = {a: float(t[f"{k}_{a}"].median()) for a in ("filled", "true", "recall", "precision", "sure", "sure_true")}
+        if len(t) and f"{k}_loss" in t:
+            v = t[f"{k}_loss"].dropna().to_numpy()
+            res["loss"][k] = {"median": float(np.median(v)), "q25": float(np.quantile(v, 0.25)), "q75": float(np.quantile(v, 0.75)), "n": int(len(v))}
+    if len(w):
+        w["place"] = places
+        for k in ("true", "sim", "encoder"):
+            r = w[w["bits"] == k]
+            res["written"][k] = {**_summary(r["place"].to_numpy()), "right_mass": float(r["right_mass"].mean()), "valid": float(r["valid"].mean())}
+    if out is not None:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        (Path(out) / "probe.json").write_text(json.dumps(res, indent=1) + "\n")
+        t.to_parquet(Path(out) / "probe_rows.parquet", index=False)
+    return res
+
+
+def probe_report(res: dict) -> list[str]:
+    label = f"ZGEN {res.get('name') or res['kind']} probe"
+    out = [f"{label} | {res['molecules']:,} panel molecules, medians; a molecule has {res['true_bits']:.0f} true bits and the encoder gives "
+           f"{res['shown']:.0f} bits {TAU} or more; a condition has {MAX_BITS} places; the simulated bits: best quarter to worst"]
+    sims = [f"sim{q}" for q in range(QUALITY)]
+    pl = res["places"]
+    if pl:
+        def cell(k):
+            p_ = pl[k]
+            return (f"{p_['true']:.0f} true of {p_['filled']:.0f} filled ({p_['recall']:.0%} of the molecule's); sure places (0.7 or more) "
+                    f"{p_['sure']:.0f}, true {p_['sure_true']:.0f}")
+        out.append(f"{label} | the places, the encoder's bits: {cell('encoder')}")
+        out.append(f"{label} | the places, simulated bits: " + " | ".join(cell(k) for k in sims))
+    lo = res["loss"]
+    if lo:
+        out.append(f"{label} | loss per symbol on the right answer ({lo['encoder']['n']} molecules): true bits {lo['true']['median']:.2f} | simulated "
+                   + " / ".join(f"{lo[k]['median']:.2f}" for k in sims)
+                   + f" | the encoder's {lo['encoder']['median']:.2f} (a quarter under {lo['encoder']['q25']:.2f}, a quarter over {lo['encoder']['q75']:.2f})")
+    wr = res["written"]
+    if wr:
+        def cell2(k):
+            return (f"in 100 {wr[k]['in100']:.1%}, first {wr[k]['in1']:.1%}, MRR@25 {wr[k]['mrr25']:.3f}, writings of the query's mass "
+                    f"{wr[k]['right_mass']:.0%}")
+        out.append(f"{label} | written for {wr['encoder']['n']} gold molecules (the query's mass for all): true bits: {cell2('true')} | simulated bits: "
+                   f"{cell2('sim')} | the encoder's bits: {cell2('encoder')}")
+    out.append(f"{label} | {res['minutes']:.0f} minutes")
+    return out
+
+
 def noise_from(pred, folds) -> dict:
     """The noise tables from the encoder's out-of-fold predictions on the panel, gold left out."""
     from casmi26.zero import bench
@@ -1155,7 +1292,14 @@ def cli(argv=None) -> None:
     m.add_argument("--folds", required=True)
     m.add_argument("--out", default=None)
     m.add_argument("--device", default=None)
-    for p in (t, m):
+    pr = sub.add_parser("probe")
+    pr.add_argument("--ckpt", required=True)
+    pr.add_argument("--pred", required=True)
+    pr.add_argument("--folds", required=True)
+    pr.add_argument("--out", default=None)
+    pr.add_argument("--device", default=None)
+    pr.add_argument("--n-write", type=int, default=None, help="gold molecules the generator writes for, with each kind of bits (default 60)")
+    for p in (t, m, pr):
         p.add_argument("--test-n", type=int, default=None, help="silver and bronze molecules of the margin test (gold: all)")
         p.add_argument("--test-true", type=int, default=None)
         p.add_argument("--test-gold", type=int, default=None, help="gold molecules of the margin test (default: all; rehearsals take a few)")
@@ -1180,6 +1324,13 @@ def cli(argv=None) -> None:
 
     dev = torch.device(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model, vocab, cfg, state = load(a.ckpt, dev)
+    if a.cmd == "probe":
+        keep = {k: v for k, v in test.items() if k in ("n_role", "width", "samples", "steps", "guidance", "procs")}
+        if a.n_write is not None:
+            keep["n_write"] = a.n_write
+        for line in probe_report(probe(model, vocab, cfg, state, a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), **keep)):
+            print(line, flush=True)
+        return
     res = margin_test(model, vocab, cfg, state["canvas"], a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), **test)
     for line in margin_report(res):
         print(line, flush=True)

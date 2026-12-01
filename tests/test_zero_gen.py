@@ -194,3 +194,22 @@ def test_the_margin_test_can_take_a_few_gold():
     import inspect
 
     assert inspect.signature(gen.margin_test).parameters["n_gold"].default == 0
+
+
+def test_the_probe_s_pieces():
+    """A quarter of the encoder can be asked for by name, and the places of a condition are counted against the truth."""
+    rng = np.random.default_rng(1)
+    truth = rng.random((300, zfp.NBITS)) < 0.02
+    prob = np.where(truth, rng.beta(5, 2, truth.shape), rng.beta(1, 60, truth.shape))
+    bad = rng.random(300) < 0.5                                       # half of the molecules: the encoder knows nothing
+    prob[bad] = rng.beta(1, 8, (int(bad.sum()), zfp.NBITS))
+    noise = gen.fit_noise(truth, prob)
+    on = np.flatnonzero(truth[0])
+    best = [gen._places_of(gen.corrupt(on, noise, rng, 0), on) for _ in range(40)]
+    worst = [gen._places_of(gen.corrupt(on, noise, rng, gen.QUALITY - 1), on) for _ in range(40)]
+    assert np.mean([b["recall"] for b in best]) > np.mean([w["recall"] for w in worst]) + 0.2
+    assert np.mean([b["precision"] for b in best]) > np.mean([w["precision"] for w in worst])
+    got = gen._places_of((np.array([1, 2, 3, 4]), np.array([9, 8, 3, 1])), np.array([2, 4, 50]))
+    assert got == {"filled": 4, "true": 2, "recall": 2 / 3, "precision": 0.5, "sure": 2, "sure_true": 1}
+    assert "probe" in gen.probe_report({"name": "g", "kind": "g", "molecules": 0, "true_bits": 0.0, "shown": 0.0, "places": {}, "loss": {},
+                                        "written": {}, "minutes": 0.0})[0]
