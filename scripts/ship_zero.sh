@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -14,7 +14,19 @@
 #               ranker (a pack made with ZPACK_PUB=1, after cluster/zero_pub.sh and cluster/zero_pubcol.sh): next to
 #               main, it says what that column is worth on the board. chainpub and chain4pub are chain and chain4 with
 #               that column (a pack made with ZPACK_GATE and ZPACK_PUB=1): next to chain and chain4, they say what the
-#               column is worth on top of the gate. Each list has a kernel of its own, casmi26-z-LIST
+#               column is worth on top of the gate. Two lists have lane 5, the generator that writes structures
+#               from the encoder's bits (casmi26.zero.lane5; its weights are the dataset casmi26-zero-gen, which
+#               cluster/zero_gen_pack.sh uploads; their kernels run with a GPU): gen is the writings alone, and
+#               says on the board what the lane holds; chain4g is chain4 with each molecule's first N writings
+#               from place K on (--at K --take N: the rule gen worth measures on the bench; 3 and 3 when left
+#               out). --sure T reads how sure the generator is: a molecule whose first writing has probability T
+#               or more takes --sure-take writings from place --sure-at on instead (1 and 1 when left out), and
+#               --take may then be 0, which leaves the other lists as they are. --width W is the width of the
+#               generator's beam (256, the bench's, when left out; what the kernel wrote then lands in a folder
+#               of its own, kout-...-wW). --rerank L orders a molecule's writings by what the encoder says of
+#               each for this query plus L times the generator's log-probability (casmi26.zero.lane5 measure
+#               says on the bench what each L is worth; without it, the generator's own order; folder
+#               kout-...-rL). Each list has a kernel of its own, casmi26-z-LIST
 #               (casmi26-z-main, casmi26-z-known, ...), clear of the datasets' names: the first push, under the
 #               pack's own name casmi26-zero, was answered 409 Conflict.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
@@ -35,8 +47,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK=""
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -44,13 +56,35 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --no-wheel) WHEEL=0; shift ;;
     --resume) RESUME="${2:-}"; WHEEL=0; shift 2 ;;
     --run) RUN="${2:-}"; shift 2 ;;
+    --at) AT="${2:-}"; shift 2 ;;
+    --take) TAKE="${2:-}"; shift 2 ;;
+    --sure) SURE="${2:-}"; shift 2 ;;
+    --sure-at) SURE_AT="${2:-}"; shift 2 ;;
+    --sure-take) SURE_TAKE="${2:-}"; shift 2 ;;
+    --width) WIDTH="${2:-}"; shift 2 ;;
+    --rerank) RERANK="${2:-}"; shift 2 ;;
     *) echo "unknown option $1"; echo "$usage"; exit 2 ;;
   esac
 done
 [[ $# == 1 && -n "$1" ]] || { echo "$usage"; exit 2; }
 MSG="$1"
-case "$LIST" in main|known|library|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--list is main, known, library, derived, chain, chain4, pub, chainpub or chain4pub, not '$LIST'"; exit 2 ;; esac
-GATED=0; case "$LIST" in main|derived|chain|chain4|pub|chainpub|chain4pub) GATED=1 ;; esac   # the lists that read the PubChem table
+case "$LIST" in main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g) ;; *) echo "--list is main, known, library, derived, chain, chain4, pub, chainpub, chain4pub, gen or chain4g, not '$LIST'"; exit 2 ;; esac
+# a list with lane 5: BASE is the list the writings come into (none for gen, the writings alone)
+G5=0 BASE="$LIST"; case "$LIST" in gen) G5=1 BASE="" ;; chain4g) G5=1 BASE=chain4 ;; esac
+GATED=0; case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) GATED=1 ;; esac   # the lists that read the PubChem table
+[[ "$AT" =~ ^[1-9][0-9]?$ && "$TAKE" =~ ^(0|[1-9][0-9]?)$ && "$SURE_AT" =~ ^[1-9][0-9]?$ && "$SURE_TAKE" =~ ^[1-9][0-9]?$ ]] || {
+  echo "--at, --sure-at and --sure-take are whole numbers from 1 on, --take from 0 on"; exit 2; }
+[[ "$SURE" =~ ^(0|1|0?\.[0-9]+|0\.0|1\.0)$ ]] || { echo "--sure is a probability, like 0.9"; exit 2; }
+SURE=$(awk -v x="$SURE" 'BEGIN { printf "%g", x }')          # as the kernel's log writes it
+if [[ "$SURE" == 0 && "$TAKE" == 0 ]]; then echo "--take 0 needs --sure: nothing would come into any list"; exit 2; fi
+[[ "$SURE" == 0 ]] && SURE_PY=0.0 || SURE_PY="$SURE"
+[[ "$WIDTH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "--width is the beam's width, a whole number up to 9999"; exit 2; }
+RERANK_PY=-1.0
+if [[ -n "$RERANK" ]]; then
+  [[ "$RERANK" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] || { echo "--rerank is the generator's weight next to the encoder's match: 0 or more, like 0.2"; exit 2; }
+  RERANK=$(awk -v x="$RERANK" 'BEGIN { printf "%g", x }')      # as the kernel's log writes it
+  RERANK_PY=$(awk -v x="$RERANK" 'BEGIN { printf "%.6f", x }')
+fi
 [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || { echo "--resume takes the kernel's version, a number"; exit 2; }
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
@@ -62,6 +96,8 @@ PACK="casmi26-zero${RUN:+-$RUN}"
 KERNEL="casmi26-z-$LIST${RUN:+-$RUN}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
 ID="$OWNER/$KERNEL"
 OUTDIR="kout-${PACK#casmi26-}"; [[ "$LIST" == main ]] || OUTDIR="$OUTDIR-$LIST"
+[[ "$WIDTH" == 256 ]] || OUTDIR="$OUTDIR-w$WIDTH"
+[[ -z "$RERANK" ]] || OUTDIR="$OUTDIR-r$RERANK"
 WHL="kaggle/code-dataset/casmi26-$VERSION-py3-none-any.whl"
 [[ -f kaggle/zero/zero.py ]] || { echo "no kaggle/zero/zero.py"; exit 1; }
 
@@ -79,7 +115,8 @@ from pathlib import Path
 
 wheel = zipfile.ZipFile(sys.argv[1])
 names = sorted(n for n in wheel.namelist() if n.startswith("casmi26/") and n.endswith(".py"))
-need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp", "lane4", "derive", "ensemble")]
+need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp", "lane4", "derive", "ensemble",
+                                         "gen", "lane5")]
 need += [f"casmi26/{n}.py" for n in ("data", "spectra", "databases", "metric", "submission", "paths")]
 missing = [n for n in need if n not in names]
 if missing:
@@ -109,11 +146,13 @@ if [[ -z "$RESUME" ]]; then
   say "what the kernel attaches"
   need=("$PACK" casmi26-wheels)
   if (( GATED )); then need+=(casmi26-zero-db); fi
+  if (( G5 )); then need+=(casmi26-zero-gen); fi
   for d in "${need[@]}"; do
     status=$(uv run kaggle datasets status "$OWNER/$d" 2>&1 || true)
     if [[ "$status" != *ready* ]]; then
       echo "  $d is not ready on Kaggle: $(tail -1 <<<"$status")"
       echo "  the pack and the PubChem table are uploaded by the cluster: bash cluster/zero_pack.sh --submit"
+      echo "  the generator's weights (casmi26-zero-gen) too: bash cluster/zero_gen_pack.sh, as a job"
       exit 1
     fi
     echo "  $d: ready"
@@ -121,22 +160,30 @@ if [[ -z "$RESUME" ]]; then
 
   K=$(mktemp -d)
   trap 'rm -rf "$K"' EXIT
-  sed -e "s/^LIST = .*/LIST = \"$LIST\"/" -e "s/^PACK = .*/PACK = \"$PACK\"/" kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\")$" "$K/zero.py") != 2 ]]; then
-    echo "kaggle/zero/zero.py has no LIST and PACK lines to set"; exit 1
+  sed -e "s/^LIST = .*/LIST = \"$LIST\"/" -e "s/^PACK = .*/PACK = \"$PACK\"/" -e "s/^AT = [0-9]*/AT = $AT/" -e "s/^TAKE = [0-9]*/TAKE = $TAKE/" \
+    -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
+    -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" \
+    kaggle/zero/zero.py > "$K/zero.py"
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?)$" "$K/zero.py") != 9 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH and RERANK lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
-  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$LIST" "$COMP" "$IMAGE" <<'EOF'
+  # a list with lane 5 runs with a GPU: Kaggle's T4s (ZERO_GPU names another machine; empty leaves the choice to Kaggle)
+  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" <<'EOF'
 import json
 import sys
 
-folder, owner, kernel, pack, which, comp, image = sys.argv[1:8]
+folder, owner, kernel, pack, which, comp, image, lane5, machine = sys.argv[1:10]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
 data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub") else [])
+if lane5 == "1":
+    data.append(f"{owner}/casmi26-zero-gen")
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
-        "is_private": True, "enable_gpu": False, "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
+        "is_private": True, "enable_gpu": lane5 == "1", "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
+if lane5 == "1" and machine:
+    meta["machine_shape"] = machine
 if image:  # the image our RDKit wheel was built for (kaggle/docker_image.txt, see scripts/ship.sh --image-from)
     meta["docker_image"] = image
 json.dump(meta, open(folder + "/kernel-metadata.json", "w"), indent=2)
@@ -158,7 +205,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -220,11 +267,13 @@ refuse() { if grep -qF -- "$2" "$TXT"; then echo "  FAIL  $1 (found: $2)"; ok=1;
 expect "the code of the wheel built here" "ZINFER code $CODE "
 expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
 if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
-if [[ "$LIST" == derived || "$LIST" == chain4 || "$LIST" == chain4pub ]]; then expect "the derivatives are in the list" ", D by its "; fi
-if [[ "$LIST" == chain* ]]; then expect "the list follows the gate's chain" "the list $LIST follows it at strength "; fi
-if [[ "$LIST" == pub ]]; then expect "the list follows the public column" "the list pub follows it: its first structure is another than main's for "; fi
-if [[ "$LIST" == chain*pub ]]; then expect "the list follows the public column" "the list $LIST follows it: with the constants, its first structure is another than "; fi
-if grep -qF "ZINFER encoders: " "$TXT"; then   # a pack of several encoders read as one (cluster/zero_ens.sh): each is named with its copy
+if [[ "$BASE" == derived || "$BASE" == chain4 || "$BASE" == chain4pub ]]; then expect "the derivatives are in the list" ", D by its "; fi
+if [[ "$BASE" == chain* ]]; then expect "the list follows the gate's chain" "the list $BASE follows it at strength "; fi
+if [[ "$BASE" == pub ]]; then expect "the list follows the public column" "the list pub follows it: its first structure is another than main's for "; fi
+if [[ "$BASE" == chain*pub ]]; then expect "the list follows the public column" "the list $BASE follows it: with the constants, its first structure is another than "; fi
+if [[ -z "$BASE" ]]; then
+  :   # the writings alone: the encoders are read by lane 5, which says nothing of their copies
+elif grep -qF "ZINFER encoders: " "$TXT"; then   # a pack of several encoders read as one (cluster/zero_ens.sh): each is named with its copy
   expect "the pack's encoders, read as one" " encoders read as one ("
   folds="$(grep -m1 -F "ZINFER encoders: " "$TXT" | grep -oE "[A-Za-z0-9_]+ fold" | sed 's/ fold$//' | tr '\n' ' ' || true)"
   [[ -z "$folds" ]] || echo "  note  fold copies in the pack, of ${folds% }: no all copy of them was trained (cluster/zero_all.sh trains it)"
@@ -234,8 +283,28 @@ fi
 expect "the list asked for" "ZINFER list $LIST "
 expect "submission written" "ZINFER SUBMISSION written"
 expect "no molecule broke a step, no step fell back" "ZINFER molecules that broke a step: 0 | steps that fell back: 0"
-expect "the lists compared with the cluster's" "ZINFER rehearsal: the same first structure as on the cluster for"
-refuse "the lists are the cluster's" "DIFFERENT"
+if [[ -n "$BASE" ]]; then
+  expect "the lists compared with the cluster's" "ZINFER rehearsal: the same first structure as on the cluster for"
+  refuse "the lists are the cluster's" "DIFFERENT"
+fi
+if (( G5 )); then
+  expect "the generator as the cluster wrote it" "gen.pt of the size the cluster wrote"
+  refuse "the kernel had a GPU" "GPU: NONE"
+  expect "lane 5 wrote" "ZINFER lane 5: "
+  expect "the beam was $WIDTH wide, on the GPU" "| beam $WIDTH on cuda"
+  if [[ -n "$RERANK" ]]; then expect "the writings were ordered with the encoder's match" "ZINFER lane 5 order: the encoder's match + $RERANK x the generator's log-probability"; fi
+  expect "the generator was tuned on the whole panel" "tuned on the whole panel"
+  if [[ -z "$BASE" ]]; then
+    expect "the list is the writings alone" "ZINFER lane 5 alone: "
+  else
+    expect "the writings came into the list $BASE" "ZINFER lane 5 in the list: the first $TAKE writings from place $AT on"
+    expect "no molecule broke lane 5" "ZINFER lane 5 molecules that broke: 0"
+    if [[ "$SURE" != 0 ]]; then
+      expect "the rule read how sure the generator is" "sure at $SURE or more, "
+      expect "the sure molecules' writings went where asked" "take the first $SURE_TAKE writings from place $SURE_AT on"
+    fi
+  fi
+fi
 expect "the run reached its end" "ZINFER DONE list $LIST"
 refuse "no failed step" "FAILED"
 refuse "no fallback" "FALLBACK"
