@@ -13,6 +13,8 @@
 # generators have never seen. Before the long runs, a rehearsal of each on its GPU with a tiny model, first step to
 # last file: a run whose rehearsal fails does not start, the other does. The log ends with the lines to read (ZGEN).
 # Launched again, it trains only what is missing; a run that has its model and no margin test gets the test alone.
+# A training that was cut (the node went down, PBS started the job again) goes on from its last saved weights, saved
+# every half hour: the minutes they were trained for count as done, and train.log keeps its first part.
 # While it trains, from the login node: tail -2 /work/$USER/casmi-results/zero/gen-g1/train.log
 # ZGEN_RUNS: the runs, kind:name, the first on GPU 0 and the second on GPU 1 (default "g:g1 f:f1"); ZGEN_MINUTES: the
 # minutes of training (default 740: with the margin test the job fits in 15 hours); ZGEN_HOURS, ZGEN_HOST (gpu01);
@@ -140,20 +142,25 @@ one() {   # g kind name: rehearsal, then the run; what is there is left alone
       --procs "$KP" $(test_args "$kind") >> "$out/train.log" 2>&1 || { echo "ZGEN FAILED $name: the margin test (tail $out/train.log)"; tail -5 "$out/train.log"; return 1; }
     return 0
   fi
+  local resume=() again=""
+  if [ -s "$out/gen.pt" ]; then   # weights and no gen.json: a training that was cut
+    resume=(--resume); again="; it goes on from the weights saved $(date -r "$out/gen.pt" '+%m-%d %H:%M')"
+  fi
   echo "[$(date -Is)] $name on GPU $g: rehearsal"
   rm -rf "$out/rehearsal"
   CUDA_VISIBLE_DEVICES="$(vis "$g")" "$ZPY" -m casmi26.zero.gen train --data "$D" --out "$out/rehearsal" --kind "$kind" --name "$name" --steps 40 \
-    --dim 64 --layers 2 --heads 4 --ff 128 --batch 32 --workers 2 --device "$dev" "${pred[@]}" --test-n 3 --test-true 3 --width 8 --samples 8 \
+    --dim 64 --layers 2 --heads 4 --ff 128 --batch 32 --workers 2 --device "$dev" "${pred[@]}" --test-n 3 --test-true 3 --test-gold 3 --width 8 --samples 8 \
     --flow-steps 8 --procs 2 > "$out/rehearsal.log" 2>&1
   rc=$?
   if [ "$rc" != 0 ] || [ ! -s "$out/rehearsal/gen.pt" ]; then
     echo "ZGEN FAILED $name: its rehearsal (exit $rc), the run does not start. The end of $out/rehearsal.log:"; tail -15 "$out/rehearsal.log"; return 1
   fi
   rm -rf "$out/rehearsal"
-  echo "[$(date -Is)] $name on GPU $g: rehearsal passed; $minutes minutes of training, then the margin test (tail -2 $out/train.log)"
+  echo "[$(date -Is)] $name on GPU $g: rehearsal passed; $minutes minutes of training$again, then the margin test (tail -2 $out/train.log)"
+  [ "${#resume[@]}" -gt 0 ] && echo "---- [$(date -Is)] the training goes on" >> "$out/train.log" || : > "$out/train.log"
   # shellcheck disable=SC2046,SC2086
   CUDA_VISIBLE_DEVICES="$(vis "$g")" "$ZPY" -m casmi26.zero.gen train --data "$D" --out "$out" --kind "$kind" --name "$name" --minutes "$minutes" \
-    --workers "$WK" --device "$dev" "${pred[@]}" --procs "$KP" $(test_args "$kind") ${ZGEN_ARGS:-} > "$out/train.log" 2>&1
+    --workers "$WK" --device "$dev" "${pred[@]}" --procs "$KP" $(test_args "$kind") ${resume[@]+"${resume[@]}"} ${ZGEN_ARGS:-} >> "$out/train.log" 2>&1
   rc=$?
   [ "$rc" = 0 ] && [ -s "$out/gen.pt" ] || { echo "ZGEN FAILED $name: the training (exit $rc). The end of $out/train.log:"; tail -15 "$out/train.log"; return 1; }
   echo "[$(date -Is)] $name: done"

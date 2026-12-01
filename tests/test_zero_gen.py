@@ -156,3 +156,41 @@ def test_a_generator_learns_its_structures(data, tmp_path, kind):
         hits += bool(len(df)) and df["smiles"].iloc[0] == t.smiles(i)
         assert st["writings"] > 0
     assert hits >= (6 if kind == "g" else 4), hits
+
+
+def test_a_cut_training_goes_on(data, tmp_path):
+    """A run that was cut goes on from its saved weights: the steps and the minutes before count as done."""
+    root, _ = data
+    small = {"dim": 32, "layers": 1, "heads": 2, "ff": 64, "cond_layers": 1, "batch": 8, "lr": 1e-3}
+    out = tmp_path / "g"
+    first = gen.train(root / "data", out, kind="g", steps=120, workers=0, device="cpu", overrides=small, name="gt")
+    state = torch.load(out / "gen.pt", weights_only=False)
+    assert first["resumed_at_step"] == 0 and state["step"] == 120 and state["seen"] == first["structures_seen"] and state["seconds"] > 0
+    again = gen.train(root / "data", out, kind="g", steps=200, workers=0, device="cpu", overrides=small, name="gt", resume=True)
+    assert again["resumed_at_step"] == 120 and again["steps"] == 200 and again["structures_seen"] > first["structures_seen"]
+    assert again["curve"][-1]["loss"] < first["curve"][0]["loss"]                 # it did not start again from nothing
+    # without --resume the same folder starts from the first step
+    assert gen.train(root / "data", out, kind="g", steps=30, workers=0, device="cpu", overrides=small)["resumed_at_step"] == 0
+    # another model in the folder is refused
+    with pytest.raises(SystemExit):
+        gen.train(root / "data", out, kind="f", steps=40, workers=0, device="cpu", overrides=small, resume=True)
+    # weights saved before the minutes were kept (the first night's): their minutes are measured from the pace
+    state = torch.load(out / "gen.pt", weights_only=False)
+    state["step"] = 400
+    for k in ("seconds", "seen"):
+        state.pop(k)
+    torch.save(state, out / "gen.pt")
+    import time
+
+    start = time.time()
+    res = gen.train(root / "data", out, kind="g", minutes=0.2, workers=0, device="cpu", overrides=small, resume=True)
+    took = time.time() - start
+    assert res["resumed_at_step"] == 400 and res["steps"] - 400 >= gen.PACE[1] and abs(res["minutes"] - 0.2) < 0.03
+    assert took < 0.2 * 60 - 0.5                                                  # the steps before were counted as minutes done
+    assert torch.load(out / "gen.pt", weights_only=False)["seconds"] >= 0.2 * 60 - 1
+
+
+def test_the_margin_test_can_take_a_few_gold():
+    import inspect
+
+    assert inspect.signature(gen.margin_test).parameters["n_gold"].default == 0

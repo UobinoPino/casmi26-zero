@@ -70,6 +70,7 @@ KEEP = 100                        # structures kept per molecule
 ELEMENTS = frozenset(("C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I"))
 TOKEN = re.compile(r"\[[^\]]+\]|Br|Cl|%\d\d|[BCNOSPFIbcnosp]|\d|[()=#\-+\\/:~.@*$]")
 NFREQ = 32
+PACE = (50, 250)             # a training taken up from weights without their minutes measures its pace between these steps
 
 
 def log(message: str) -> None:
@@ -834,7 +835,7 @@ def _summary(places: np.ndarray) -> dict:
 
 def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n_role: int = 300, n_true: int = 150,
                 width: int = 256, samples: int = 100, steps: int = 64, guidance: float = 1.5, procs: int = 8, seed: int = 0,
-                dev=None, name: str = "") -> dict:
+                dev=None, name: str = "", n_gold: int = 0) -> dict:
     import torch
 
     from casmi26.zero import bench
@@ -855,8 +856,9 @@ def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n
     chosen = []
     for role in ("gold", "silver", "bronze"):
         idx = np.array([i for i, (m, r) in enumerate(zip(panel.frame["mol"], panel.frame["role"])) if r == role and str(m) in row], int)
-        if role != "gold" and len(idx) > n_role:
-            idx = np.sort(rng.choice(idx, n_role, replace=False))
+        cap = n_role if role != "gold" else n_gold                  # gold: all of it, unless a rehearsal asks for a few
+        if cap and len(idx) > cap:
+            idx = np.sort(rng.choice(idx, cap, replace=False))
         chosen += idx.tolist()
     true_set = set(np.array(chosen)[np.sort(rng.choice(len(chosen), min(n_true, len(chosen)), replace=False))].tolist()) if chosen else set()
     gen = torch.Generator(device=dev).manual_seed(seed)
@@ -976,7 +978,9 @@ def held_check(model, table: Table, cfg: Config, dev, n: int = 48, seed: int = 0
 
 def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pred=None, folds=None, workers: int = 8, seed: int = 0,
           device: str | None = None, check_minutes: float = 90.0, overrides: dict | None = None, test: dict | None = None,
-          name: str = "") -> dict:
+          name: str = "", resume: bool = False, save_minutes: float = 30.0) -> dict:
+    """resume: when OUT/gen.pt is there (a run the node cut short), the training goes on from those weights, and the
+    minutes they were trained for count as done. The weights are saved every save_minutes, so that is the most a cut costs."""
     import torch
 
     out = Path(out)
@@ -992,6 +996,21 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
     noise = noise_from(pred, folds) if pred and folds and Path(pred).exists() else default_noise()
     print(noise_report(noise), flush=True)
     model = build_model(cfg).to(dev)
+    step0, seen0, past = 0, 0, 0.0          # past: the seconds trained before this launch; None until they are measured
+    if resume and (out / "gen.pt").exists():
+        old = torch.load(out / "gen.pt", map_location="cpu", weights_only=False)
+        was = Config(**old["cfg"])
+        same = all(getattr(was, k) == getattr(cfg, k) for k in ("kind", "dim", "layers", "heads", "ff", "cond_layers", "vocab"))
+        if not same or old["tokens"] != table.vocab.tokens[len(SPECIAL):]:
+            raise SystemExit(f"ZGEN FAILED: {out / 'gen.pt'} is another model ({was.kind}, {was.dim} wide, {was.layers} layers, "
+                             f"{was.vocab} symbols): it cannot be trained on as {kind}. Move it away to start again")
+        model.load_state_dict(old["model"])
+        step0 = int(old.get("step", 0))
+        seen0 = int(old.get("seen", step0 * cfg.batch))
+        past = float(old["seconds"]) if old.get("seconds") is not None else None
+        log(f"{name or kind}: the training goes on from {out / 'gen.pt'}: step {step0:,}"
+            + (f", {past / 60:.0f} minutes done" if past is not None else ", its minutes are measured from the first steps"))
+        del old
     ema = copylib.deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
@@ -1002,23 +1021,37 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
     rest = [p for n_, p in model.named_parameters() if p.ndim < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}, {"params": rest, "weight_decay": 0.0}], lr=cfg.lr,
                             betas=(0.9, 0.98))
-    stream = make_stream(table, noise, cfg, seed)
+    stream = make_stream(table, noise, cfg, seed + step0)          # after a cut, other examples than the first time
     loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
                                          persistent_workers=False)
     amp = dev.type == "cuda"
     budget = minutes * 60.0
-    t0 = last = time.time()
+    t0 = last = last_save = time.time()
     next_check = check_minutes * 60.0
-    step, seen, agg, since = 0, 0, 0.0, 0
+    step, seen, agg, since, mark = step0, seen0, 0.0, 0, 0.0
+    if steps and past is None:
+        past = 0.0                                     # a run counted in steps needs no minutes
     curve = []
     model.train()
     batches = iter(loader)
+
+    def extra(now: float) -> dict:
+        return {"step": step, "name": name, "seen": seen, "seconds": round((past or 0.0) + now - t0, 1)}
+
     while True:
         elapsed = time.time() - t0
-        frac = step / steps if steps else elapsed / max(budget, 1e-9)
-        if frac >= 1.0:
+        if past is None and step - step0 == PACE[0]:
+            mark = elapsed                             # the loader's first seconds are not the pace
+        if past is None and step - step0 >= PACE[1]:   # weights saved before the minutes were kept: at this pace, their steps took
+            past = step0 * (elapsed - mark) / (PACE[1] - PACE[0])
+            log(f"{name or kind}: at this pace the {step0:,} steps before took {past / 60:.0f} minutes: they count as done")
+        frac = step / steps if steps else ((past or 0.0) + elapsed) / max(budget, 1e-9)
+        if frac >= 1.0 and not (past is None and step0):
             break
+        frac = min(frac, 1.0)
         lr = cfg.lr * (frac / cfg.warmup if frac < cfg.warmup else 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * (frac - cfg.warmup) / (1 - cfg.warmup))))
+        if step0:
+            lr *= min(1.0, (step - step0 + 1) / 300.0)             # the optimiser starts again: its first steps are small
         for group in opt.param_groups:
             group["lr"] = lr
         b = {k: v.to(dev, non_blocking=True) for k, v in next(batches).items()}
@@ -1041,10 +1074,10 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
         agg += float(loss.detach())
         since += 1
         now = time.time()
-        if now - last >= 120 or step == 1:
-            log(f"step {step:,} | loss {agg / since:.4f} | {seen / max(now - t0, 1e-9):,.0f} structures/s | lr {lr:.2e} | "
-                f"{(now - t0) / 60:.0f} of {minutes:.0f} minutes")
-            curve.append({"step": step, "minutes": round((now - t0) / 60, 1), "loss": round(agg / since, 4)})
+        if now - last >= 120 or step == step0 + 1:
+            log(f"step {step:,} | loss {agg / since:.4f} | {(seen - seen0) / max(now - t0, 1e-9):,.0f} structures/s | lr {lr:.2e} | "
+                f"{((past or 0.0) + now - t0) / 60:.0f} of {minutes:.0f} minutes")
+            curve.append({"step": step, "minutes": round(((past or 0.0) + now - t0) / 60, 1), "loss": round(agg / since, 4)})
             agg, since, last = 0.0, 0, now
         if now - t0 >= next_check:
             next_check += check_minutes * 60.0
@@ -1053,19 +1086,26 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
                 curve[-1].update({"held_first": c["first"], "held_anywhere": c["anywhere"]})
             log(f"step {step:,} | held structures, true bits ({c['n']}): written first {c['first']:.0%}, written at all {c['anywhere']:.0%}, "
                 f"writings readable {c['valid']:.0%}")
-            save(out / "gen.pt", ema, cfg, table, noise, {"step": step, "name": name})
+            save(out / "gen.pt", ema, cfg, table, noise, extra(time.time()))
+            last_save = time.time()
             model.train()
+        elif now - last_save >= save_minutes * 60.0:
+            save(out / "gen.pt", ema, cfg, table, noise, extra(now))
+            last_save = now
     stop = getattr(batches, "_shutdown_workers", None)          # the stream is endless: its workers are told to stop
     if stop:
         stop()
     del batches, loader
+    end = time.time()
     check = held_check(ema, table, cfg, dev, seed=seed)
-    save(out / "gen.pt", ema, cfg, table, noise, {"step": step, "name": name})
-    res = {"name": name, "kind": kind, "steps": step, "structures_seen": seen, "minutes": round((time.time() - t0) / 60, 1), "parameters": params,
-           "per_second": round(seen / max(time.time() - t0, 1e-9)), "held": check, "curve": curve, "cfg": asdict(cfg), "noise_n": noise.get("n", 0)}
+    save(out / "gen.pt", ema, cfg, table, noise, extra(end))
+    res = {"name": name, "kind": kind, "steps": step, "structures_seen": seen, "minutes": round(((past or 0.0) + end - t0) / 60, 1),
+           "parameters": params, "per_second": round((seen - seen0) / max(end - t0, 1e-9)), "held": check, "curve": curve, "cfg": asdict(cfg),
+           "noise_n": noise.get("n", 0), "resumed_at_step": step0}
     label = f"{name or kind} ({'one symbol at a time' if kind == 'g' else 'flow matching'})"
     print(f"ZGEN {label}: {step:,} steps, {seen / 1e6:.1f} million examples ({seen / max(len(table), 1):.1f} passes) in {res['minutes']:.0f} "
-          f"minutes, {res['per_second']:,} structures/s, {params / 1e6:.1f} million parameters", flush=True)
+          f"minutes, {res['per_second']:,} structures/s, {params / 1e6:.1f} million parameters"
+          + (f"; cut once and taken up again at step {step0:,}" if step0 else ""), flush=True)
     print(f"ZGEN {label} | held structures with their true bits ({check['n']}): written first {check['first']:.0%}, written at all "
           f"{check['anywhere']:.0%}, writings readable {check['valid']:.0%}", flush=True)
     (out / "gen.json").write_text(json.dumps(res, indent=1) + "\n")     # the model is whole: the margin test can be run again alone
@@ -1105,6 +1145,8 @@ def cli(argv=None) -> None:
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--device", default=None)
     t.add_argument("--check-minutes", type=float, default=90.0)
+    t.add_argument("--save-minutes", type=float, default=30.0, help="the weights are saved this often: what a cut of the job costs at most")
+    t.add_argument("--resume", action="store_true", help="go on from OUT/gen.pt when it is there (a run the node cut short)")
     for name, kind in (("dim", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float), ("np-weight", float)):
         t.add_argument(f"--{name}", type=kind, default=None)
     m = sub.add_parser("margin")
@@ -1116,6 +1158,7 @@ def cli(argv=None) -> None:
     for p in (t, m):
         p.add_argument("--test-n", type=int, default=None, help="silver and bronze molecules of the margin test (gold: all)")
         p.add_argument("--test-true", type=int, default=None)
+        p.add_argument("--test-gold", type=int, default=None, help="gold molecules of the margin test (default: all; rehearsals take a few)")
         p.add_argument("--width", type=int, default=None)
         p.add_argument("--samples", type=int, default=None)
         p.add_argument("--flow-steps", type=int, default=None)
@@ -1125,12 +1168,13 @@ def cli(argv=None) -> None:
     if a.cmd == "data":
         build_data(a.folds, a.out, a.pubchem, a.coconut, a.pubchem_n, a.procs, a.seed, bool(a.np), a.min_count)
         return
-    test = {k: v for k, v in (("n_role", a.test_n), ("n_true", a.test_true), ("width", a.width), ("samples", a.samples),
-                              ("steps", a.flow_steps), ("guidance", a.guidance), ("procs", a.procs)) if v is not None}
+    test = {k: v for k, v in (("n_role", a.test_n), ("n_true", a.test_true), ("n_gold", a.test_gold), ("width", a.width),
+                              ("samples", a.samples), ("steps", a.flow_steps), ("guidance", a.guidance), ("procs", a.procs)) if v is not None}
     if a.cmd == "train":
         over = {k: v for k, v in (("dim", a.dim), ("layers", a.layers), ("heads", a.heads), ("ff", a.ff), ("batch", a.batch), ("lr", a.lr),
                                   ("np_weight", a.np_weight)) if v is not None}
-        train(a.data, a.out, a.kind, a.minutes, a.steps, a.pred, a.folds, a.workers, a.seed, a.device, a.check_minutes, over, test, a.name)
+        train(a.data, a.out, a.kind, a.minutes, a.steps, a.pred, a.folds, a.workers, a.seed, a.device, a.check_minutes, over, test, a.name,
+              resume=a.resume, save_minutes=a.save_minutes)
         return
     import torch
 
