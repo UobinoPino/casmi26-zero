@@ -257,3 +257,64 @@ def test_the_tuning_s_pieces(data):
     lines = gen.tune_report(res)
     assert len(lines) == 3 and "by the tuned weights, gold (38): in 100 20.0%" in lines[2] and "->" not in lines[2]
     assert inspect.signature(gen.tune).parameters["with_before"].default is True
+
+
+def test_what_the_writings_add_to_a_list():
+    """The answer's reciprocal rank in a list that takes the generator's first n writings from place k on."""
+    p = np.array([0, 1, 3, 25, 0, 2])          # the answer's place in the list (0: not there)
+    g = np.array([1, 0, 2, 0, 4, 0])           # among the writings
+    wrote = np.array([5, 5, 5, 5, 5, 0])       # (the last molecule: no writing)
+    got = gen.merged_rr(p, g, wrote, k=2, n=3)
+    # 0: writing 1 at place 2 | 1: the list's first stays | 2: the list's third moves to 6, writing 2 stands at 3
+    # 3: place 25 moves out, no writing | 4: writing 4 is not among the first 3 | 5: nothing came in, the list's second stays
+    assert np.allclose(got, [1 / 2, 1.0, 1 / 3, 0.0, 0.0, 1 / 2])
+    assert np.allclose(gen.merged_rr(p, g, wrote, k=1, n=5), [1.0, 1 / 6, 1 / 2, 0.0, 1 / 4, 1 / 2])
+    assert np.allclose(gen.merged_rr(p, np.zeros(6, int), np.zeros(6, int), k=1, n=20), [0, 1, 1 / 3, 1 / 25, 0, 1 / 2])
+
+
+def test_a_second_phase_on_the_encoder_s_own_conditions(data, tmp_path):
+    """A generator goes on from another run's weights, and most of its examples are training molecules with the bits an
+    encoder that never saw them gave (held_cond.npz of the encoder's cross-fit)."""
+    root, _ = data
+    t = gen.Table(root / "data")
+    mols = pd.read_parquet(root / "folds" / "molecules.parquet")
+    mols["mol"] = mols["inchikey14"]
+    folds = tmp_path / "folds"
+    folds.mkdir()
+    mols.to_parquet(folds / "molecules.parquet", index=False)
+    names = mols["mol"].tolist()
+    rng = np.random.default_rng(0)
+    n, draws = len(names), 2
+    bits = np.full((n, draws, gen.MAX_BITS), -1, np.int16)
+    buckets = np.zeros((n, draws, gen.MAX_BITS), np.uint8)
+    for j in range(n):
+        for d in range(draws):
+            k = int(rng.integers(3, 30))
+            bits[j, d, :k], buckets[j, d, :k] = rng.choice(zfp.NBITS, k, replace=False), rng.integers(1, 10, k)
+    mass = np.repeat(mols["smiles"].map(lambda x: gen.clean(x, 0.0, 1e9)[2]).to_numpy(float)[:, None], draws, 1)
+    half = n // 2
+    for k, sl in enumerate((slice(0, half), slice(half, n))):
+        np.savez_compressed(tmp_path / f"held_cond_{k}.npz", mol=np.array(names[sl]), bits=bits[sl], buckets=buckets[sl], mass=mass[sl], part=k, parts=2, step=1)
+    files = [tmp_path / "held_cond_0.npz", tmp_path / "held_cond_1.npz"]
+    real = gen.load_real(files, folds, t.vocab)
+    trainable = set(mols.loc[mols["trainable"], "mol"])
+    assert real["asked"] == n and 0 < len(real["ids"]) == len(trainable) == real["bits"].shape[0] and real["bits"].shape[1:] == (draws, gen.MAX_BITS)
+    cfg = _tiny("g", len(t.vocab))
+    cfg.random_smiles, cfg.uncond = 0.9, 0.0
+    stream = gen.make_stream(t, gen.default_noise(), cfg, 0, real, 1.0)        # every example is one of them
+    conds = {(tuple(b[b >= 0].tolist()), round(float(m), 3)) for bb, mm in zip(real["bits"], real["mass"]) for b, m in zip(bb, mm)}
+    batch = next(iter(stream))
+    for row, m in zip(batch["bits"].numpy(), batch["mass"].numpy()):
+        shown = tuple(int(x) for x in row if x < zfp.NBITS)
+        assert any(shown == c and abs(float(m) - cm) < 0.01 for c, cm in conds)
+    kw = dict(workers=0, device="cpu", overrides={"dim": 48, "layers": 2, "heads": 4, "ff": 96, "cond_layers": 1, "batch": 8})
+    first = gen.train(root / "data", tmp_path / "one", "g", steps=20, **kw)
+    res = gen.train(root / "data", tmp_path / "two", "g", steps=50, workers=0, device="cpu", overrides={"batch": 8}, folds=folds,
+                    init=tmp_path / "one" / "gen.pt", real=files, real_share=0.75)
+    assert first["steps"] == 20 and res["steps"] == 50 and res["resumed_at_step"] == 20 and res["real"] == {"molecules": len(trainable), "share": 0.75}
+    state = torch.load(tmp_path / "two" / "gen.pt", weights_only=False)
+    assert state["cfg"]["dim"] == 48 and state["step"] == 50                                    # the first run's network
+    with pytest.raises(SystemExit, match="need the split"):
+        gen.train(root / "data", tmp_path / "no", "g", steps=2, real=files, **kw)
+    with pytest.raises(SystemExit, match="cannot start"):
+        gen.train(root / "data", tmp_path / "no", "f", steps=2, init=tmp_path / "one" / "gen.pt", **kw)

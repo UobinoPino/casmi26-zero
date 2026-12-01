@@ -35,10 +35,17 @@ Copies  --copy fold trains on the split's `train` molecules only: the panel and 
         takes the one nearest to the step the fold copy chose. It is the model for Kaggle: no offline number of it
         means anything. With --until STEP it stops at the first checkpoint at or after that step (the fold copy's
         choice, when the fold copy trained first): the hours after it would be thrown away.
+Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the training molecules: the copy also leaves out,
+        as answers and as decoys, the trainable molecules of part P of N, and at the end writes what it predicts for
+        them (held_cond.npz: for every one the bits it would show a generator, casmi26.zero.gen.condition_from_logits,
+        for its offline query and for --hold-draws - 1 random queries of the training kind). The parts follow the
+        generic Murcko scaffold, so that the molecules of one skeleton are left out together, and are of one size: what the copy says of
+        a held molecule is then what an encoder says of a molecule it never met, mistakes included.
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
         [--sim-share 0.25 --sim DIR]
+        [--hold 0/2 --folds SPLIT [--hold-draws 4]]
     python -m casmi26.zero.encoder pick --out OUT          # enc_all.pt = the `all` checkpoint at the fold copy's step
     python -m casmi26.zero.encoder table --out OUT         # the panel table again
 """
@@ -61,6 +68,38 @@ from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, ELEMENT_SCALE, ELEMENTS, INSTRUMENTS
 
 PANEL = ("gold", "silver", "bronze")
+
+
+def hold_key(smiles, name: str) -> str:
+    """What keeps molecules together in a cross-fit: the generic Murcko scaffold (the rings and what links them, every
+    atom a carbon and every bond single), so that a skeleton is left out whole; the molecule's own name when it has no
+    ring or cannot be read."""
+    key = ""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem.Scaffolds import MurckoScaffold
+
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if mol is not None:
+            key = Chem.MolToSmiles(MurckoScaffold.MakeScaffoldGeneric(MurckoScaffold.GetScaffoldForMol(mol)))
+    except Exception:  # noqa: BLE001
+        key = ""
+    return key or f"name:{name}"
+
+
+def hold_parts(keys: list, parts: int) -> np.ndarray:
+    """The part (0 .. parts-1) of every molecule from its key (hold_key): the molecules of a key go together, the
+    largest keys first, each to the part that is smallest so far (the same keys always give the same parts)."""
+    import zlib
+
+    count: dict = {}
+    for k in keys:
+        count[k] = count.get(k, 0) + 1
+    size, where = [0] * parts, {}
+    for k in sorted(count, key=lambda k: (-count[k], zlib.crc32(k.encode()), k)):
+        where[k] = min(range(parts), key=lambda j: (size[j], j))
+        size[where[k]] += count[k]
+    return np.array([where[k] for k in keys], np.int64)
 N_TEST_ADDUCTS = len(ADDUCTS) - 2                   # the test's ten adducts come first in ADDUCTS
 RANKS = [f"{score}_{pool}" for score in ("fp", "emb", "both") for pool in ("known", "all")]
 QUERY_LIBS = ("enveda-np-examples", "enveda-180")  # the test's instrument plays the query when it measured the molecule
@@ -172,6 +211,18 @@ class Data:
                              "python -m casmi26.zero.hard again")
         self.hard_off, self.hard_blocked = off, np.load(hard / "hard_blocked.npy")
         return np.load(hard / "hard_fp.npy")
+
+    def read_parts(self, folds: str | Path, parts: int) -> np.ndarray:
+        """The part (0 .. parts-1) of every molecule in a cross-fit over the training molecules (hold_key, hold_parts);
+        -1 for a molecule that is not trained on, has no spectrum or no row among the known structures."""
+        t = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "canon"]).drop_duplicates("mol")
+        smiles = dict(zip(t["mol"], t["canon"]))
+        ok = self.mol_trainable & (self.mol_known >= 0) & (np.diff(self.mol_off) > 0)
+        out = np.full(len(self.mols), -1, np.int64)
+        names = self.mols["mol"].to_numpy(dtype=object)
+        idx = np.flatnonzero(ok)
+        out[idx] = hold_parts([hold_key(smiles.get(names[m]), str(names[m])) for m in idx], parts)
+        return out
 
     def rows_of(self, mol: int) -> np.ndarray:
         return self.mol_rows[self.mol_off[mol] : self.mol_off[mol + 1]]
@@ -329,9 +380,10 @@ def collate(samples: list[dict]) -> dict:
     return out
 
 
-def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | None = None):
+def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | None = None, held: np.ndarray | None = None):
     """An endless stream of training batches (a torch IterableDataset: one independent stream per worker). sim: the
-    simulated natural products a query is drawn from with the chance cfg.sim_share."""
+    simulated natural products a query is drawn from with the chance cfg.sim_share. held: one flag per molecule, the
+    ones a part of a cross-fit leaves out (--hold): neither answers nor decoys."""
     import torch
 
     class Stream(torch.utils.data.IterableDataset):
@@ -339,6 +391,10 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
             ok = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
             self.pool = np.flatnonzero(ok & data.mol_trainable) if copy == "fold" else np.flatnonzero(ok)
             self.allowed = np.flatnonzero(~data.known_blocked) if copy == "fold" else np.arange(len(data.known_mass))
+            if held is not None:
+                self.pool = self.pool[~held[self.pool]]
+                owner = data.known_mol[self.allowed]
+                self.allowed = self.allowed[~((owner >= 0) & held[np.maximum(owner, 0)])]
             self.allowed_mass = data.known_mass[self.allowed]
             self.p = None                                         # the chance of every molecule of the pool; None: the same
             if cfg.np_weight != 1.0:
@@ -561,11 +617,12 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
 
 
 # ---- evaluation ---------------------------------------------------------------------------------
-def embed(model, data: Data, mols: np.ndarray, cfg: Config, dev, amp: bool, batch: int = 256):
-    """(z [n, nbits] float32, e [n, emb] float32, query mass [n]) of the molecules' offline queries, on the CPU."""
+def embed(model, data: Data, mols: np.ndarray, cfg: Config, dev, amp: bool, batch: int = 256, rng=None):
+    """(z [n, nbits] float32, e [n, emb] float32, query mass [n]) of the molecules' offline queries, on the CPU. With
+    rng: of a random query of each as the training draws them (some of its spectra, of one library), not augmented."""
     import torch
 
-    queries = [data.tokens(data.query_rows(int(m), cfg.max_spec), cfg) for m in mols]
+    queries = [data.tokens(data.query_rows(int(m), cfg.max_spec) if rng is None else data.train_rows(int(m), cfg.max_spec, rng), cfg) for m in mols]
     order = np.argsort([len(q["mz"]) for q in queries], kind="stable")
     z = np.zeros((len(mols), cfg.nbits), np.float32)
     e = np.zeros((len(mols), cfg.emb), np.float32)
@@ -578,6 +635,53 @@ def embed(model, data: Data, mols: np.ndarray, cfg: Config, dev, amp: bool, batc
                 zz, ee, _ = run_model(model, b)
             z[idx], e[idx] = zz.cpu().numpy(), ee.cpu().numpy()
     return z, e, np.array([q["mass"] for q in queries])
+
+
+def places(z: np.ndarray, truth: np.ndarray) -> dict:
+    """What the conditions a generator would be shown hold (casmi26.zero.gen.condition_from_logits), medians over the
+    molecules: the places filled, the true bits among them, the share of the molecule's bits that is."""
+    from casmi26.zero import gen
+
+    filled, true, share = [], [], []
+    for zz, t in zip(z, truth):
+        bits, _ = gen.condition_from_logits(zz)
+        on = np.flatnonzero(t)
+        hit = int(np.isin(bits, on).sum())
+        filled.append(len(bits)); true.append(hit); share.append(hit / max(len(on), 1))
+    med = lambda v: float(np.median(v)) if len(v) else 0.0  # noqa: E731
+    return {"n": len(filled), "filled": med(filled), "true": med(true), "share": med(share)}
+
+
+def write_held(model, data: Data, held: np.ndarray, known_fp, cfg: Config, dev, amp: bool, out: Path, draws: int = 4, seed: int = 0,
+               chunk: int = 4096, extra: dict | None = None) -> dict:
+    """held_cond.npz: for every held molecule, `draws` conditions as casmi26.zero.gen reads them (bits [n, draws,
+    MAX_BITS] with -1 where a place is empty, their buckets, the query's mass): the first of its offline query, the
+    others of random queries. Returns what the first ones hold (places)."""
+    from casmi26.zero import gen
+
+    rng = np.random.default_rng(seed + 77)
+    n = len(held)
+    bits = np.full((n, draws, gen.MAX_BITS), -1, np.int16)
+    buckets = np.zeros((n, draws, gen.MAX_BITS), np.uint8)
+    mass = np.zeros((n, draws), np.float64)
+    stats = {"filled": [], "true": [], "share": []}
+    for a in range(0, n, chunk):
+        idx = held[a : a + chunk]
+        truth = zfp.unpack(known_fp[data.mol_known[idx]].cpu().numpy())
+        for d in range(draws):
+            z, _, qm = embed(model, data, idx, cfg, dev, amp, rng=None if d == 0 else rng)
+            mass[a : a + len(idx), d] = qm
+            for j, zz in enumerate(z):
+                b, k = gen.condition_from_logits(zz)
+                bits[a + j, d, : len(b)], buckets[a + j, d, : len(b)] = b, k
+                if d == 0:
+                    hit = int(np.isin(b, np.flatnonzero(truth[j])).sum())
+                    stats["filled"].append(len(b)); stats["true"].append(hit); stats["share"].append(hit / max(int(truth[j].sum()), 1))
+        log(f"held molecules: {min(a + chunk, n):,} of {n:,} written")
+    np.savez_compressed(Path(out) / "held_cond.npz", mol=data.mols["mol"].to_numpy(dtype=object)[held].astype(str), bits=bits, buckets=buckets, mass=mass,
+             **{k: np.asarray(v) for k, v in (extra or {}).items()})
+    med = lambda v: float(np.median(v)) if len(v) else 0.0  # noqa: E731
+    return {"n": n, "draws": draws, "filled": med(stats["filled"]), "true": med(stats["true"]), "share": med(stats["share"])}
 
 
 def _rank(score, true_pos: int, competitor) -> float:
@@ -653,6 +757,12 @@ def curve_lines(res: dict) -> list[str]:
     lines = [f"ZENC {res['copy']} copy: {res['steps']:,} steps in {res['minutes']:.0f} minutes ({res['parameters'] / 1e6:.0f}M parameters)"]
     if points:
         lines.append("ZENC margin MRR@25 over time (the checkpoint is chosen on it): " + ", ".join(points))
+    h = res.get("held")
+    if h:
+        cell = lambda d: f"{d['true']:.0f} true bits of {d['filled']:.0f} places filled ({d['share']:.0%} of the molecule's)"  # noqa: E731
+        lines.append(f"ZENC held, part {h['part']} of {h['parts']}: {h['n']:,} training molecules this copy never saw, {h['draws']} conditions each, "
+                     f"at step {h['step']:,} | what a condition holds (medians): the held molecules {cell(h)}"
+                     + (f" | the panel ({res['panel_places']['n']:,}) {cell(res['panel_places'])}" if res.get("panel_places") else ""))
     return lines
 
 
@@ -672,12 +782,22 @@ def gpu_memory(dev) -> str:
 
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
-          log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None) -> dict:
+          log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4) -> dict:
     import torch
 
     if copy not in ("fold", "all"):
         raise ValueError(f"copy is 'fold' or 'all', not {copy!r}")
     cfg = cfg or Config()
+    h_part = h_parts = 0
+    if hold:
+        try:
+            h_part, h_parts = (int(x) for x in str(hold).split("/"))
+        except ValueError:
+            raise ValueError(f"--hold is PART/PARTS (0/2: the first of two halves), not {hold!r}") from None
+        if not (h_parts >= 2 and 0 <= h_part < h_parts):
+            raise ValueError(f"--hold is PART/PARTS with PART from 0 to PARTS-1, not {hold!r}")
+        if copy != "fold" or folds is None or cfg.k_hard or cfg.sim_share > 0:
+            raise ValueError("--hold is for the fold copy, with the split (--folds SPLIT), without hard decoys and without simulated spectra")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     if copy == "all":                                          # an earlier run's checkpoints would mislead `pick`
@@ -704,7 +824,14 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     if cfg.np_weight != 1.0:
         data.read_np(folds)
     simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
-    stream = make_stream(data, cfg, copy, seed, simulated)
+    held = data.read_parts(folds, h_parts) == h_part if hold else None
+    stream = make_stream(data, cfg, copy, seed, simulated, held)
+    if held is not None:
+        owner = data.known_mol[stream.allowed]
+        if held[stream.pool].any() or held[owner[owner >= 0]].any():
+            raise RuntimeError("the copy would see a molecule its part of the cross-fit holds")
+        log(f"part {h_part} of {h_parts} of a cross-fit: {int(held.sum()):,} training molecules are left out, as answers and as decoys, and "
+            f"written at the end ({hold_draws} conditions each)")
     has = (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
     rng = np.random.default_rng(seed)
     margin = np.flatnonzero(has & (data.mol_role == "margin"))
@@ -850,6 +977,12 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             np.savez(out / "panel_pred_fold.npz", mol=data.mols["mol"].to_numpy(dtype=object)[panel].astype(str), z=z.astype(np.float16),
                      e=e.astype(np.float16), mass=mass)
             res["panel"] = summarise(r)
+            if held is not None:
+                res["panel_places"] = places(z, zfp.unpack(known_fp[data.mol_known[panel]].cpu().numpy()))
+        if held is not None:
+            res["held"] = {"part": h_part, "parts": h_parts, "step": int(best["step"]),
+                           **write_held(ema, data, np.flatnonzero(held), known_fp, cfg, dev, amp, out, hold_draws, seed,
+                                        extra={"part": h_part, "parts": h_parts, "step": int(best["step"])})}
     (out / f"enc_{copy}.json").write_text(json.dumps(res, indent=1) + "\n")
     for line in report(res):
         print(line, flush=True)
@@ -900,6 +1033,8 @@ def cli(argv=None) -> None:
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
     t.add_argument("--until", type=int, default=0, help="copy all: stop at the first checkpoint at or after this step")
+    t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
+    t.add_argument("--hold-draws", type=int, default=4, help="conditions written for every held molecule (the first: its offline query)")
     t.add_argument("--log-every", type=int, default=200, help="a line of the log every so many steps")
     p = sub.add_parser("pick"); p.add_argument("--out", required=True)
     s = sub.add_parser("table"); s.add_argument("--out", required=True)
@@ -911,7 +1046,7 @@ def cli(argv=None) -> None:
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
-              log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim)
+              log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws)
     elif a.cmd == "pick":
         pick(a.out)
     else:

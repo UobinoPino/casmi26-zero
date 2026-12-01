@@ -216,3 +216,50 @@ def test_decoys_come_from_the_mass_window():
     d = encoder.draw_decoys(mass[:30], 300.0, 40, 10.0, rng)
     assert (d[:30] == np.arange(30)).all() and (d[30:] == -1).all()                        # a table smaller than asked
     assert (encoder.draw_decoys(np.zeros(0), 300.0, 5, 10.0, rng) == -1).all()
+
+
+def test_a_part_of_a_cross_fit_leaves_its_molecules_out_and_writes_what_it_says_of_them(tmp_path):
+    pytest.importorskip("torch")
+    from casmi26.zero import encoder, gen
+
+    assert encoder.hold_key("c1ccccc1CCO", "a") == encoder.hold_key("c1ccncc1CN", "b") == "C1CCCCC1"       # one skeleton, one key
+    assert encoder.hold_key("CCO", "a") == encoder.hold_key(None, "a") == encoder.hold_key("not a molecule", "a") == "name:a"   # no ring: its name
+    got = encoder.hold_parts(["x"] * 5 + ["y"] * 3 + ["z", "w", "v"], 2)
+    assert len(set(got[:5])) == 1 and len(set(got[5:8])) == 1 and got[0] != got[5] and sorted(np.bincount(got)) == [5, 6]
+    assert (got == encoder.hold_parts(["x"] * 5 + ["y"] * 3 + ["z", "w", "v"], 2)).all()
+    w = world(tmp_path, n=300, extra=80)
+    cache = tmp_path / "cache"
+    encdata.build(w["data"], w["folds"], cache, coconut=w["coconut"], pubchem=w["pubchem"], bank_share=1.0)
+    cfg = encoder.Config(d=32, layers=1, heads=2, ff=64, n_freq=8, emb=16, fp_hidden=32, mol_hidden=32, max_tokens=48, max_spec=3,
+                         k_known=12, k_bank=6, batch=16, warmup=5)
+    data = encoder.Data(cache)
+    parts = data.read_parts(w["folds"], 2)
+    ok = data.mol_trainable & (data.mol_known >= 0) & (np.diff(data.mol_off) > 0)
+    assert set(parts[ok]) == {0, 1} and (parts[~ok] == -1).all() and abs(int((parts == 0).sum()) - int((parts == 1).sum())) <= 1
+    whole = encoder.make_stream(data, cfg, "fold", seed=0)
+    pools = []
+    for k in (0, 1):
+        st = encoder.make_stream(data, cfg, "fold", seed=0, held=parts == k)
+        owner = data.known_mol[st.allowed]
+        assert not (parts[st.pool] == k).any() and not (parts[owner[owner >= 0]] == k).any()       # neither answers nor decoys
+        assert len(st.allowed) == len(whole.allowed) - int((parts == k).sum())
+        pools.append(set(st.pool.tolist()))
+    assert pools[0] | pools[1] == set(whole.pool.tolist()) and not (pools[0] & pools[1])            # every molecule is held once
+    with pytest.raises(ValueError, match="fold copy"):
+        encoder.train(cache, tmp_path / "no", "all", minutes=0, steps=2, workers=0, cfg=cfg, device="cpu", hold="0/2", folds=w["folds"])
+    with pytest.raises(ValueError, match="PART/PARTS"):
+        encoder.train(cache, tmp_path / "no", "fold", minutes=0, steps=2, workers=0, cfg=cfg, device="cpu", hold="2/2", folds=w["folds"])
+    out = tmp_path / "h1"
+    res = encoder.train(cache, out, "fold", minutes=0, steps=20, workers=0, cfg=cfg, device="cpu", eval_minutes=1e9, select=40, log_every=10,
+                        folds=w["folds"], hold="1/2", hold_draws=3)
+    held = np.flatnonzero(parts == 1)
+    h = np.load(out / "held_cond.npz")
+    assert h["mol"].tolist() == data.mols["mol"].to_numpy(dtype=object)[held].astype(str).tolist()
+    assert h["bits"].shape == (len(held), 3, gen.MAX_BITS) and h["buckets"].shape == h["bits"].shape and h["mass"].shape == (len(held), 3)
+    assert int(h["part"]) == 1 and int(h["parts"]) == 2 and int(h["step"]) == res["best_step"]
+    assert h["bits"].max() < zfp.NBITS and h["bits"].min() >= -1 and np.allclose(h["mass"][:, 0], data.mol_mass[held], rtol=2e-5)
+    filled = (h["bits"] >= 0).sum(2)
+    assert (filled[:, 0] > 0).any() and ((h["bits"] >= 0) == (np.arange(gen.MAX_BITS) < filled[..., None])).all()   # the places are filled from the first
+    assert res["held"]["n"] == len(held) and res["held"]["draws"] == 3 and 0 <= res["held"]["share"] <= 1 and res["panel_places"]["n"] > 10
+    assert any(x.startswith("ZENC held, part 1 of 2") and "the panel (" in x for x in encoder.report(res))
+    assert (out / "panel_pred_fold.npz").exists()

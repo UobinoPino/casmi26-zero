@@ -461,7 +461,37 @@ class Config:
     vocab: int = 0
 
 
-def make_stream(table: Table, noise: dict, cfg: Config, seed: int):
+def load_real(files, folds, vocab: Vocab) -> dict:
+    """The conditions an encoder gave for training molecules it never saw (held_cond.npz of casmi26.zero.encoder --hold,
+    one file per part of the cross-fit), with the writing of each molecule: {"smiles", "ids", "bits" [n, draws,
+    MAX_BITS] (-1: an empty place), "buckets", "mass" [n, draws]}. A molecule this vocabulary cannot write is left out."""
+    from rdkit import RDLogger
+
+    RDLogger.DisableLog("rdApp.*")
+    parts = [np.load(f, allow_pickle=False) for f in files]
+    draws = min(h["bits"].shape[1] for h in parts)
+    mol = np.concatenate([h["mol"].astype(str) for h in parts])
+    bits = np.concatenate([h["bits"][:, :draws] for h in parts])
+    buckets = np.concatenate([h["buckets"][:, :draws] for h in parts])
+    mass = np.concatenate([h["mass"][:, :draws] for h in parts])
+    t = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "canon", "trainable"]).drop_duplicates("mol")
+    canon, trainable = dict(zip(t["mol"], t["canon"])), dict(zip(t["mol"], t["trainable"]))
+    keep, smiles, ids = [], [], []
+    for j, m in enumerate(mol):
+        c = clean(canon.get(m), 0.0, 1e9) if isinstance(canon.get(m), str) and trainable.get(m) else None
+        w = vocab.encode(c[1]) if c else None
+        if w is None or len(w) > MAX_LEN - 2 or not (np.isfinite(mass[j]).all() and (mass[j] > 0).all()):
+            continue
+        keep.append(j); smiles.append(c[1]); ids.append(w)
+    keep = np.asarray(keep, np.int64)
+    return {"smiles": smiles, "ids": ids, "bits": bits[keep], "buckets": buckets[keep], "mass": mass[keep], "asked": int(len(mol)),
+            "files": len(parts)}
+
+
+def make_stream(table: Table, noise: dict, cfg: Config, seed: int, real: dict | None = None, real_share: float = 0.0):
+    """real, real_share: with that chance an example is not a structure of the table with simulated mistakes but a
+    training molecule with the bits an encoder that never saw it gave (load_real): one of its conditions, its query's
+    mass, its structure written anew."""
     import torch
 
     w = np.where((table.src != 2) | (table.np > 0), cfg.np_weight, 1.0)
@@ -498,6 +528,25 @@ def make_stream(table: Table, noise: dict, cfg: Config, seed: int):
             mass = float(table.mass[i]) * (1.0 + 3e-6 * float(rng.standard_normal()))
             return {"ids": ids, "cond": cond, "mass": mass, "len": max(len(ids), canvas_length(mass, line)) if cfg.kind == "f" else len(ids)}
 
+        def real(self, rng):
+            from rdkit import Chem
+
+            j = int(rng.integers(len(real["ids"])))
+            d = int(rng.integers(real["bits"].shape[1]))
+            ids = None
+            if rng.random() < cfg.random_smiles:
+                try:
+                    ids = vocab.encode(Chem.MolToSmiles(Chem.MolFromSmiles(real["smiles"][j]), canonical=False, doRandom=True))
+                except Exception:  # noqa: BLE001
+                    ids = None
+            if ids is None or len(ids) > MAX_LEN - 2:
+                ids = real["ids"][j]
+            b = real["bits"][j, d]
+            k = b >= 0
+            cond = (b[k].astype(np.int64), real["buckets"][j, d][k].astype(np.int64))
+            mass = float(real["mass"][j, d]) * (1.0 + 1e-6 * float(rng.standard_normal()))
+            return {"ids": ids, "cond": cond, "mass": mass, "len": max(len(ids), canvas_length(mass, line)) if cfg.kind == "f" else len(ids)}
+
         def __iter__(self):
             from rdkit import RDLogger
 
@@ -508,6 +557,9 @@ def make_stream(table: Table, noise: dict, cfg: Config, seed: int):
             while True:
                 got = []
                 while len(got) < cfg.batch * 16:
+                    if real is not None and rng.random() < real_share:
+                        got.append(self.real(rng))
+                        continue
                     i = min(int(np.searchsorted(cum, rng.random() * cum[-1], side="right")), len(cum) - 1)
                     s = self.sample(i, rng, gen)
                     if s is not None:
@@ -1128,7 +1180,8 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
     fold = panel.frame["fold"].to_numpy()
     items = _panel_items(panel, z, vocab, lambda i: int(fold[i]) != holdout)
     held = _panel_items(panel, z, vocab, lambda i: int(fold[i]) == holdout)
-    if len(items) < 50 or not held:
+    whole = holdout < 0                                         # no fold is held: the weights for the test, with nothing to measure them on
+    if len(items) < 50 or not (held or whole):
         raise SystemExit(f"ZGEN FAILED: {len(items)} panel molecules to train on and {len(held)} in fold {holdout}: nothing to measure")
     n_real = max(1, min(batch - 1, int(round(batch * real))))
     sim_cfg = Config(**{**asdict(cfg), "batch": batch - n_real})
@@ -1168,7 +1221,8 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
     rest = [q for q in model.parameters() if q.ndim < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}, {"params": rest, "weight_decay": 0.0}], lr=lr, betas=(0.9, 0.98))
     amp = dev.type == "cuda"
-    log(f"{name}: tuning on {len(items):,} panel molecules with the encoder's bits, fold {holdout} held ({len(held):,}); {steps:,} steps of "
+    log(f"{name}: tuning on {len(items):,} panel molecules with the encoder's bits, "
+        + ("no fold held" if whole else f"fold {holdout} held ({len(held):,})") + f"; {steps:,} steps of "
         f"{n_real} such and {batch - n_real} simulated")
     curve, agg, last, along = [], [0.0, 0.0, 0], time.time(), []
     for step in range(1, steps + 1):
@@ -1195,7 +1249,7 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
             curve.append({"step": step, "real": round(agg[0] / agg[2], 4), "simulated": round(agg[1] / agg[2], 4)})
             log(f"step {step:,} of {steps:,} | loss with the encoder's bits {curve[-1]['real']:.4f} | simulated {curve[-1]['simulated']:.4f}")
             agg, last = [0.0, 0.0, 0], time.time()
-        if cfg.kind == "g" and check > 0 and step % check == 0 and step < steps:
+        if cfg.kind == "g" and check > 0 and step % check == 0 and step < steps and held:
             along.append({"step": step, "loss": round(_answer_loss(ema, held, cfg, dev), 4)})
             log(f"step {step:,}: the held fold's loss on the right answer {along[-1]['loss']:.4f} (it was {loss_before:.4f})")
     stop = getattr(batches, "_shutdown_workers", None)
@@ -1206,8 +1260,9 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
     loss_after = _answer_loss(ema, held, cfg, dev)
     t = {"n_role": 120, "n_true": 0, **(test or {})}
     before = (margin_test(base, vocab, cfg, state["canvas"], pred, folds, out=None, seed=seed, dev=dev, name=name, fold=holdout, **t)
-              if with_before else {"groups": {}})
-    after = margin_test(ema, vocab, cfg, state["canvas"], pred, folds, out=out, seed=seed, dev=dev, name=name, fold=holdout, **t)
+              if with_before and not whole else {"groups": {}})
+    after = (margin_test(ema, vocab, cfg, state["canvas"], pred, folds, out=out, seed=seed, dev=dev, name=name, fold=holdout, **t)
+             if not whole else {"groups": {}})
     res = {"name": name, "kind": cfg.kind, "holdout": holdout, "trained_on": len(items), "held": len(held), "steps": steps, "lr": lr,
            "batch": batch, "real": n_real, "jitter": jitter, "curve": curve, "held_loss": {"before": loss_before, "after": loss_after, "along": along},
            "before": before["groups"], "after": after["groups"], "minutes": round((time.time() - start) / 60, 1)}
@@ -1216,13 +1271,13 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
 
 
 def tune_report(res: dict) -> list[str]:
-    label = f"ZGEN {res['name']} tune, fold {res['holdout']} held"
+    label = f"ZGEN {res['name']} tune, " + (f"fold {res['holdout']} held" if res["holdout"] >= 0 else "the whole panel (the weights for the test)")
     c = res["curve"]
     out = [f"{label} | trained on {res['trained_on']:,} panel molecules with the encoder's own bits ({res['real']} of {res['batch']} a step, the rest "
            f"simulated), {res['steps']:,} steps; loss with the encoder's bits {c[0]['real']:.2f} -> {c[-1]['real']:.2f}, simulated "
            f"{c[0]['simulated']:.2f} -> {c[-1]['simulated']:.2f}; {res['minutes']:.0f} minutes"]
     hl = res["held_loss"]
-    if hl["before"] == hl["before"]:
+    if hl["before"] == hl["before"] and res["held"]:
         out.append(f"{label} | the held fold, never trained on ({res['held']:,} molecules): loss per symbol on the right answer with the encoder's "
                    f"bits {hl['before']:.2f} before -> {hl['after']:.2f} after"
                    + ("; along the way " + ", ".join(f"{a['loss']:.2f} at {a['step']:,}" for a in hl["along"]) if hl.get("along") else ""))
@@ -1236,6 +1291,145 @@ def tune_report(res: dict) -> list[str]:
             out.append(f"{label} | written with the encoder's bits, {role} ({a['n']}), before -> after: in 100 {b['in100']:.1%} -> {a['in100']:.1%}, "
                        f"in 10 {b['in10']:.1%} -> {a['in10']:.1%}, first {b['in1']:.1%} -> {a['in1']:.1%}, MRR@25 {b['mrr25']:.4f} -> "
                        f"{a['mrr25']:.4f}; writings of the query's mass {b['right_mass']:.0%} -> {a['right_mass']:.0%}")
+    return out
+
+
+# ---- what the writings add to the lists -------------------------------------------------------------------
+WORTH_K = (1, 2, 3, 5)             # the place of the list a generator's first writing may take
+WORTH_N = (1, 2, 3, 5, 10, 20)     # how many of its writings go in
+
+
+def merged_rr(p: np.ndarray, g: np.ndarray, wrote: np.ndarray, k: int, n: int, top: int = 25) -> np.ndarray:
+    """The reciprocal rank of the answer in a list that takes the generator's first n writings from place k on.
+    p: the answer's place in the list (0: not there); g: its place among the writings (0: not there); wrote: how many
+    writings the molecule has. The list's structures from place k on move down by the writings that came in."""
+    p, g = np.asarray(p, np.int64), np.asarray(g, np.int64)
+    took = np.minimum(np.asarray(wrote, np.int64), n)
+    p2 = np.where(p >= k, p + took, p)
+    g2 = np.where((g > 0) & (g <= n), k + g - 1, 0)
+    rr_p = np.where((p > 0) & (p2 <= top), 1.0 / np.maximum(p2, 1), 0.0)
+    rr_g = np.where((g2 > 0) & (g2 <= top), 1.0 / np.maximum(g2, 1), 0.0)
+    return np.maximum(rr_p, rr_g)
+
+
+def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int = 25) -> dict:
+    """What the generator's writings (panel_gen.parquet of margin tests, each molecule written by weights that never
+    saw it) would add to the lists the bench ranked (lists_rank4.parquet: one list per molecule and world). By world
+    and role, over the molecules that have a list there and were written for: the lists' MRR@25; the most a gate could
+    make of both (the better of the two lists, molecule by molecule); and the best plain rule, the generator's first n
+    writings from place k on for every molecule alike (chosen on these same molecules, so a little flattering). The
+    worlds are weighted by the bench's shares. An estimate: a writing that is already in the list is counted twice."""
+    from casmi26.zero import bench
+
+    start = time.time()
+    panel = bench.load_panel(folds)
+    at = panel.index()
+    files = []
+    for w in writings:
+        w = Path(w)
+        files += sorted(w.glob("*/panel_gen.parquet")) or sorted(w.glob("panel_gen.parquet")) if w.is_dir() else [w]
+    if not files:
+        raise SystemExit(f"ZGEN FAILED: no panel_gen.parquet under {', '.join(map(str, writings))}")
+    g = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    g = g[g["mol"].isin(at)].sort_values(["mol", "place"])
+    fold = panel.frame["fold"].to_numpy()
+    z = np.load(pred, allow_pickle=False)
+    known = {str(m) for m in z["mol"]}
+    folds_done = sorted({int(fold[at[m]]) for m in g["mol"].unique()})
+    asked = np.array([str(m) in known and int(f) in folds_done for m, f in zip(panel.frame["mol"], fold)], bool)
+    s_ = pd.read_parquet(Path(folds) / "molecules.parquet", columns=["mol", "inchikey14", "metric_key"])
+    s_ = s_[s_["mol"].isin(set(g["mol"]))]
+    by_mol = {m: t for m, t in s_.groupby("mol")}
+    tasks, order, wrote = [], [], np.zeros(len(panel), np.int64)
+    for m, t in g.groupby("mol", sort=False):
+        i = at[m]
+        wrote[i] = len(t)
+        b = by_mol.get(m)
+        fast = frozenset(b.loc[b["metric_key"].isin(panel.answers[i]), "inchikey14"].dropna().astype(str)) if b is not None else frozenset()
+        tasks.append((t["smiles"].tolist()[:top], panel.answers[i], fast))
+        order.append(i)
+    if procs > 1 and len(tasks) > 8:
+        from multiprocessing import get_context
+
+        with get_context("spawn").Pool(procs) as pool:
+            places = pool.map(_place, tasks, chunksize=8)
+    else:
+        places = [_place(t) for t in tasks]
+    r_g = np.zeros(len(panel), np.int64)
+    r_g[np.asarray(order, np.int64)] = places
+    ls = pd.read_parquet(lists, columns=["mol", "world", "metric_key", "rank"])
+    ls = ls[ls["mol"].isin(at)]
+    role = panel.frame["role"].to_numpy()
+    res = {"molecules": int(asked.sum()), "folds": folds_done, "files": len(files), "worlds": {}, "alone": {}, "rules": {}}
+    for r in ("gold", "silver", "bronze", "every"):
+        sel = asked & ((role == r) | (r == "every"))
+        if sel.any():
+            rr = np.where((r_g[sel] > 0) & (r_g[sel] <= top), 1.0 / np.maximum(r_g[sel], 1), 0.0)
+            res["alone"][r] = {"n": int(sel.sum()), "mrr": float(rr.mean()), "first": float((r_g[sel] == 1).mean()),
+                               "found": float((r_g[sel] > 0).mean()), "wrote": float((wrote[sel] > 0).mean())}
+    per = {}                                                   # (world, role) -> the molecules' places
+    for w, lw in ls.groupby("world"):
+        has = np.zeros(len(panel), bool)
+        has[[at[m] for m in lw["mol"].unique()]] = True
+        head = lw[lw["rank"] <= top]
+        hit = np.fromiter((k in panel.answers[at[m]] for m, k in zip(head["mol"], head["metric_key"])), bool, len(head))
+        r_p = np.zeros(len(panel), np.int64)
+        for m, r in head[hit].groupby("mol")["rank"].min().items():
+            r_p[at[m]] = int(r)
+        res["worlds"][w] = {}
+        for r in ("gold", "silver", "bronze", "every"):
+            sel = asked & has & ((role == r) | (r == "every"))
+            if not sel.any():
+                continue
+            p_, g_, n_ = r_p[sel], r_g[sel], wrote[sel]
+            per[(w, r)] = (p_, g_, n_)
+            base = np.where(p_ > 0, 1.0 / np.maximum(p_, 1), 0.0)
+            alone = np.where(g_ > 0, 1.0 / np.maximum(g_, 1), 0.0)
+            res["worlds"][w][r] = {"n": int(sel.sum()), "lists": float(base.mean()), "oracle": float(np.maximum(base, alone).mean()),
+                                   "only_writings": float(((p_ == 0) & (g_ > 0)).mean()), "found": float((p_ > 0).mean())}
+    quota = {w: bench.QUOTA.get(w, 0.0) for w in res["worlds"]}
+    res["board"] = {}
+    for r in ("gold", "silver", "bronze", "every"):
+        have = [w for w in res["worlds"] if r in res["worlds"][w] and quota[w] > 0]
+        if not have:
+            continue
+        tot = sum(quota[w] for w in have)
+        mix = lambda f: float(sum(quota[w] * f(w) for w in have) / tot)  # noqa: E731
+        rules = {(k, n): mix(lambda w: float(merged_rr(*per[(w, r)], k, n, top).mean())) for k in WORTH_K for n in WORTH_N}
+        (k, n), best = max(rules.items(), key=lambda kv: kv[1])
+        res["board"][r] = {"lists": mix(lambda w: res["worlds"][w][r]["lists"]), "oracle": mix(lambda w: res["worlds"][w][r]["oracle"]),
+                           "rule": best, "k": k, "n": n, "worlds": "".join(have)}
+        res["rules"][r] = {f"{k}/{n}": round(v, 4) for (k, n), v in rules.items()}
+        for w in have:
+            res["worlds"][w][r]["rule"] = float(merged_rr(*per[(w, r)], k, n, top).mean())
+    res["minutes"] = round((time.time() - start) / 60, 1)
+    if out is not None:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(json.dumps(res, indent=1) + "\n")
+    return res
+
+
+def worth_report(res: dict) -> list[str]:
+    label = "ZGEN worth"
+    out = [f"{label} | {res['molecules']:,} panel molecules of the folds {', '.join(map(str, res['folds']))}, each written by weights that "
+           f"never saw it ({res['files']} files)"]
+    for r, a in res["alone"].items():
+        out.append(f"{label} | the writings alone, {r} ({a['n']:,}): MRR@25 {a['mrr']:.4f}, the answer first {a['first']:.1%}, among the "
+                   f"first 25 {a['found']:.1%}; a writing of the query's mass for {a['wrote']:.1%}")
+    for r in ("gold", "every"):
+        b = res["board"].get(r)
+        if not b:
+            continue
+        for w, d in res["worlds"].items():
+            v = d.get(r)
+            if v and "rule" in v:
+                out.append(f"{label} | {r}, world {w} ({v['n']:,} molecules): the lists {v['lists']:.4f} | the better of the two, molecule by "
+                           f"molecule {v['oracle']:.4f} ({v['oracle'] - v['lists']:+.4f}) | the rule {v['rule']:.4f} ({v['rule'] - v['lists']:+.4f}) | "
+                           f"the answer only among the writings for {v['only_writings']:.1%}")
+        out.append(f"{label} | {r}, on the board's scale (worlds {b['worlds']} by their shares): the lists {b['lists']:.4f} | the most a gate "
+                   f"could make of both {b['oracle']:.4f} ({b['oracle'] - b['lists']:+.4f}) | the best plain rule, the first {b['n']} writings "
+                   f"from place {b['k']} on: {b['rule']:.4f} ({b['rule'] - b['lists']:+.4f})")
+    out.append(f"{label} | {res['minutes']:.0f} minutes")
     return out
 
 
@@ -1297,9 +1491,12 @@ def held_check(model, table: Table, cfg: Config, dev, n: int = 48, seed: int = 0
 
 def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pred=None, folds=None, workers: int = 8, seed: int = 0,
           device: str | None = None, check_minutes: float = 90.0, overrides: dict | None = None, test: dict | None = None,
-          name: str = "", resume: bool = False, save_minutes: float = 30.0) -> dict:
+          name: str = "", resume: bool = False, save_minutes: float = 30.0, init=None, real=None, real_share: float = 0.75) -> dict:
     """resume: when OUT/gen.pt is there (a run the node cut short), the training goes on from those weights, and the
-    minutes they were trained for count as done. The weights are saved every save_minutes, so that is the most a cut costs."""
+    minutes they were trained for count as done. The weights are saved every save_minutes, so that is the most a cut costs.
+    init: the weights of another run to start from (its network; the minutes are all this run's): a second phase.
+    real: held_cond.npz files of a cross-fit of the encoder (load_real, needs folds): real_share of the examples are
+    then training molecules with the bits an encoder that never saw them gave, the rest the table's with simulated mistakes."""
     import torch
 
     out = Path(out)
@@ -1307,6 +1504,16 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(seed)
     table = Table(data)
+    start = None
+    if init and not (resume and (out / "gen.pt").exists()):
+        start = torch.load(init, map_location="cpu", weights_only=False)
+        if start["cfg"]["kind"] != kind or start["tokens"] != table.vocab.tokens[len(SPECIAL):]:
+            raise SystemExit(f"ZGEN FAILED: {init} is a {start['cfg']['kind']} of other symbols than {data} has: it cannot start a {kind}")
+        overrides = {**{k: start["cfg"][k] for k in ("dim", "layers", "heads", "ff", "cond_layers")}, **(overrides or {})}
+    if real and not folds:
+        raise SystemExit("ZGEN FAILED: the encoder's conditions for training molecules (--real) need the split (--folds)")
+    if not 0 <= real_share <= 1:
+        raise SystemExit(f"ZGEN FAILED: --real-share is a share from 0 to 1, not {real_share}")
     cfg = Config(kind=kind, vocab=len(table.vocab), **(overrides or {}))
     if cfg.random_smiles < 0:      # F writes every position at once: one writing per structure, or it would mix several
         cfg.random_smiles = 0.9 if kind == "g" else 0.0
@@ -1330,6 +1537,19 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
         log(f"{name or kind}: the training goes on from {out / 'gen.pt'}: step {step0:,}"
             + (f", {past / 60:.0f} minutes done" if past is not None else ", its minutes are measured from the first steps"))
         del old
+    elif start is not None:
+        model.load_state_dict(start["model"])
+        step0 = int(start.get("step", 0))
+        seen0 = int(start.get("seen", step0 * cfg.batch))
+        log(f"{name or kind}: a second phase, from the weights of {init} (step {step0:,}); the minutes are all this run's")
+    start = None
+    real = load_real(real, folds, table.vocab) if real else None
+    if real is not None:
+        if not len(real["ids"]):
+            raise SystemExit("ZGEN FAILED: none of the molecules of --real can be written with this vocabulary")
+        log(f"{name or kind}: {len(real['ids']):,} training molecules with the bits an encoder that never saw them gave ({real['asked']:,} in "
+            f"{real['files']} files, {real['bits'].shape[1]} conditions each): {real_share:.0%} of the examples; the rest are the table's "
+            "structures with simulated mistakes")
     ema = copylib.deepcopy(model).eval()
     for p in ema.parameters():
         p.requires_grad_(False)
@@ -1340,7 +1560,7 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
     rest = [p for n_, p in model.named_parameters() if p.ndim < 2]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.weight_decay}, {"params": rest, "weight_decay": 0.0}], lr=cfg.lr,
                             betas=(0.9, 0.98))
-    stream = make_stream(table, noise, cfg, seed + step0)          # after a cut, other examples than the first time
+    stream = make_stream(table, noise, cfg, seed + step0, real, real_share)          # after a cut, other examples than the first time
     loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
                                          persistent_workers=False)
     amp = dev.type == "cuda"
@@ -1420,7 +1640,8 @@ def train(data, out, kind: str = "g", minutes: float = 765.0, steps: int = 0, pr
     save(out / "gen.pt", ema, cfg, table, noise, extra(end))
     res = {"name": name, "kind": kind, "steps": step, "structures_seen": seen, "minutes": round(((past or 0.0) + end - t0) / 60, 1),
            "parameters": params, "per_second": round((seen - seen0) / max(end - t0, 1e-9)), "held": check, "curve": curve, "cfg": asdict(cfg),
-           "noise_n": noise.get("n", 0), "resumed_at_step": step0}
+           "noise_n": noise.get("n", 0), "resumed_at_step": step0,
+           "real": {"molecules": len(real["ids"]), "share": real_share} if real is not None else None, "init": str(init) if init else None}
     label = f"{name or kind} ({'one symbol at a time' if kind == 'g' else 'flow matching'})"
     print(f"ZGEN {label}: {step:,} steps, {seen / 1e6:.1f} million examples ({seen / max(len(table), 1):.1f} passes) in {res['minutes']:.0f} "
           f"minutes, {res['per_second']:,} structures/s, {params / 1e6:.1f} million parameters"
@@ -1466,6 +1687,9 @@ def cli(argv=None) -> None:
     t.add_argument("--check-minutes", type=float, default=90.0)
     t.add_argument("--save-minutes", type=float, default=30.0, help="the weights are saved this often: what a cut of the job costs at most")
     t.add_argument("--resume", action="store_true", help="go on from OUT/gen.pt when it is there (a run the node cut short)")
+    t.add_argument("--init", default=None, help="the weights of another run to start from: a second phase with minutes of its own")
+    t.add_argument("--real", nargs="+", default=None, help="held_cond.npz files of the encoder's cross-fit (casmi26.zero.encoder --hold)")
+    t.add_argument("--real-share", type=float, default=0.75, help="the share of the examples that carry such a condition")
     for name, kind in (("dim", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float), ("np-weight", float)):
         t.add_argument(f"--{name}", type=kind, default=None)
     m = sub.add_parser("margin")
@@ -1481,13 +1705,21 @@ def cli(argv=None) -> None:
     pr.add_argument("--out", default=None)
     pr.add_argument("--device", default=None)
     pr.add_argument("--n-write", type=int, default=None, help="gold molecules the generator writes for, with each kind of bits (default 60)")
+    wo = sub.add_parser("worth")
+    wo.add_argument("--writings", nargs="+", required=True, help="folders that hold FOLD/panel_gen.parquet, or such files")
+    wo.add_argument("--lists", required=True, help="the lists the bench ranked (lists_rank4.parquet of a rank run)")
+    wo.add_argument("--folds", required=True)
+    wo.add_argument("--pred", required=True)
+    wo.add_argument("--out", default=None)
+    wo.add_argument("--procs", type=int, default=8)
     tu = sub.add_parser("tune")
     tu.add_argument("--ckpt", required=True)
     tu.add_argument("--data", required=True)
     tu.add_argument("--pred", required=True)
     tu.add_argument("--folds", required=True)
     tu.add_argument("--out", required=True)
-    tu.add_argument("--holdout", type=int, required=True, help="the fold of the panel that is not trained on and says what the tuning is worth")
+    tu.add_argument("--holdout", type=int, required=True, help="the fold of the panel that is not trained on and says what the tuning is worth; "
+                    "-1: none, the weights for the test")
     tu.add_argument("--steps", type=int, default=3000)
     tu.add_argument("--lr", type=float, default=1e-4)
     tu.add_argument("--check", type=int, default=500, help="steps between two readings of the held fold's loss")
@@ -1511,6 +1743,10 @@ def cli(argv=None) -> None:
     if a.cmd == "data":
         build_data(a.folds, a.out, a.pubchem, a.coconut, a.pubchem_n, a.procs, a.seed, bool(a.np), a.min_count)
         return
+    if a.cmd == "worth":
+        for line in worth_report(worth(a.writings, a.lists, a.folds, a.pred, a.out, a.procs)):
+            print(line, flush=True)
+        return
     test = {k: v for k, v in (("n_role", a.test_n), ("n_true", a.test_true), ("n_gold", a.test_gold), ("width", a.width),
                               ("samples", a.samples), ("steps", a.flow_steps), ("guidance", a.guidance), ("procs", a.procs)) if v is not None}
     if a.cmd == "tune":
@@ -1523,7 +1759,7 @@ def cli(argv=None) -> None:
         over = {k: v for k, v in (("dim", a.dim), ("layers", a.layers), ("heads", a.heads), ("ff", a.ff), ("batch", a.batch), ("lr", a.lr),
                                   ("np_weight", a.np_weight)) if v is not None}
         train(a.data, a.out, a.kind, a.minutes, a.steps, a.pred, a.folds, a.workers, a.seed, a.device, a.check_minutes, over, test, a.name,
-              resume=a.resume, save_minutes=a.save_minutes)
+              resume=a.resume, save_minutes=a.save_minutes, init=a.init, real=a.real, real_share=a.real_share)
         return
     import torch
 
