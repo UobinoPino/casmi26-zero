@@ -13,7 +13,12 @@ with the derivatives of known structures, lane 4, as a third set of the gate); c
 through the gate that reads the sets, for a pack that holds a chain (cluster/zero_pack.sh with ZPACK_GATE); pub is main
 with the public column after the K ranker, for a pack that holds one (ZPACK_PUB=1); chainpub and chain4pub are chain and
 chain4 with that column, for a pack that holds both. PACK is the pack's dataset.
-scripts/ship_zero.sh sets both.
+Lane 5 (casmi26.zero.lane5) is the generator that writes structures from the encoder's bits; its weights are the
+dataset casmi26-zero-gen (cluster/zero_gen_pack.sh) and a kernel that has it runs with a GPU. gen is the writings
+alone; a list's name followed by g (chain4g) is that list with each molecule's first TAKE writings from place AT on
+(the rule gen worth measures on the bench). The list the writings come into is made on the CPU, as its own kernel
+makes it, and compared with the cluster's before they come in.
+scripts/ship_zero.sh sets LIST, PACK, AT and TAKE.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -23,7 +28,9 @@ made of the same file with the same pack: there they must be the same.
 Kaggle stops a notebook at nine hours and gives no score. The run is held to HOURS, counted from the kernel's first
 line: when that is short, the candidates' pieces and lane 4 are stopped where they are (casmi26.zero.infer says what
 is cut first), the molecules not reached are listed without that step, and the log says so (ZINFER TIME SHORT). On
-the visible test nothing may be cut: scripts/ship_zero.sh refuses a run that was.
+the visible test nothing may be cut: scripts/ship_zero.sh refuses a run that was. Lane 5 has the last GEN_HOURS of
+that time for itself. If lane 5 breaks as a whole inside chain4g, the chain4 list stands as it was written and the log
+says FALLBACK; the visible run without a GPU stops at its first line instead, before the hours of the other lanes.
 """
 
 import hashlib
@@ -33,12 +40,20 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from importlib.metadata import version
 from pathlib import Path
 
 T0 = time.time()
 LIST = "main"
 PACK = "casmi26-zero"
+AT = 3                                                                      # lane 5 in a list: its first writing's place ...
+TAKE = 3                                                                    # ... and how many writings come in
+GEN = "casmi26-zero-gen"                                                    # the generator's dataset
+GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
+LANE5 = LIST == "gen" or LIST.endswith("g")                                 # a list with lane 5: gen, or another list's name and a g
+BASE = None if LIST == "gen" else LIST[:-1] if LANE5 else LIST              # the list casmi26.zero.infer writes (None: none)
+RERUN = bool(os.getenv("KAGGLE_IS_COMPETITION_RERUN"))
 HOURS = float(os.environ.get("ZERO_HOURS", 8.0))                            # (the variable: a rehearsal of a run that is short of time)
 INPUT = Path(os.environ.get("ZERO_INPUT", "/kaggle/input"))                 # (the two variables: a rehearsal off Kaggle)
 OUT = Path(os.environ.get("ZERO_OUT", "/kaggle/working")) / "submission.csv"
@@ -83,10 +98,33 @@ if wrong or not note.get("files"):
 print(f"ZINFER pack {PACK} of {note.get('made')} (commit {note.get('commit') or 'unknown'}): {len(note['files'])} files, each of the size "
       f"the cluster wrote", flush=True)
 
+weights = None
+if LANE5:
+    found = sorted(p for folder in under(GEN) for p in folder.rglob("gen.pt"))
+    if not found:
+        raise RuntimeError(f"no gen.pt under a dataset called {GEN}: attach the generator of cluster/zero_gen_pack.sh")
+    weights = found[0]
+    gnote = json.loads((weights.parent / "gen.json").read_text()) if (weights.parent / "gen.json").exists() else {}
+    if gnote.get("bytes") != weights.stat().st_size:
+        raise RuntimeError(f"the generator on Kaggle is not as the cluster wrote it: {weights.stat().st_size:,} bytes, gen.json says {gnote.get('bytes')}")
+    gpu = None
+    try:
+        if torch.cuda.is_available():
+            with torch.autocast("cuda", dtype=torch.float16):
+                float((torch.ones(8, 8, device="cuda") @ torch.ones(8, 8, device="cuda")).sum())
+            gpu = f"{torch.cuda.device_count()} x {torch.cuda.get_device_name(0)}"
+    except Exception as err:  # noqa: BLE001
+        print(f"ZINFER the GPU does not answer ({type(err).__name__}: {err})", flush=True)
+    print(f"ZINFER generator {GEN} of {gnote.get('made')} ({gnote.get('what')}): gen.pt of the size the cluster wrote, "
+          f"{weights.stat().st_size / 1e6:.0f} MB, md5 {gnote.get('md5')} | GPU: {gpu or 'NONE'}", flush=True)
+    if gpu is None and not RERUN:
+        raise RuntimeError("no GPU that torch can use: lane 5 needs one (the kernel's metadata: enable_gpu)")
+    DEV = "cuda" if gpu else "cpu"
+
 pubchem = sorted(p for folder in under("casmi26-zero-db") for p in folder.rglob("pubchem_smiles*.parquet"))
-if LIST in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub"):
+if BASE in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub"):
     if not pubchem:
-        raise RuntimeError(f"no pubchem_smiles.parquet under casmi26-zero-db: the list {LIST} needs it")
+        raise RuntimeError(f"no pubchem_smiles.parquet under casmi26-zero-db: the list {BASE} needs it")
     rows, want = pq.ParquetFile(pubchem[0]).metadata.num_rows, (note.get("pubchem") or {}).get("rows")
     print(f"ZINFER PubChem table: {rows:,} structures, " + ("the bench's table" if rows == want else f"NOT the bench's table ({want})"),
           flush=True)
@@ -95,24 +133,54 @@ from casmi26.paths import data_dir  # noqa: E402
 from casmi26.zero import infer  # noqa: E402
 
 test = data_dir() / "test.parquet"
-print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if os.getenv('KAGGLE_IS_COMPETITION_RERUN') else 'no'}", flush=True)
-info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=LIST, procs=os.cpu_count() or 4, errors="molecule",
-                 hours=max(HOURS - (time.time() - T0) / 3600.0, 0.001))
+cores = os.cpu_count() or 4
 
-try:  # the submission is written: nothing below may stop a scoring run
-    there = pack / f"rehearsal_{LIST}.csv"
-    ours = pd.read_csv(OUT).set_index("molecule_id")["smiles"]
-    theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
-    if theirs is None:
-        print(f"ZINFER rehearsal: the pack holds no list {LIST} of the cluster's", flush=True)
-    elif len(ours) != len(theirs) or set(ours.index) != set(theirs.index):
-        print("ZINFER rehearsal: not the file the cluster rehearsed on (Kaggle's scoring run): nothing to compare", flush=True)
+
+def left() -> float:
+    """The hours the kernel still has."""
+    return max(HOURS - (time.time() - T0) / 3600.0, 0.001)
+
+
+print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}", flush=True)
+info = None
+if BASE is not None:
+    # with lane 5 after it, the list is made on the CPU: the very list its own kernel writes, whatever this machine has
+    info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=BASE, procs=cores, errors="molecule",
+                     hours=max(left() - (GEN_HOURS if LANE5 else 0.0), 0.001), device="cpu" if LANE5 else None)
+
+    try:  # the submission is written: nothing below may stop a scoring run
+        there = pack / f"rehearsal_{BASE}.csv"
+        ours = pd.read_csv(OUT).set_index("molecule_id")["smiles"]
+        theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
+        if theirs is None:
+            print(f"ZINFER rehearsal: the pack holds no list {BASE} of the cluster's", flush=True)
+        elif len(ours) != len(theirs) or set(ours.index) != set(theirs.index):
+            print("ZINFER rehearsal: not the file the cluster rehearsed on (Kaggle's scoring run): nothing to compare", flush=True)
+        else:
+            theirs = theirs.reindex(ours.index)
+            first = float((ours.str.split(";").str[0] == theirs.str.split(";").str[0]).mean())
+            print(f"ZINFER rehearsal: the same first structure as on the cluster for {first:.1%} of the {len(ours):,} molecules, the same "
+                  f"whole list for {float((ours == theirs).mean()):.1%}" + ("" if first >= 0.9 else " | DIFFERENT: this is not the run the "
+                                                                              "cluster rehearsed"), flush=True)
+    except Exception as err:  # noqa: BLE001
+        print(f"ZINFER rehearsal: could not be compared ({type(err).__name__}: {err})", flush=True)
+
+broke = len(info["failed"]) if info else 0
+if LANE5:
+    from casmi26.zero import lane5  # noqa: E402
+
+    if BASE is None:                                          # the writings alone: nothing stands behind them
+        g = lane5.run(test, pack, weights, OUT, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV)
+        print(f"ZINFER molecules that broke a step: {len(g['failed'])} | steps that fell back: {int(bool(g.get('fallback')))}", flush=True)
+        print(f"ZINFER SUBMISSION written: {OUT.parent.name}/{OUT.name} ({g['molecules']:,} molecules, list {LIST})", flush=True)
+        info, broke = g, len(g["failed"])
     else:
-        theirs = theirs.reindex(ours.index)
-        first = float((ours.str.split(";").str[0] == theirs.str.split(";").str[0]).mean())
-        print(f"ZINFER rehearsal: the same first structure as on the cluster for {first:.1%} of the {len(ours):,} molecules, the same "
-              f"whole list for {float((ours == theirs).mean()):.1%}" + ("" if first >= 0.9 else " | DIFFERENT: this is not the run the "
-                                                                          "cluster rehearsed"), flush=True)
-except Exception as err:  # noqa: BLE001
-    print(f"ZINFER rehearsal: could not be compared ({type(err).__name__}: {err})", flush=True)
-print(f"ZINFER DONE list {LIST}: {info['molecules']:,} molecules, {len(info['failed'])} broke a step", flush=True)
+        try:
+            g = lane5.run(test, pack, weights, OUT, base=OUT, at=AT, take=TAKE, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV)
+            broke += len(g["failed"])
+            print(f"ZINFER lane 5 molecules that broke: {len(g['failed'])}", flush=True)
+        except Exception as err:  # noqa: BLE001
+            traceback.print_exc()
+            print(f"ZINFER FALLBACK: lane 5 failed as a whole ({type(err).__name__}: {err}): the list is {BASE}, as it was written",
+                  flush=True)
+print(f"ZINFER DONE list {LIST}: {info['molecules']:,} molecules, {broke} broke a step", flush=True)
