@@ -252,3 +252,8 @@ def test_the_tuning_s_pieces(data):
     lines = gen.tune_report(res)
     assert len(lines) == 3 and "0.77 before -> 0.60 after; along the way 0.70 at 500" in lines[1]
     assert "in 100 2.0% -> 20.0%" in lines[2] and "gold (38)" in lines[2]
+    res["before"] = {}
+    res["after"]["encoder/gold"]["structures"] = 41.0
+    lines = gen.tune_report(res)
+    assert len(lines) == 3 and "by the tuned weights, gold (38): in 100 20.0%" in lines[2] and "->" not in lines[2]
+    assert inspect.signature(gen.tune).parameters["with_before"].default is True

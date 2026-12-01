@@ -1100,12 +1100,13 @@ def _answer_loss(model, items: list, cfg: Config, dev, batch: int = 64) -> float
 
 def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: float = 1e-4, batch: int = 128, real: float = 0.5,
          jitter: float = 0.3, workers: int = 8, seed: int = 0, device: str | None = None, test: dict | None = None,
-         check: int = 500) -> dict:
+         check: int = 500, with_before: bool = True) -> dict:
     """A trained generator learns the encoder's own errors: it trains on, half and half, the panel molecules outside
     fold `holdout` with the bits the encoder gave for them out of fold (their logits shaken a little, another
     writing every time) and the simulated examples it knows. Then the held fold, which no panel group shares with the
     others, says what that is worth: the same molecules written before and after, with the encoder's bits. Every
-    `check` steps the held fold's loss on the right answer is read, which shows whether more steps would still help."""
+    `check` steps the held fold's loss on the right answer is read, which shows whether more steps would still help.
+    with_before False: the held fold is written once, by the tuned weights only (the writings a whole panel needs)."""
     import torch
     from rdkit import Chem, RDLogger
 
@@ -1204,7 +1205,8 @@ def tune(ckpt, data, pred, folds, out, holdout: int, steps: int = 3000, lr: floa
     save(out / "gen.pt", ema, cfg, table, state["noise"], {"step": int(state.get("step", 0)) + steps, "name": name, "tuned": {"holdout": holdout, "steps": steps}})
     loss_after = _answer_loss(ema, held, cfg, dev)
     t = {"n_role": 120, "n_true": 0, **(test or {})}
-    before = margin_test(base, vocab, cfg, state["canvas"], pred, folds, out=None, seed=seed, dev=dev, name=name, fold=holdout, **t)
+    before = (margin_test(base, vocab, cfg, state["canvas"], pred, folds, out=None, seed=seed, dev=dev, name=name, fold=holdout, **t)
+              if with_before else {"groups": {}})
     after = margin_test(ema, vocab, cfg, state["canvas"], pred, folds, out=out, seed=seed, dev=dev, name=name, fold=holdout, **t)
     res = {"name": name, "kind": cfg.kind, "holdout": holdout, "trained_on": len(items), "held": len(held), "steps": steps, "lr": lr,
            "batch": batch, "real": n_real, "jitter": jitter, "curve": curve, "held_loss": {"before": loss_before, "after": loss_after, "along": along},
@@ -1226,6 +1228,10 @@ def tune_report(res: dict) -> list[str]:
                    + ("; along the way " + ", ".join(f"{a['loss']:.2f} at {a['step']:,}" for a in hl["along"]) if hl.get("along") else ""))
     for role in ("gold", "silver", "bronze", "all"):
         b, a = res["before"].get(f"encoder/{role}"), res["after"].get(f"encoder/{role}")
+        if a and not b:
+            out.append(f"{label} | written with the encoder's bits by the tuned weights, {role} ({a['n']}): in 100 {a['in100']:.1%}, in 10 "
+                       f"{a['in10']:.1%}, first {a['in1']:.1%}, MRR@25 {a['mrr25']:.4f}; writings of the query's mass {a['right_mass']:.0%}; "
+                       f"structures per molecule {a['structures']:.0f} (median)")
         if b and a:
             out.append(f"{label} | written with the encoder's bits, {role} ({a['n']}), before -> after: in 100 {b['in100']:.1%} -> {a['in100']:.1%}, "
                        f"in 10 {b['in10']:.1%} -> {a['in10']:.1%}, first {b['in1']:.1%} -> {a['in1']:.1%}, MRR@25 {b['mrr25']:.4f} -> "
@@ -1485,6 +1491,7 @@ def cli(argv=None) -> None:
     tu.add_argument("--steps", type=int, default=3000)
     tu.add_argument("--lr", type=float, default=1e-4)
     tu.add_argument("--check", type=int, default=500, help="steps between two readings of the held fold's loss")
+    tu.add_argument("--no-before", action="store_true", help="the held fold is written by the tuned weights only")
     tu.add_argument("--batch", type=int, default=128)
     tu.add_argument("--real", type=float, default=0.5, help="the share of a step's examples that carry the encoder's own bits")
     tu.add_argument("--jitter", type=float, default=0.3)
@@ -1509,7 +1516,7 @@ def cli(argv=None) -> None:
     if a.cmd == "tune":
         keep = {k: v for k, v in test.items() if k in ("n_role", "n_true", "n_gold", "width", "samples", "steps", "guidance", "procs")}
         for line in tune_report(tune(a.ckpt, a.data, a.pred, a.folds, a.out, a.holdout, a.steps, a.lr, a.batch, a.real, a.jitter, a.workers,
-                                     a.seed, a.device, keep, a.check)):
+                                     a.seed, a.device, keep, a.check, not a.no_before)):
             print(line, flush=True)
         return
     if a.cmd == "train":
