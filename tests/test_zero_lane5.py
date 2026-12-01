@@ -66,7 +66,8 @@ def small(tmp_path_factory):
     t = gen.Table(tmp / "gdata")
     gcfg = _tiny("g", len(t.vocab))
     gen.save(tmp / "gen.pt", gen.build_model(gcfg), gcfg, t, gen.default_noise(), {"step": 7, "name": "tiny", "tuned": {"holdout": -1, "steps": 5}})
-    return {"tmp": tmp, "pack": pack, "test": test, "asked": asked, "cfg": cfg, "gen": tmp / "gen.pt", "panel": panel}
+    return {"tmp": tmp, "pack": pack, "test": test, "asked": asked, "cfg": cfg, "gen": tmp / "gen.pt", "panel": panel, "folds": w["folds"],
+            "pred": tmp / "enc" / "panel_pred_fold.npz"}
 
 
 def test_the_generator_is_shown_what_the_encoder_says_of_each_query(small, tmp_path, monkeypatch, capsys):
@@ -149,7 +150,7 @@ def test_a_generator_writes_on_a_query_file_and_stops_at_its_time(small, tmp_pat
     assert (pd.read_csv(out)["smiles"] == "C").all()
 
 
-def test_writings_come_into_a_list_from_a_place_on():
+def test_writings_come_into_a_list_from_a_place_on(tmp_path, capsys):
     base, keys = list("abcdef"), list("ABCDEF")
     one = lane5.merge_one(base, keys, ["x", "c", "y", "z"], ["X", "C", "Y", "Z"], 3, 3)
     assert one == (["a", "b", "x", "c", "y", "d", "e", "f"], ["A", "B", "X", "C", "Y", "D", "E", "F"], 2)
@@ -161,6 +162,26 @@ def test_writings_come_into_a_list_from_a_place_on():
     assert len(long[0]) == 25 and long[0][3:7] == ["s3", "x", "y", "s4"] and long[0][-1] == "s22" and long[2] == 2
     with pytest.raises(ValueError):
         lane5.merge("nowhere.csv", pd.DataFrame(), [], "out.csv", 0, 3)
+    with pytest.raises(ValueError):                                 # nothing would come in anywhere
+        lane5.merge("nowhere.csv", pd.DataFrame(), [], "out.csv", 2, 0)
+
+    # the molecules the generator is sure of take its first writing at the top; the others as the plain rule says
+    names = ["a", "b", "c"]
+    pd.DataFrame({"molecule_id": names, "smiles": ["CCO;CCN", "CCO;CCN", "CCO"]}).to_csv(tmp_path / "base.csv", index=False)
+    w = pd.DataFrame({"molecule_id": ["a", "a", "b"], "mol": [0, 0, 1], "place": [1, 2, 1], "smiles": ["CCCC", "CCCCC", "CCCC"],
+                      "score": np.log([0.95, 0.01, 0.3])})
+    info = lane5.merge(tmp_path / "base.csv", w, names, tmp_path / "sure.csv", 2, 0, sure=0.9)
+    assert pd.read_csv(tmp_path / "sure.csv")["smiles"].tolist() == ["CCCC;CCO;CCN", "CCO;CCN", "CCO"]
+    assert info["sure_molecules"] == 1 and info["new_firsts"] == 1 and info["new"] == 1 and info["lists_changed"] == 1
+    info = lane5.merge(tmp_path / "base.csv", w, names, tmp_path / "both.csv", 2, 1, sure=0.9, sure_at=1, sure_take=2)
+    assert pd.read_csv(tmp_path / "both.csv")["smiles"].tolist() == ["CCCC;CCCCC;CCO;CCN", "CCO;CCCC;CCN", "CCO"]
+    assert info["new"] == 3 and info["sure"] == 0.9
+    plain = lane5.merge(tmp_path / "base.csv", w, names, tmp_path / "plain.csv", 2, 1)
+    assert pd.read_csv(tmp_path / "plain.csv")["smiles"].tolist() == ["CCO;CCCC;CCN", "CCO;CCCC;CCN", "CCO"] and plain["sure_molecules"] == 0
+    text = "\n".join(lane5.lines({"generator": {"name": "g", "step": 1, "tuned": None}, "written": 2, "molecules": 3, "structures": 1.0, "right_mass": 0.2,
+                                  "valid": 0.9, "width": 8, "device": "cpu", "each": 1.0, "seconds": 60.0, "merge": info}))
+    assert "ZINFER lane 5 in the list: the first 1 writings from place 2 on" in text
+    assert "sure at 0.9 or more, 1 of 3 molecules take the first 2 writings from place 1 on; 1 lists have a new first structure" in text
 
 
 def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack, small, tmp_path, monkeypatch, capsys):
@@ -185,7 +206,7 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
     monkeypatch.setenv("ZERO_INPUT", str(inp))
     monkeypatch.setenv("CASMI_DATA_DIR", str(data))
     source = (Path(__file__).parents[1] / "kaggle" / "zero" / "zero.py").read_text()
-    for line in ('LIST = "main"\n', 'AT = 3 ', 'TAKE = 3 '):
+    for line in ('\nLIST = "main"\n', '\nAT = 3 ', '\nTAKE = 3 ', '\nSURE = 0.0 ', '\nSURE_AT = 1 ', '\nSURE_TAKE = 1\n'):
         assert source.count(line) == 1                              # what scripts/ship_zero.sh sets
 
     def kernel(which, out):
@@ -234,3 +255,54 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
     assert f"ZINFER DONE list knowng: {len(names)} molecules" in text
     with pytest.raises(OSError):                                    # ... and the writings alone have nothing behind them
         kernel("gen", "lost")
+
+
+def test_a_rule_that_reads_how_sure_the_generator_is(small, tmp_path):
+    """gen worth: a world where no list holds the answer is counted, and the writings of the molecules the generator
+    is sure of go first while the others come in lower."""
+    p, g, wrote = np.array([3, 1, 0]), np.array([1, 2, 1]), np.array([2, 2, 1])
+    conf = np.array([0.9, 0.2, 0.5])
+    assert np.allclose(gen.sure_rr(p, g, wrote, conf, (0.5, 1, 1, 2, 2)), [1.0, 1.0, 1.0])     # the second: its list's first stays
+    assert np.allclose(gen.sure_rr(p, g, wrote, conf, (0.6, 1, 1, 1, 0)), [1.0, 1.0, 0.0])     # the unsure keep their lists
+    assert np.allclose(gen.sure_rr(p, g, wrote, conf, (0.6, 2, 1, 3, 1)), [1 / 2, 1.0, 1 / 3])
+
+    panel = small["panel"]
+    mols = pd.read_parquet(small["folds"] / "molecules.parquet", columns=["mol", "smiles", "metric_key"]).drop_duplicates("mol").set_index("mol")
+    known = {str(m) for m in np.load(small["pred"], allow_pickle=False)["mol"]}
+    names = [m for m in panel.frame["mol"] if str(m) in known]
+    wrong = "CCCCCCCCCCCC"
+    rows, lists = [], []
+    for j, m in enumerate(names):
+        right, kind = mols.loc[m, "smiles"], j % 4
+        if kind == 0:                                               # sure and right
+            rows.append((m, 1, right, np.log(0.92)))
+        elif kind == 1:                                             # unsure: the answer is its second writing
+            rows += [(m, 1, wrong, np.log(0.2)), (m, 2, right, np.log(0.1))]
+        elif kind == 2:                                             # unsure and wrong
+            rows.append((m, 1, wrong, np.log(0.2)))
+        key = next(iter(panel.answers[panel.index()[m]]))
+        lists += [(m, "B", "X", 1), (m, "B", "Y", 2), (m, "B", key, 3)] if kind == 0 else [(m, "B", key, 1), (m, "B", "X", 2)]
+        lists += [(m, "D", "X", 1), (m, "D", "Y", 2)]               # the answer is in no database
+    (tmp_path / "w").mkdir()
+    pd.DataFrame(rows, columns=["mol", "place", "smiles", "score"]).to_parquet(tmp_path / "w" / "panel_gen.parquet", index=False)
+    pd.DataFrame(lists, columns=["mol", "world", "metric_key", "rank"]).to_parquet(tmp_path / "lists.parquet", index=False)
+    res = gen.worth([tmp_path / "w"], tmp_path / "lists.parquet", small["folds"], small["pred"], tmp_path / "worth.json", procs=1)
+    kinds = np.arange(len(names)) % 4
+    n = len(names)
+    assert res["worlds"]["E"]["every"]["construct"] and res["worlds"]["E"]["every"]["lists"] == 0.0 and res["worlds"]["E"]["every"]["n"] == n
+    v = res["sure"]["every"]
+    assert v["worlds"] == "BDE" and v["rule"] == [0.9, 1, 1, 2, 2]
+    b = np.where(kinds == 0, 1 / 3, 1.0).mean()
+    q = bench.QUOTA
+    tot = q["B"] + q["D"] + q["E"]
+    assert v["lists"] == pytest.approx(q["B"] * b / tot)
+    written = np.where(kinds == 0, 1.0, np.where(kinds == 1, 1 / 3, 0.0)).mean()     # where no list has the answer
+    assert v["value"] == pytest.approx((q["B"] * 1.0 + (q["D"] + q["E"]) * written) / tot)
+    assert v["lists"] < v["plain"] < v["value"] and v["held"] > 0.5 * (v["value"] - v["lists"])
+    assert v["by_world"]["E"] == pytest.approx(written) and v["by_world"]["B"] == pytest.approx(1.0 - b)
+    level = {lv["t"]: lv for lv in v["levels"]}
+    assert level[0.9]["share"] == pytest.approx((kinds == 0).mean()) and level[0.9]["first"] == 1.0 and level[0.95]["share"] == 0.0
+    assert level[0.1]["share"] == pytest.approx((kinds < 3).mean()) and level[0.1]["first"] == pytest.approx((kinds == 0).sum() / (kinds < 3).sum())
+    text = "\n".join(gen.worth_report(res))
+    assert "the best rule by sureness" in text and "sure at 0.9 or more, the first 1 writings from place 1 on; the others the first 2 from place 2 on" in text
+    assert "world E" in text and "how sure the generator is, every: >= 0.9: " in text

@@ -16,9 +16,10 @@ chain4 with that column, for a pack that holds both. PACK is the pack's dataset.
 Lane 5 (casmi26.zero.lane5) is the generator that writes structures from the encoder's bits; its weights are the
 dataset casmi26-zero-gen (cluster/zero_gen_pack.sh) and a kernel that has it runs with a GPU. gen is the writings
 alone; a list's name followed by g (chain4g) is that list with each molecule's first TAKE writings from place AT on
-(the rule gen worth measures on the bench). The list the writings come into is made on the CPU, as its own kernel
+(the rule gen worth measures on the bench; with SURE, the molecules whose first writing has that probability or more
+take SURE_TAKE writings from place SURE_AT on instead, and TAKE may be 0). The list the writings come into is made on the CPU, as its own kernel
 makes it, and compared with the cluster's before they come in.
-scripts/ship_zero.sh sets LIST, PACK, AT and TAKE.
+scripts/ship_zero.sh sets LIST, PACK, AT, TAKE and the three of SURE.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -49,6 +50,9 @@ LIST = "main"
 PACK = "casmi26-zero"
 AT = 3                                                                      # lane 5 in a list: its first writing's place ...
 TAKE = 3                                                                    # ... and how many writings come in
+SURE = 0.0                                                                  # from this probability of its first writing the generator is sure (0: not read)
+SURE_AT = 1                                                                 # ... and then SURE_TAKE writings come in from place SURE_AT on
+SURE_TAKE = 1
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
 LANE5 = LIST == "gen" or LIST.endswith("g")                                 # a list with lane 5: gen, or another list's name and a g
@@ -176,7 +180,8 @@ if LANE5:
         info, broke = g, len(g["failed"])
     else:
         try:
-            g = lane5.run(test, pack, weights, OUT, base=OUT, at=AT, take=TAKE, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV)
+            g = lane5.run(test, pack, weights, OUT, base=OUT, at=AT, take=TAKE, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV,
+                          sure=SURE, sure_at=SURE_AT, sure_take=SURE_TAKE)
             broke += len(g["failed"])
             print(f"ZINFER lane 5 molecules that broke: {len(g['failed'])}", flush=True)
         except Exception as err:  # noqa: BLE001

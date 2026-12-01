@@ -1295,8 +1295,11 @@ def tune_report(res: dict) -> list[str]:
 
 
 # ---- what the writings add to the lists -------------------------------------------------------------------
-WORTH_K = (1, 2, 3, 5)             # the place of the list a generator's first writing may take
+WORTH_K = (1, 2, 3, 5, 10)         # the place of the list a generator's first writing may take
 WORTH_N = (1, 2, 3, 5, 10, 20)     # how many of its writings go in
+SURE_T = (0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05)   # how sure the generator is of its first writing: its probability
+SURE_K = (1, 2)                    # where the writings of a molecule it is sure of go
+SURE_N = (1, 2, 3)                 # ... and how many of them
 
 
 def merged_rr(p: np.ndarray, g: np.ndarray, wrote: np.ndarray, k: int, n: int, top: int = 25) -> np.ndarray:
@@ -1310,6 +1313,14 @@ def merged_rr(p: np.ndarray, g: np.ndarray, wrote: np.ndarray, k: int, n: int, t
     rr_p = np.where((p > 0) & (p2 <= top), 1.0 / np.maximum(p2, 1), 0.0)
     rr_g = np.where((g2 > 0) & (g2 <= top), 1.0 / np.maximum(g2, 1), 0.0)
     return np.maximum(rr_p, rr_g)
+
+
+def sure_rr(p, g, wrote, conf, rule, top: int = 25) -> np.ndarray:
+    """The reciprocal rank under a rule that reads how sure the generator is. rule = (t, k, n, k0, n0): a molecule
+    whose first writing has probability t or more takes its first n writings from place k on; any other takes its
+    first n0 from place k0 on (n0 = 0: its list stays as it is)."""
+    t, k, n, k0, n0 = rule
+    return np.where(np.asarray(conf) >= t, merged_rr(p, g, wrote, k, n, top), merged_rr(p, g, wrote, k0, n0, top))
 
 
 def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int = 25) -> dict:
@@ -1357,6 +1368,9 @@ def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int
         places = [_place(t) for t in tasks]
     r_g = np.zeros(len(panel), np.int64)
     r_g[np.asarray(order, np.int64)] = places
+    conf = np.zeros(len(panel))                                # the probability the generator gives its first writing
+    for m, sc in g.drop_duplicates("mol")[["mol", "score"]].itertuples(index=False):
+        conf[at[m]] = math.exp(min(float(sc), 0.0))
     ls = pd.read_parquet(lists, columns=["mol", "world", "metric_key", "rank"])
     ls = ls[ls["mol"].isin(at)]
     role = panel.frame["role"].to_numpy()
@@ -1368,9 +1382,12 @@ def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int
             res["alone"][r] = {"n": int(sel.sum()), "mrr": float(rr.mean()), "first": float((r_g[sel] == 1).mean()),
                                "found": float((r_g[sel] > 0).mean()), "wrote": float((wrote[sel] > 0).mean())}
     per = {}                                                   # (world, role) -> the molecules' places
+    which = {}                                                 # (world, role) -> those molecules
+    listed = np.zeros(len(panel), bool)
     for w, lw in ls.groupby("world"):
         has = np.zeros(len(panel), bool)
         has[[at[m] for m in lw["mol"].unique()]] = True
+        listed |= has
         head = lw[lw["rank"] <= top]
         hit = np.fromiter((k in panel.answers[at[m]] for m, k in zip(head["mol"], head["metric_key"])), bool, len(head))
         r_p = np.zeros(len(panel), np.int64)
@@ -1383,10 +1400,24 @@ def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int
                 continue
             p_, g_, n_ = r_p[sel], r_g[sel], wrote[sel]
             per[(w, r)] = (p_, g_, n_)
+            which[(w, r)] = np.flatnonzero(sel)
             base = np.where(p_ > 0, 1.0 / np.maximum(p_, 1), 0.0)
             alone = np.where(g_ > 0, 1.0 / np.maximum(g_, 1), 0.0)
             res["worlds"][w][r] = {"n": int(sel.sum()), "lists": float(base.mean()), "oracle": float(np.maximum(base, alone).mean()),
                                    "only_writings": float(((p_ == 0) & (g_ > 0)).mean()), "found": float((p_ > 0).mean())}
+    # world E: the answer is in no database and is no derivative, so no list holds it; only what is written can
+    if "E" not in res["worlds"] and bench.QUOTA.get("E", 0.0) > 0 and listed.any():
+        res["worlds"]["E"] = {}
+        for r in ("gold", "silver", "bronze", "every"):
+            sel = asked & listed & ((role == r) | (r == "every"))
+            if not sel.any():
+                continue
+            g_ = r_g[sel]
+            per[("E", r)] = (np.zeros(int(sel.sum()), np.int64), g_, wrote[sel])
+            which[("E", r)] = np.flatnonzero(sel)
+            alone = np.where(g_ > 0, 1.0 / np.maximum(g_, 1), 0.0)
+            res["worlds"]["E"][r] = {"n": int(sel.sum()), "lists": 0.0, "oracle": float(alone.mean()), "only_writings": float((g_ > 0).mean()),
+                                     "found": 0.0, "construct": True}
     quota = {w: bench.QUOTA.get(w, 0.0) for w in res["worlds"]}
     res["board"] = {}
     for r in ("gold", "silver", "bronze", "every"):
@@ -1402,6 +1433,43 @@ def worth(writings: list, lists, folds, pred, out=None, procs: int = 8, top: int
         res["rules"][r] = {f"{k}/{n}": round(v, 4) for (k, n), v in rules.items()}
         for w in have:
             res["worlds"][w][r]["rule"] = float(merged_rr(*per[(w, r)], k, n, top).mean())
+    # ---- the rules that read how sure the generator is of its first writing
+    res["sure"] = {}
+    low = [(1, 0)] + [(k, n) for k in WORTH_K for n in WORTH_N]
+    rules_s = [(t, k, n, k0, n0) for t in SURE_T for k in SURE_K for n in SURE_N for k0, n0 in low]
+    half = fold.astype(np.int64) % 2                                            # the rule chosen on the folds of one parity is measured on the others
+    for r in ("gold", "every"):
+        have = [w for w in res["worlds"] if (w, r) in per and quota[w] > 0]
+        if not have:
+            continue
+        tot = sum(quota[w] for w in have)
+        table = {w: ({kn: merged_rr(*per[(w, r)], *kn, top) for kn in set(low) | {(k, n) for k in SURE_K for n in SURE_N}},
+                     conf[which[(w, r)]], half[which[(w, r)]]) for w in have}
+
+        def value(rule, side=None, table=table, have=have, tot=tot):
+            t, k, n, k0, n0 = rule
+            out_ = 0.0
+            for w in have:
+                rr, c, h = table[w]
+                v = np.where(c >= t, rr[(k, n)], rr[(k0, n0)])
+                v = v if side is None else v[h == side]
+                out_ += quota[w] * (float(v.mean()) if len(v) else 0.0)
+            return out_ / tot
+
+        still = (2.0, 1, 1, 1, 0)                              # nobody is that sure: every list stays as it is
+        best = max(rules_s, key=value)
+        held = []
+        for side in (0, 1):
+            pick = max(rules_s, key=lambda rule, side=side: value(rule, side))
+            held.append(value(pick, 1 - side) - value(still, 1 - side))
+        any_w = max(have, key=lambda w: len(which[(w, r)]))
+        idx = which[(any_w, r)]
+        res["sure"][r] = {"rule": list(best), "value": value(best), "lists": value(still), "held": float(np.mean(held)), "worlds": "".join(have),
+                          "plain": max(value((2.0, 1, 1, k0, n0)) for k0, n0 in low),
+                          "levels": [{"t": t, "share": float((conf[idx] >= t).mean()),
+                                      "first": float((r_g[idx][conf[idx] >= t] == 1).mean()) if (conf[idx] >= t).any() else 0.0} for t in SURE_T],
+                          "by_world": {w: float(np.where(table[w][1] >= best[0], table[w][0][(best[1], best[2])], table[w][0][(best[3], best[4])]).mean()
+                                                - table[w][0][(1, 0)].mean()) for w in have}}
     res["minutes"] = round((time.time() - start) / 60, 1)
     if out is not None:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
@@ -1429,6 +1497,17 @@ def worth_report(res: dict) -> list[str]:
         out.append(f"{label} | {r}, on the board's scale (worlds {b['worlds']} by their shares): the lists {b['lists']:.4f} | the most a gate "
                    f"could make of both {b['oracle']:.4f} ({b['oracle'] - b['lists']:+.4f}) | the best plain rule, the first {b['n']} writings "
                    f"from place {b['k']} on: {b['rule']:.4f} ({b['rule'] - b['lists']:+.4f})")
+    for r, v in (res.get("sure") or {}).items():
+        t, k, n, k0, n0 = v["rule"]
+        out.append(f"{label} | how sure the generator is, {r}: " + "; ".join(
+            f">= {lv['t']:g}: {lv['share']:.1%} of the molecules, its first writing the answer for {lv['first']:.0%}" for lv in v["levels"]
+            if lv["t"] in (0.9, 0.7, 0.5, 0.3, 0.1)))
+        out.append(f"{label} | {r}, on the board's scale with the worlds {v['worlds']}: the lists {v['lists']:.4f} | the best plain rule "
+                   f"{v['plain']:.4f} ({v['plain'] - v['lists']:+.4f}) | the best rule by sureness {v['value']:.4f} ({v['value'] - v['lists']:+.4f}): "
+                   f"sure at {t:g} or more, the first {n} writings from place {k} on; the others "
+                   + (f"the first {n0} from place {k0} on" if n0 else "keep their list")
+                   + f" | chosen on half the folds and measured on the other half: {v['held']:+.4f} | by world: "
+                   + ", ".join(f"{w} {d:+.4f}" for w, d in v["by_world"].items()))
     out.append(f"{label} | {res['minutes']:.0f} minutes")
     return out
 

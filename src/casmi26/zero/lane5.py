@@ -12,14 +12,17 @@ Three things are made of them:
   alone   a submission of the writings alone: a molecule's first 25, one per metric key
   merge   a submission another list wrote, with the first `take` writings of each molecule from place `at` on: the
           rule gen worth measures on the bench. A writing the list already has above that place stays where it is; one
-          it has below moves up to the writing's place; the list's other structures follow, down to 25.
+          it has below moves up to the writing's place; the list's other structures follow, down to 25. With
+          `sure`, the rule reads how sure the generator is of a molecule: where its first writing has that
+          probability or more, the first `sure_take` writings come in from place `sure_at` on instead (gen worth
+          chooses the three numbers on the bench); `take` may then be 0, and the other lists stay as they are.
 
 The beam search needs a GPU: about 2 s a molecule on an L4 at width 256, minutes on a CPU. Without one the width
 falls to CPU_WIDTH and the log says FALLBACK. The writing is held to `hours`: the molecules it does not reach have no
 writing, and the log says TIME SHORT.
 
     python -m casmi26.zero.lane5 --test test.parquet --pack PACK --gen gen.pt --out submission.csv
-                                 [--base submission_of_a_list.csv --at 3 --take 3]
+                                 [--base submission_of_a_list.csv --at 3 --take 3 [--sure 0.9 --sure-at 1 --sure-take 1]]
 """
 from __future__ import annotations
 
@@ -159,13 +162,17 @@ def merge_one(base: list, base_keys: list, wrote: list, wrote_keys: list, at: in
     return smiles, keys, new
 
 
-def merge(base, writings: pd.DataFrame, names: list, out, at: int, take: int, procs: int = 1) -> dict:
-    """The submission `base` (a csv another list wrote for the same molecules) with the writings in: `out`."""
+def merge(base, writings: pd.DataFrame, names: list, out, at: int, take: int, procs: int = 1, sure: float = 0.0, sure_at: int = 1,
+          sure_take: int = 1) -> dict:
+    """The submission `base` (a csv another list wrote for the same molecules) with the writings in: `out`.
+    sure (0: not read): a molecule whose first writing has this probability or more takes sure_take writings from
+    place sure_at on, whatever at and take say for the others (take 0: their lists stay as they are)."""
     from casmi26.submission import build, validate, write as write_csv
     from casmi26.zero import bench
 
-    if at < 1 or take < 1:
-        raise ValueError(f"the writings come in from place {at}, {take} of them: both are 1 or more")
+    if at < 1 or take < 0 or sure_at < 1 or sure_take < 1 or not 0 <= sure <= 1 or (take < 1 and not sure):
+        raise ValueError(f"the writings come in from place {at}, {take} of them (sure at {sure}: from place {sure_at}, {sure_take}): "
+                         "places and counts are 1 or more, a probability is between 0 and 1")
     names = [str(x) for x in names]
     b = pd.read_csv(base, dtype=str).set_index("molecule_id")["smiles"]
     if set(b.index) != set(names):
@@ -175,6 +182,8 @@ def merge(base, writings: pd.DataFrame, names: list, out, at: int, take: int, pr
     flat = [s for m in names for s in lists[m]]
     key_of = dict(zip(flat, cache.get(flat, procs)))
     g = guesses(writings, procs, cache)
+    top = writings.sort_values(["mol", "place"], kind="stable").drop_duplicates("mol") if len(writings) else writings
+    conf = {m: float(np.exp(min(float(sc), 0.0))) for m, sc in zip(top["molecule_id"], top["score"])}   # of a molecule's first writing
     cands, keys, stats = {}, {}, []
     for m in names:
         old = [s for s in lists[m] if isinstance(key_of.get(s), str)]
@@ -182,16 +191,20 @@ def merge(base, writings: pd.DataFrame, names: list, out, at: int, take: int, pr
         if old == ["C"] and wrote:                                 # the one carbon atom of a molecule without a list
             old = []
         old_keys = [key_of[s] for s in old]
-        cands[m], keys[m], new = merge_one(old, old_keys, wrote, wrote_keys, at, take)
-        shared = len(set(wrote_keys[:take]) & set(old_keys))
-        stats.append((len(wrote) > 0, new, shared, bool(wrote_keys) and bool(old_keys) and wrote_keys[0] == old_keys[0], len(cands[m])))
+        is_sure = bool(sure) and bool(wrote) and conf.get(m, 0.0) >= sure
+        a, n = (sure_at, sure_take) if is_sure else (at, take)
+        cands[m], keys[m], new = merge_one(old, old_keys, wrote, wrote_keys, a, n)
+        shared = len(set(wrote_keys[:n]) & set(old_keys))
+        stats.append((len(wrote) > 0, new, shared, bool(wrote_keys) and bool(old_keys) and wrote_keys[0] == old_keys[0], len(cands[m]), is_sure,
+                      is_sure and bool(old_keys) and cands[m][:1] != old[:1]))
     sub = build(cands, names, keys=keys)
     validate(sub, names)
     write_csv(sub, out)
-    s = np.array(stats, float).reshape(-1, 5)
+    s = np.array(stats, float).reshape(-1, 7)
     return {"at": int(at), "take": int(take), "molecules": len(names), "with_writings": int(s[:, 0].sum()), "new": int(s[:, 1].sum()),
             "lists_changed": int((s[:, 1] > 0).sum()), "already_listed": int(s[:, 2].sum()), "same_first": int(s[:, 3].sum()),
-            "full": int((s[:, 4] == GUESSES).sum())}
+            "full": int((s[:, 4] == GUESSES).sum()), "sure": float(sure), "sure_at": int(sure_at), "sure_take": int(sure_take),
+            "sure_molecules": int(s[:, 5].sum()), "new_firsts": int(s[:, 6].sum())}
 
 
 def lines(info: dict) -> list[str]:
@@ -216,11 +229,15 @@ def lines(info: dict) -> list[str]:
         out.append(f"ZINFER lane 5 in the list: the first {m['take']} writings from place {m['at']} on | {m['new']:,} structures the list "
                    f"did not have, in {m['lists_changed']:,} of {m['molecules']:,} lists | {m['already_listed']:,} writings were in the list "
                    f"already, {m['same_first']:,} molecules have the same first structure by both")
+        if m.get("sure"):
+            out.append(f"ZINFER lane 5, the molecules the generator is sure of: sure at {m['sure']:g} or more, {m['sure_molecules']:,} of "
+                       f"{m['molecules']:,} molecules take the first {m['sure_take']} writings from place {m['sure_at']} on; "
+                       f"{m['new_firsts']:,} lists have a new first structure")
     return out
 
 
 def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: float = 0.0, width: int = WIDTH, procs: int = 4,
-        limit: int = 0, device: str | None = None, enveda: bool = True) -> dict:
+        limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1) -> dict:
     """The writings of a query file and the submission made of them: alone, or inside the list `base`. `out` is the
     submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json)."""
     out = Path(out)
@@ -231,7 +248,7 @@ def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: flo
         info["alone"] = alone(writings, names, out, procs)
     else:
         tmp = out.with_name(out.name + ".lane5")                   # the list stays whole until the new one is checked and written
-        info["merge"] = merge(base, writings, names, tmp, at, take, procs)
+        info["merge"] = merge(base, writings, names, tmp, at, take, procs, sure, sure_at, sure_take)
         tmp.replace(out)
     out.with_name("zgen.json").write_text(json.dumps(info, indent=1, default=str) + "\n")
     for line in lines(info):
@@ -250,13 +267,17 @@ def cli(argv=None) -> None:
     p.add_argument("--base", default=None, help="a submission of another list: the writings go into it (without: the writings alone)")
     p.add_argument("--at", type=int, default=3)
     p.add_argument("--take", type=int, default=3)
+    p.add_argument("--sure", type=float, default=0.0, help="the probability of its first writing from which the generator counts as sure of a molecule")
+    p.add_argument("--sure-at", type=int, default=1)
+    p.add_argument("--sure-take", type=int, default=1)
     p.add_argument("--hours", type=float, default=0.0)
     p.add_argument("--width", type=int, default=WIDTH)
     p.add_argument("--procs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--device", default=None)
     a = p.parse_args(argv)
-    run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device)
+    run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device, sure=a.sure, sure_at=a.sure_at,
+        sure_take=a.sure_take)
 
 
 if __name__ == "__main__":
