@@ -2,8 +2,9 @@
 #   recipe KIND:NAME   KIND is enc (the encoder E, casmi26.zero.encoder) or sim (the simulator S, casmi26.zero.sim)
 # sets R_ARGS (the trainer's options), R_MIN (the minutes of the fold copy; the all copy follows the fold copy's choice),
 # R_ALTS (an array: what to train instead when the recipe's rehearsal on the GPU fails or is too slow, in this order),
-# R_INIT (for a second phase: the name of the simulator it starts from, which must have both its copies; else empty)
-# and R_SPEC (for an encoder that reads simulated spectra: the name of the simulator that writes them; else empty).
+# R_INIT (for a second phase: the name of the simulator it starts from, which must have both its copies; else empty),
+# R_SPEC (for an encoder that reads simulated spectra: the name of the simulator that writes them; else empty) and
+# R_WIDE (1 when those spectra are the wider set of the plan's E3; else empty).
 # A name that ends in _sN is the same recipe with the seed N (enc:e1_s1, sim:base_s1): another drawing of the same model,
 # to be read together with the first. A simulator's name that ends in _h0 or _h1 (after the seed, if any) is the same
 # recipe trained without that half of the molecules (casmi26.zero.sim half_of): sim:s2_h0 and sim:s2_h1 are the two
@@ -24,6 +25,12 @@
 # them once, from the simulator ZDUO_E2_FROM, default s2, both copies of which must be there). They carry an
 # instrument value of their own, which no measured spectrum has
 #   e2    e1 with them        e2a   e1a with them        e2b   e1b with them        e2s   today's recipe with them
+# The encoder E with the wider set of simulated spectra (the plan's E3): COCONUT's natural products over the whole mass
+# range of the hidden test as the competition describes it (157 to 1,159 Da, not only the 247 to 429 where the
+# platform's training molecules are), drawn with masses spread as that test's would be, and on top, in at most one
+# query in ten, a structure of PubChem that looks like a natural product (casmi26.zero.simextra chooses them from the
+# generators' table, casmi26.zero.simspec --mass --extra writes the spectra)
+#   e3s   e2s with them       e3b   e2b with them
 # The simulator S (the plan's S1, S2 and S3)
 #   wide  a larger network: graph 256 wide and 6 layers deep, transformer 256 wide and 4 layers, 200 minutes
 #   base  today's recipe (base_s1 is its second seed: the mean of two simulators is the measure)
@@ -44,8 +51,8 @@
 recipe() {
   local item="$1" kind name seed="" half="" learn="--k-hard 24 --np-weight 3 --hide-inst 0.15" i
   local wide="--dg 256 --gnn-layers 6 --d 256 --layers 4 --ff 768 --head 384"
-  local give="--f-max 384 --losses 8 --depth3 128" read="--ppm 10 --late 1" simu="--sim-share 0.25"
-  R_ARGS=""; R_MIN=0; R_ALTS=(); R_INIT=""; R_SPEC=""
+  local give="--f-max 384 --losses 8 --depth3 128" read="--ppm 10 --late 1" simu="--sim-share 0.25" xtra="--sim-extra 0.1"
+  R_ARGS=""; R_MIN=0; R_ALTS=(); R_INIT=""; R_SPEC=""; R_WIDE=""
   [[ "$item" =~ ^(enc|sim):([A-Za-z0-9]+)(_s([0-9]+))?(_h([01]))?$ ]] || return 1
   kind="${BASH_REMATCH[1]}"; name="${BASH_REMATCH[2]}"; seed="${BASH_REMATCH[4]}"; half="${BASH_REMATCH[6]}"
   { [ -z "$half" ] || [ "$kind" = sim ]; } || return 1   # the halves are the simulator's
@@ -58,6 +65,8 @@ recipe() {
     enc:e2a)  R_MIN=300; R_ARGS="$learn $simu" ;;
     enc:e2b)  R_MIN=300; R_ARGS="--max-tokens 256 --pair 1 $simu"; R_ALTS=("--pair 1 $simu") ;;
     enc:e2s)  R_MIN=300; R_ARGS="$simu" ;;
+    enc:e3s)  R_MIN=300; R_ARGS="$simu $xtra" ;;
+    enc:e3b)  R_MIN=300; R_ARGS="--max-tokens 256 --pair 1 $simu $xtra"; R_ALTS=("--pair 1 $simu $xtra") ;;
     sim:wide) R_MIN=200; R_ARGS="$wide"; R_ALTS=("$R_ARGS --batch 64") ;;
     sim:base) R_MIN=150 ;;
     sim:s2)   R_MIN=150; R_ARGS="$give $read"; R_ALTS=("$R_ARGS --batch 64") ;;
@@ -71,6 +80,7 @@ recipe() {
     *) return 1 ;;
   esac
   case " $R_ARGS " in *" --sim-share "*) R_SPEC="${ZDUO_E2_FROM:-s2}" ;; esac   # every seed reads the same spectra
+  case " $R_ARGS " in *" --sim-extra "*) R_WIDE=1 ;; esac                        # the wider set: a folder of its own
   if [ -n "$seed" ]; then
     [ -n "$R_INIT" ] && R_INIT="${R_INIT}_s$seed"
     R_ARGS="${R_ARGS:+$R_ARGS }--seed $seed"
@@ -83,4 +93,4 @@ recipe() {
   fi
   return 0
 }
-RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3t (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"
+RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:e3s enc:e3b enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3t (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"

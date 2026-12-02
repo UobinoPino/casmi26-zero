@@ -11,6 +11,8 @@
 #          of which must be there: its fold copy from that fold copy, its all copy from that all copy
 #          An encoder that reads simulated spectra (enc:e2, e2a, e2b, e2s) needs a simulator of an earlier job as
 #          well, both copies, and the COCONUT table the data cache was built from, where it was then
+#          An encoder that reads the wider set (enc:e3s, e3b) needs the generators' table as well (cluster/zero_gen.sh:
+#          zero/gen-data/mols.parquet)
 #   1 what the runs need, once: the table of the hard decoys (casmi26.zero.hard), every molecule's structure cut
 #     (once for every way the night's simulators cut: a recipe that reads more pieces has a folder of its own), the
 #     spectra a simulator predicts for COCONUT's natural products (casmi26.zero.simspec: the lines ZSIMSPEC; kept on
@@ -30,6 +32,11 @@
 # the recipe's (trials); ZDUO_S3_FROM: the simulator a second phase starts from (default s2); ZDUO_E2_FROM: the simulator
 # that writes the spectra an encoder e2 reads (default s2); ZDUO_E2_LIMIT: how many natural products it writes them for
 # (default 200000); ZDUO_COCONUT: the COCONUT table of the cache, when it is no longer where the cache says;
+# for the wider set of an encoder e3 (e3s, e3b): ZDUO_E3_MASS: the lowest, median and highest mass of the hidden test
+# as the competition describes it (default "157 348 1159"), ZDUO_E3_LIMIT: the structures of PubChem that look like
+# natural products (default 300000), ZDUO_E3_MINUTES: the minutes the simulation may take (default 150: what is not
+# reached is left out, the structures above 700 Da last), ZDUO_E3_TABLE: the generators' table they are drawn from,
+# when it is not zero/gen-data/mols.parquet;
 # ZDUO_CPU=1: no GPU (rehearsals away from the cluster).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -39,7 +46,7 @@ source "$here/zero_recipes.sh"
 lane0=(${ZDUO_GPU0:-}); lane1=(${ZDUO_GPU1:-})
 parent_dir() { [ "$1" = base ] && echo "$CASMI_RESULTS/zero/sim" || echo "$CASMI_RESULTS/zero/sim-$1"; }   # where a simulator's copies are
 check_runs() {   # every name is a recipe, none comes twice; says the minutes of the longer list
-  local seen=" " item g total longest=0 items m pr f spec=0
+  local seen=" " item g total longest=0 items m pr f spec=0 wide=0
   [ $(( ${#lane0[@]} + ${#lane1[@]} )) -ge 1 ] || { echo 'ZDUO FAILED: nothing to train: ZDUO_GPU0="enc:e1" ZDUO_GPU1="sim:wide sim:base_s1" bash cluster/zero_duo.sh --submit'; return 2; }
   for g in 0 1; do
     total=25; items=(); [ "$g" = 0 ] && items=(${lane0[@]+"${lane0[@]}"}) || items=(${lane1[@]+"${lane1[@]}"})
@@ -55,7 +62,7 @@ check_runs() {   # every name is a recipe, none comes twice; says the minutes of
         done
       fi
       if [ -n "$R_SPEC" ]; then   # simulated spectra: the simulator that writes them is trained, fold copy and all copy
-        pr="$(parent_dir "$R_SPEC")"; spec=1
+        pr="$(parent_dir "$R_SPEC")"; spec=1; [ -z "$R_WIDE" ] || wide=1
         for f in sim_fold.pt sim_all.pt; do
           [ -s "$pr/$f" ] || { echo "ZDUO FAILED: $item reads the spectra the simulator $R_SPEC predicts for COCONUT's natural products, and there is no $f in $pr: train sim:$R_SPEC in a job before this one, or name another with ZDUO_E2_FROM (a simulator both copies of which are in $CASMI_RESULTS/zero/sim-NAME)"; return 2; }
         done
@@ -66,6 +73,7 @@ check_runs() {   # every name is a recipe, none comes twice; says the minutes of
     [ "$total" -gt "$longest" ] && longest="$total"
   done
   [ "$spec" = 1 ] && longest=$(( longest + 45 ))   # the spectra are simulated before either list starts
+  [ "$wide" = 1 ] && { m="${ZDUO_E3_MINUTES:-150}"; longest=$(( longest + ${m%.*} - 30 )); }   # the wider set: its own minutes in place of the 45 (and the choice of PubChem's structures)
   LONGEST="$longest"
 }
 
@@ -74,7 +82,7 @@ if [ "${1:-}" = "--submit" ]; then
   check_runs || exit $?
   hours="${ZDUO_HOURS:-15}"
   [ "$LONGEST" -le $(( hours * 60 )) ] || { echo "ZDUO FAILED: the longer list asks for about $LONGEST minutes (two copies per run) and the job has $hours hours (ZDUO_HOURS, 16 at most on the GPU queue): move a run to the next job"; exit 2; }
-  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_E3_MASS ZDUO_E3_LIMIT ZDUO_E3_MINUTES ZDUO_E3_TABLE ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   echo "zero_duo: GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing} | about $(( LONGEST / 60 )) h $(( LONGEST % 60 )) min for the longer list, $hours hours asked"
   exec bash "$here/submit.sh" --name zduo --host "${ZDUO_HOST:-gpu01}" --gpus 2 --cpus 30 --mem 128 --hours "$hours" --no-stage "$@" -- \
     env "${keep[@]}" bash cluster/zero_duo.sh
@@ -114,7 +122,7 @@ for item in "${all_items[@]}"; do
   recipe "$item"
   case "$item" in sim:*) want_sim=1 ;; esac
   case "$R_ARGS ${R_ALTS[*]:-}" in *--k-hard*) want_hard=1 ;; esac
-  [ -z "$R_SPEC" ] || case " $want_spec " in *" $R_SPEC "*) ;; *) want_spec="$want_spec $R_SPEC" ;; esac
+  [ -z "$R_SPEC" ] || case " $want_spec " in *" $R_SPEC${R_WIDE:+-x} "*) ;; *) want_spec="$want_spec $R_SPEC${R_WIDE:+-x}" ;; esac   # NAME, or NAME-x: the wider set
 done
 if [ "$want_hard" = 1 ]; then
   if [ -s "$M/neg.parquet" ]; then
@@ -149,10 +157,24 @@ if [ "$want_sim" = 1 ]; then
   [ "${#neg[@]}" -gt 0 ] && echo "hard negatives for the simulator's checks: $M" || echo "no hard negatives in $M: the simulator's checks say the cosine only"
 fi
 for s in $want_spec; do   # the spectra the simulator $s predicts for COCONUT's natural products, both copies' (on GPU 0)
+  sn="${s%-x}"; more=(${ZDUO_E2_LIMIT:+--limit "$ZDUO_E2_LIMIT"})
+  if [ "$s" != "$sn" ]; then   # the wider set: COCONUT over the mass range of the hidden test, and structures of PubChem that look like natural products
+    gt="${ZDUO_E3_TABLE:-$CASMI_RESULTS/zero/gen-data/mols.parquet}"; read -r -a e3_mass <<<"${ZDUO_E3_MASS:-157 348 1159}"
+    if [ "${#e3_mass[@]}" != 3 ]; then
+      spec_bad="$spec_bad$s "; echo "ZDUO warning: the wider set needs three masses (ZDUO_E3_MASS=\"157 348 1159\"), not '${ZDUO_E3_MASS:-}': a run that reads it is not trained"; continue
+    fi
+    more=(--limit 0 --mass "${e3_mass[@]}" --minutes "${ZDUO_E3_MINUTES:-150}")
+    # the structures of PubChem are the smaller part: without them the set is COCONUT over the whole range, and the runs train on that
+    if [ -s "$gt" ] && "$ZPY" -m casmi26.zero.simextra --table "$gt" --out "$WE/extra/extra.parquet" --mass "${e3_mass[@]}" --limit "${ZDUO_E3_LIMIT:-300000}"; then
+      more+=(--extra "$WE/extra/extra.parquet")
+    else
+      echo "ZDUO warning: the structures of PubChem that look like natural products could not be chosen from $gt (the lines above say why; ZDUO_E3_TABLE names another table): the wider set is written without them, and the runs train on COCONUT's natural products only"
+    fi
+  fi
   # shellcheck disable=SC2086
-  CUDA_VISIBLE_DEVICES="$(vis 0)" "$ZPY" -m casmi26.zero.simspec --cache "$C" --folds "$F" --sim "$(parent_dir "$s")" --out "$WE/simspec-$s" \
-      --procs "$P" --device "$dev" ${ZDUO_COCONUT:+--coconut "$ZDUO_COCONUT"} ${ZDUO_E2_LIMIT:+--limit "$ZDUO_E2_LIMIT"} \
-    || { spec_bad="$spec_bad$s "; echo "ZDUO warning: the spectra of COCONUT's natural products could not be simulated with the simulator $s (the lines above say why): a run that reads them is not trained"; }
+  CUDA_VISIBLE_DEVICES="$(vis 0)" "$ZPY" -m casmi26.zero.simspec --cache "$C" --folds "$F" --sim "$(parent_dir "$sn")" --out "$WE/simspec-$s" \
+      --procs "$P" --device "$dev" ${ZDUO_COCONUT:+--coconut "$ZDUO_COCONUT"} ${more[@]+"${more[@]}"} \
+    || { spec_bad="$spec_bad$s "; echo "ZDUO warning: the spectra of COCONUT's natural products could not be simulated with the simulator $sn (the lines above say why): a run that reads them is not trained"; }
 done
 enc_more=(--folds "$F"); [ -s "$H/hard.json" ] && enc_more+=(--hard "$H")
 
@@ -172,8 +194,8 @@ enc_train() {   # copy, minutes, out, then the options
   CUDA_VISIBLE_DEVICES="$(vis "$G")" "$ZPY" -m casmi26.zero.encoder train --cache "$C" --out "$out" --copy "$copy" --minutes "$minutes" \
     --workers "$WK" "$@" "${enc_more[@]}" ${ENC_SIM[@]+"${ENC_SIM[@]}"}
 }
-enc_spectra() {   # after `recipe`: where the simulated spectra of this run are, when its recipe reads any
-  ENC_SIM=(); [ -z "$R_SPEC" ] || ENC_SIM=(--sim "$WE/simspec-$R_SPEC")
+enc_spectra() {   # after `recipe`: where the simulated spectra of this run are, when its recipe reads any (SPEC: NAME, or NAME-x for the wider set)
+  ENC_SIM=(); SPEC=""; [ -z "$R_SPEC" ] || { SPEC="$R_SPEC${R_WIDE:+-x}"; ENC_SIM=(--sim "$WE/simspec-$SPEC"); }
 }
 sim_train() {   # copy, out, then the options
   local copy="$1" out="$2"; shift 2
@@ -192,10 +214,10 @@ rehearse() {   # the run's recipe, tried on its GPU: writes recipe.txt (what the
     fi
   fi
   enc_spectra
-  if [ -n "$R_SPEC" ]; then case "$spec_bad" in *" $R_SPEC "*)   # never an earlier job's spectra in place of the ones this job could not write
-    say "ZDUO FAILED: the spectra of the simulator $R_SPEC could not be written in this job (step 1 of this log says why): nothing is trained for this run"; return 1 ;; esac; fi
-  if [ -n "$R_SPEC" ] && [ -s "$R/spectra.txt" ] && [ "$(cat "$R/spectra.txt")" != "$R_SPEC" ]; then   # one folder, the spectra of one simulator
-    say "ZDUO FAILED: $R holds this run trained on the spectra of the simulator $(cat "$R/spectra.txt"), and this job asks for the ones of $R_SPEC: move that folder away (mv $R $R-spectra-$(cat "$R/spectra.txt")), then the same command again"; return 1
+  if [ -n "$SPEC" ]; then case "$spec_bad" in *" $SPEC "*)   # never an earlier job's spectra in place of the ones this job could not write
+    say "ZDUO FAILED: the spectra of the simulator $R_SPEC${R_WIDE:+ (the wider set)} could not be written in this job (step 1 of this log says why): nothing is trained for this run"; return 1 ;; esac; fi
+  if [ -n "$SPEC" ] && [ -s "$R/spectra.txt" ] && [ "$(cat "$R/spectra.txt")" != "$SPEC" ]; then   # one folder, the spectra of one simulator
+    say "ZDUO FAILED: $R holds this run trained on the spectra $(cat "$R/spectra.txt"), and this job asks for $SPEC: move that folder away (mv $R $R-spectra-$(cat "$R/spectra.txt")), then the same command again"; return 1
   fi
   more="${ZDUO_SIM_ARGS:-}"; [ "$kind" = enc ] && more="${ZDUO_ENC_ARGS:-}"
   main="$R_ARGS${more:+ $more}"; main="${main# }"
@@ -251,8 +273,8 @@ rehearse() {   # the run's recipe, tried on its GPU: writes recipe.txt (what the
   fi
   echo "$full" > "$R/recipe.txt"
   [ -z "$R_INIT" ] || echo "$R_INIT" > "$R/from.txt"
-  [ -z "$R_SPEC" ] || echo "$R_SPEC" > "$R/spectra.txt"
-  say "ZDUO recipe: ${full:-as today}$([ "$full" = "$main" ] || echo "   (an ALTERNATIVE: the recipe itself asks for [$main])")$([ -z "$R_INIT" ] || echo "   (a second phase: it starts from the simulator $R_INIT, $PR)")$([ -z "$R_SPEC" ] || echo "   (simulated spectra: the ones of the simulator $R_SPEC, $WE/simspec-$R_SPEC)")"
+  [ -z "$SPEC" ] || echo "$SPEC" > "$R/spectra.txt"
+  say "ZDUO recipe: ${full:-as today}$([ "$full" = "$main" ] || echo "   (an ALTERNATIVE: the recipe itself asks for [$main])")$([ -z "$R_INIT" ] || echo "   (a second phase: it starts from the simulator $R_INIT, $PR)")$([ -z "$SPEC" ] || echo "   (simulated spectra: the ones of the simulator $R_SPEC${R_WIDE:+, the wider set}, $WE/simspec-$SPEC)")"
 }
 
 run_enc() {
@@ -279,6 +301,7 @@ run_enc() {
   for f in enc_all.pt enc_all.json; do put "$O/$f" "$R" || return 1; done
   { echo "ZDUO gpu$G $ITEM: both copies in $R | recipe: ${full:-as today} | $(grep -E '^ZENC enc_all.pt' "$R/all.log" | tail -1 | cut -c6-)"
     [ -z "$R_SPEC" ] || for f in fold all; do grep -m1 -o 'simulated spectra: .*' "$R/$f.log" | sed "s/^/ZDUO gpu$G $ITEM, $f copy: /"; done
+    [ -z "$R_WIDE" ] || for f in fold all; do grep -m1 -o 'simulated spectra, outside .*\|ZENC warning: --sim-extra .*' "$R/$f.log" | sed "s/^/ZDUO gpu$G $ITEM, $f copy: /"; done
     grep -E "^ZENC" "$R/fold.log"; } >> "$D/done.$G"
   say "done"
 }
