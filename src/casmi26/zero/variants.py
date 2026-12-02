@@ -17,9 +17,11 @@ import json
 from pathlib import Path
 
 MAIN = "ranker K and P"
-LISTS = (MAIN, "ranker without sim2", "ranker without sdis", "ranker without sim", "ranker without judge", "lane 4 by its ranker")
+LISTS = (MAIN, "ranker without sim2", "ranker without sdis", "ranker without sim", "ranker without judge", "ranker without gen",
+         "lane 4 by its ranker")
 SHORT = {MAIN: "the rankers", "ranker without sim2": "without the simulator's extra columns", "ranker without sdis": "without the simulators' disagreement",
-         "ranker without sim": "without the simulator", "ranker without judge": "without the judge", "lane 4 by its ranker": "with lane 4"}
+         "ranker without sim": "without the simulator", "ranker without judge": "without the judge", "ranker without gen": "without what the generator wrote",
+         "lane 4 by its ranker": "with lane 4"}
 ROLES = ("gold", "every")
 
 

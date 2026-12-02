@@ -38,6 +38,10 @@
 # gives chainpub and chain4pub: chain and chain4 with the column. ZPUBCOL_FIT=silver|gold|bronze|every says on which
 # role's sets the column's three numbers were fitted (silver's when left out: the molecules the simulator has not seen;
 # cluster/zero_pubcol.sh measures every role's).
+# ZPACK_WRITINGS=FILE: the generator's writings for the visible test (zgen_writings.parquet of python -m
+# casmi26.zero.lane5 --only, written on a GPU with the generator the kernel will read): the lists with lane 4 are then
+# rehearsed with them in the set D, as the kernel's list chain5 makes them. A Phase 1 whose ranker of D reads the
+# generator's columns (cluster/zero_rank.sh with ZRANK_LANE5) is not packed without them.
 # ZPACK_LISTS="chain4 chain4pub" rehearses, of the lists beyond main, known and library, only the ones named (each takes
 # ten minutes or more here): the pack then gives those alone, and scripts/ship_zero.sh can ship no other list from it.
 # The log ends with the lines to read: ZINFER of the rehearsal (ZINFER time: what each
@@ -61,7 +65,13 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the spectra and the PubChem table are on $node: the pack is queued there"; }
-  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB ZPACK_GATE ZPACK_PUB ZPUBCOL_STORE ZPUBCOL_FIT ZPACK_LISTS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZPACK_UPLOAD ZPACK_DB ZPACK_GATE ZPACK_PUB ZPUBCOL_STORE ZPUBCOL_FIT ZPACK_LISTS ZPACK_WRITINGS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  rj="$CASMI_RESULTS/zero/rank${ZENC_RUN:+-$ZENC_RUN}/rank.json"   # a pack that would be refused for its writings stops here, not in the queue
+  if [ -n "${ZPACK_WRITINGS:-}" ]; then
+    [ -s "$ZPACK_WRITINGS" ] || { echo "ZPACK FAILED: ZPACK_WRITINGS=$ZPACK_WRITINGS is not there (python -m casmi26.zero.lane5 --test ... --only writes it)"; exit 2; }
+  elif [ -s "$rj" ] && grep -q '"g_score"' "$rj"; then
+    echo "ZPACK FAILED: the rankers of $(dirname "$rj") read what the generator says of a writing (ZRANK_LANE5), and the pack was given no writings for the test: ZPACK_WRITINGS=.../zgen_writings.parquet"; exit 2
+  fi
   exec bash "$here/submit.sh" --name zpack --cpus 28 --mem 48 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_pack.sh
 fi
@@ -86,6 +96,12 @@ echo "[$(date -Is)] zero_pack on $(hostname): $P cores, pack $K, spectra $C"
 [ -s "$E/enc_all.pt" ] || { echo "ZPACK FAILED: no enc_all.pt in $E: the encoder's all copy did not finish (grep -h ZENC $CASMI_RESULTS/logs/zenc.*.log)"; exit 2; }
 [ -s "$B/bench.json" ] || { echo "ZPACK FAILED: no bench.json in $B: the bench did not finish"; exit 2; }
 [ -s "$R/rank.json" ] && [ -s "$R/rank_K.txt" ] || { echo "ZPACK FAILED: no rankers in $R: Phase 1 did not finish (grep -hE 'ZRANK|FAILED' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
+wrote="${ZPACK_WRITINGS:-}"
+if [ -n "$wrote" ]; then
+  [ -s "$wrote" ] || { echo "ZPACK FAILED: ZPACK_WRITINGS=$wrote is not there (python -m casmi26.zero.lane5 --test ... --only writes it)"; exit 2; }
+elif grep -q '"g_score"' "$R/rank.json"; then
+  echo "ZPACK FAILED: the rankers of $R read what the generator says of a writing (ZRANK_LANE5), and the pack was given no writings for the test: ZPACK_WRITINGS=.../zgen_writings.parquet"; exit 2
+fi
 if [ -n "$gate" ]; then   # asked for before an hour of work: the form, and the lab's results
   [[ "$gate" =~ ^(columns|rankers):(1|1\.0+|0?\.[0-9]+)$ ]] && awk -v s="${gate#*:}" 'BEGIN { exit !(s + 0 > 0) }' \
     || { echo "ZPACK FAILED: ZPACK_GATE is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1 (columns:0.5), not '$gate'"; exit 2; }
@@ -269,8 +285,9 @@ ls -lh "$K"
 echo "== 3 rehearsal on the visible test: the ${#lists[@]} lists, with the code and the files Kaggle will run"
 for list in "${lists[@]}"; do
   echo "-- list $list"
+  with=(); case "$list" in derived|chain4|chain4pub) [ -n "$wrote" ] && with=(--writings "$wrote") ;; esac
   "$ZPY" -m casmi26.zero.infer --test "$comp/test.parquet" --pack "$K" --pubchem "$pc" --out "$T/$list/submission.csv" --list "$list" \
-    --procs "$P" --errors raise || { echo "ZPACK FAILED: the rehearsal of the list $list (nothing was uploaded)"; exit 1; }
+    --procs "$P" --errors raise ${with[@]+"${with[@]}"} || { echo "ZPACK FAILED: the rehearsal of the list $list (nothing was uploaded)"; exit 1; }
 done
 "$ZPY" - "$T" "${lists[@]}" <<'PY' || echo "ZPACK warning: the lists could not be compared"
 import sys

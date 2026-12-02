@@ -74,7 +74,8 @@ PARAMS = {"objective": "binary", "learning_rate": 0.05, "num_leaves": 7, "min_da
           "monotone_constraints_method": "intermediate"}
 ROUNDS, PATIENCE, FLAT = 400, 30, 60                          # FLAT: the rounds of a fold that has nothing to stop on
 EVIDENCE = ["logit", "fp", "emb", "lib_best", "frag_pars", "frag_one", "x", "s"]   # of one candidate, on no scale of its set
-MADE = {"D": ["d_votes", "d_pscore", "d_gain"]}               # of a derivative: its parents' votes, its parent's score, what it adds
+# of a derivative: its parents' votes, its parent's score, what it adds; of a writing (lane 5 in the set): how sure the generator is
+MADE = {"D": ["d_votes", "d_pscore", "d_gain", "g_score"], "P": ["g_score"]}
 ABOUT = ["q_nspec", "q_peaks", "q_mass", "q_tims"]            # the query: the same in every world
 UP = {"top", "lead", "ptop", *(f"{a}_{c}" for c in EVIDENCE for a in ("first", "best"))}   # more of it can only speak for the set
 STRENGTHS = (1.0, 0.5)

@@ -800,8 +800,10 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
-        device: str | None = None, enveda: bool = True, hours: float = 0.0) -> dict:
-    """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short."""
+        device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None) -> dict:
+    """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
+    writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
+    join the set D of a list with lane 4, as on the bench (casmi26.zero.table --lane5)."""
     if which not in LISTS:
         raise ValueError(f"--list is one of {LISTS}, not {which!r}")
     if errors not in ERRORS:
@@ -1052,6 +1054,24 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             kinds.append("D")
             l4 = info["lane4"]
             l4["in_the_set"] = int(len(d))
+            if writings is not None:                          # lane 5: what the generator wrote for these queries, in the same set
+                try:
+                    from casmi26.zero import lane5
+
+                    w = writings if isinstance(writings, pd.DataFrame) else pd.read_parquet(writings)
+                    g = lane5.candidates(w[w["mol"] < n], tower, z, e, procs)
+                    d = table.written_into(d, g, t, ["mol", "key14"])
+                    in_p = table.written_too(t, g, ["mol", "key14"])     # a candidate of P the generator wrote too: its columns
+                    own = d[d["lane"] == 5]
+                    info["lane5"] = {"written": int(len(g)), "molecules": int(g["mol"].nunique()), "in_the_set": int(len(own)),
+                                     "queries": int(own["mol"].nunique()), "derived_too": int(d["g_score"].notna().sum() - len(own)),
+                                     "in_p": in_p}
+                    _log(f"lane 5: {len(g):,} writings of {info['lane5']['molecules']:,} queries; {len(own):,} candidates K, P and the "
+                         f"derivatives do not hold, {info['lane5']['derived_too']:,} derivatives and {in_p:,} candidates of P the generator "
+                         "wrote too", start)
+                    del w, g, own
+                except Exception as err:  # noqa: BLE001
+                    fallback("lane 5 (the writings in the set D)", err, "the set D without the generator's writings")
             if clock.limit is not None:
                 short["lane 4"] = (l4["left"], l4["queries"])
             _log(f"lane 4: {l4['with_derivatives']:,} of {l4['asked']:,} queries have derivatives; {l4['in_the_set']:,} candidates K and P "
@@ -1075,6 +1095,14 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             del d
             clock.mark("pieces_d")
     del emb, whole
+    if set(table.GEN) & {c for kind in ("P", "D") for c in cfgp["features"].get(kind, [])}:   # the bench's rankers read the generator's columns
+        for name in table.GEN:
+            if name not in t.columns:
+                t[name] = np.float32(np.nan)
+        if "lane5" not in info and "D" in kinds:
+            info["lane5"] = {"missing": True}
+            print("ZINFER warning: the rankers of P and D read what the generator says of a writing, and this run has no writings: "
+                  "the set D is the derivatives alone", flush=True)
     if pieces_read:
         info["fragments"] = {"with_value": round(float(np.isfinite(t[FRAG[0]].to_numpy(np.float64)).mean()), 4) if len(t) else 0.0,
                              "structures": int(len(t))}
@@ -1273,6 +1301,15 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         info["lane4"].update(lists_with_a_derivative=int(mine["mol"].nunique()), derivatives_listed=int(len(mine)),
                              first_places=int((mine["place"] == 1).sum()), in_the_first_5=int((mine["place"] <= 5).sum()),
                              prior=float(kag["priors"].get("D", 0.0)))
+    if info.get("lane5") and not info["lane5"].get("missing"):   # ... and the generator's writings
+        try:
+            wrote = pd.concat([g[["mol", "lane"]].assign(place=np.arange(1, len(g) + 1)) for g in lists.values()], ignore_index=True) if lists \
+                else pd.DataFrame({"mol": [], "lane": [], "place": []})
+            wrote = wrote[wrote["lane"] == 5]
+            info["lane5"].update(lists_with_a_writing=int(wrote["mol"].nunique()), writings_listed=int(len(wrote)),
+                                 first_places=int((wrote["place"] == 1).sum()), in_the_first_5=int((wrote["place"] <= 5).sum()))
+        except Exception as err:  # noqa: BLE001
+            info["lane5"]["error"] = f"{type(err).__name__}: {err}"
     keep = rows.drop(columns=["gid"])
     keep.insert(0, "molecule_id", np.array(names, dtype=object)[keep["mol"].to_numpy()].astype(str))
     keep.to_parquet(out.with_name("zinfer_candidates.parquet"), index=False)
@@ -1434,6 +1471,11 @@ def lines(info: dict) -> list[str]:
               f"s of one core per query); {l4.get('in_the_set', 0):,} candidates K and P do not hold; with the set's prior of "
               f"{l4.get('prior', 0.0):.4f}, {l4.get('lists_with_a_derivative', 0):,} lists hold a derivative, {l4.get('first_places', 0):,} in the "
               f"first place, {l4.get('in_the_first_5', 0):,} derivatives are among the first 5"] if (l4 := info.get("lane4")) else []),
+           *([f"ZINFER lane 5 in the set D: {l5['written']:,} writings of {l5['molecules']:,} queries; {l5['in_the_set']:,} candidates K, P and "
+              f"the derivatives do not hold, {l5['derived_too']:,} derivatives and {l5.get('in_p', 0):,} candidates of P the generator wrote too; "
+              f"{l5.get('lists_with_a_writing', 0):,} "
+              f"lists hold a writing, {l5.get('first_places', 0):,} in the first place, {l5.get('in_the_first_5', 0):,} writings are among the "
+              "first 5"] if (l5 := info.get("lane5")) and not l5.get("missing") else []),
            f"ZINFER list {info['list']}: " + (f"K by its {info.get('K_by')}, P by its {info.get('P_by')}"
                                               + (f", D by its {info.get('D_by')}" if info.get("D_by") else
                                                  ", NO derivatives" if FOLLOWS.get(plain, plain) == "derived" else "")
@@ -1460,8 +1502,9 @@ def cli(argv=None) -> None:
     ap.add_argument("--procs", type=int, default=4); ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--errors", choices=ERRORS, default="molecule"); ap.add_argument("--device", default=None)
     ap.add_argument("--hours", type=float, default=0.0, help="the time the run may take (0: all it needs)")
+    ap.add_argument("--writings", default=None, help="the generator's writings for the same file (casmi26.zero.lane5): they join the set D")
     a = ap.parse_args(argv)
-    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours)
+    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings)
 
 
 if __name__ == "__main__":

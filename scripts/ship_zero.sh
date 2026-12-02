@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -48,7 +48,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -68,9 +68,11 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
 done
 [[ $# == 1 && -n "$1" ]] || { echo "$usage"; exit 2; }
 MSG="$1"
-case "$LIST" in main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g) ;; *) echo "--list is main, known, library, derived, chain, chain4, pub, chainpub, chain4pub, gen or chain4g, not '$LIST'"; exit 2 ;; esac
+case "$LIST" in main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5) ;; *) echo "--list is main, known, library, derived, chain, chain4, pub, chainpub, chain4pub, gen, chain4g or chain5, not '$LIST'"; exit 2 ;; esac
 # a list with lane 5: BASE is the list the writings come into (none for gen, the writings alone)
-G5=0 BASE="$LIST"; case "$LIST" in gen) G5=1 BASE="" ;; chain4g) G5=1 BASE=chain4 ;; esac
+# chain5 is chain4 of a pack whose set D holds the generator's writings (cluster/zero_rank.sh with ZRANK_LANE5): the
+# generator writes first, and the rankers and the gate read its writings next to the derivatives
+G5=0 INSIDE=0 BASE="$LIST"; case "$LIST" in gen) G5=1 BASE="" ;; chain4g) G5=1 BASE=chain4 ;; chain5) G5=1 INSIDE=1 BASE=chain4 ;; esac
 GATED=0; case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) GATED=1 ;; esac   # the lists that read the PubChem table
 [[ "$AT" =~ ^[1-9][0-9]?$ && "$TAKE" =~ ^(0|[1-9][0-9]?)$ && "$SURE_AT" =~ ^[1-9][0-9]?$ && "$SURE_TAKE" =~ ^[1-9][0-9]?$ ]] || {
   echo "--at, --sure-at and --sure-take are whole numbers from 1 on, --take from 0 on"; exit 2; }
@@ -296,6 +298,11 @@ if (( G5 )); then
   expect "the generator was tuned on the whole panel" "tuned on the whole panel"
   if [[ -z "$BASE" ]]; then
     expect "the list is the writings alone" "ZINFER lane 5 alone: "
+  elif (( INSIDE )); then
+    expect "the writings went to the rankers" "ZINFER lane 5 for the set D: "
+    expect "no molecule broke lane 5" "ZINFER lane 5 molecules that broke: 0"
+    expect "the writings are in the set D" "ZINFER lane 5 in the set D: "
+    refuse "the pack's ranker of D had the writings it reads" "this run has no writings"
   else
     expect "the writings came into the list $BASE" "ZINFER lane 5 in the list: the first $TAKE writings from place $AT on"
     expect "no molecule broke lane 5" "ZINFER lane 5 molecules that broke: 0"

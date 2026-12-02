@@ -364,7 +364,9 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         return s, tempered(sets, s, name)
 
     feats_k, feats_p = table.features("K", t.columns), table.features("P", t.columns)
-    optional = [name for name, group in table.OPTIONAL.items() if all(c in t.columns for c in group)]
+    # a group only the set D reads is not measured here: the list of K and P is the same without it
+    optional = [name for name, group in table.OPTIONAL.items() if all(c in t.columns for c in group)
+                and set(table.ONLY.get(name, ("K", "P"))) & {"K", "P"}]
     s_p, t_p = ranker(p, feats_p, "P")
     _log(f"P ranker: rounds {res['rounds']['P']}, temperature {t_p:.2f}", start)
     no_lib = [f for f in feats_k if f not in table.LIB]
@@ -375,8 +377,9 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
     measure("ranker K, encoder P", gated([(k, s_k, t_k), (p, enc["P"], t_enc["P"])], priors))
     measure("ranker K and P", gated([(k, s_k, t_k), (p, s_p, t_p)], priors))
     for name in optional:                                 # what a group of columns is worth: the same rankers without it
-        s_k1, t_k1 = ranker(k, table.features("K", t.columns, without=(name,)), f"K_no_{name}")
-        s_p1, t_p1 = ranker(p, table.features("P", t.columns, without=(name,)), f"P_no_{name}")
+        less_k, less_p = table.features("K", t.columns, without=(name,)), table.features("P", t.columns, without=(name,))
+        s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, f"K_no_{name}")      # a set that does not read the group: as it is
+        s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, f"P_no_{name}")
         measure(f"ranker without {name}", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
     # PubChem's candidates have the encoder's columns only: its ranker is kept when it is the more likely of the two out of fold
     p_by = "ranker" if p.use.any() and (res["nll"]["P"] or np.inf) < (res["nll"]["encoder_P"] or np.inf) else "encoder"
@@ -484,7 +487,8 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
           + ", ".join(f"{role} {v:.3f}" for role, v in main["board"].items()), flush=True)
     if d is not None:
         held = ", ".join(f"{v:.1%} of world {w}" for w, v in prior_d["derivatives_hold_the_answer"].items())
-        print(f"ZRANK lane 4: the derivatives hold the answer of {held or 'no world'}; prior of the set {prior_d['D']:.4f} ({DISCOUNT} of the "
+        wrote = "g_score" in d.t.columns and bool(d.t["g_score"].notna().any())     # lane 5 in the set: the generator's writings
+        print(f"ZRANK lane 4: the derivatives{' and the writings of lane 5' if wrote else ''} hold the answer of {held or 'no world'}; prior of the set {prior_d['D']:.4f} ({DISCOUNT} of the "
               f"{prior_d['D_measured']:.4f} measured" + ("" if "E" in prior_d["derivatives_hold_the_answer"] else "; world E is not on this bench")
               + f"); D by its {d_by}", flush=True)
         for name, by_role in changes.items():

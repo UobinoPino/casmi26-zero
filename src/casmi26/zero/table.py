@@ -5,7 +5,11 @@ comes from is a prior and not evidence:
   K  the known structures of the mass window (lane 2: training file and COCONUT)
   P  the first structures of the PubChem window by the encoder (lane 3), the known ones left out
   D  with --lane4: the derivatives of the known structures nearest to the query (lane 4, casmi26.zero.lane4), what K
-     and P hold left out
+     and P hold left out; with --lane5 as well, the structures the generator wrote for the query (lane 5,
+     casmi26.zero.lane5 rows), what K and P hold left out: both are structures no database gave, and one ranker
+     reads them together. A candidate of P the generator wrote too takes its columns (GEN); one of K does not: the
+     generator learned the known structures, so on Kaggle it writes a known answer as readily as its neighbours,
+     while on the bench the answer alone was hidden from it
 No column says how well known a candidate is: no source, no count of sources or spectra, no flag for the lane. The
 columns are what the spectra say about the candidate (the encoder's two scores; for a candidate the training file
 measured, the similarity of its reference spectra, casmi26.zero.libev; where the bench ran casmi26.zero.frag, how much
@@ -13,7 +17,9 @@ of the spectra the candidate's own pieces explain, with a judge, casmi26.zero.ju
 simulator, casmi26.zero.sim, how well the spectrum it predicts for the candidate fits the measured ones), how it
 stands among the others of its set (spread, gap to the best, rank), and what the query looks like (the same for every
 candidate of the set). A derivative also has how it was made (DER): the rules between it and its parent, how many
-parents give it, where the encoder puts its parent.
+parents give it, where the encoder puts its parent. A writing has what the generator says of it (GEN): the
+log-probability it gave the writing and the log of its place among the query's writings; a derivative the generator
+wrote too has both.
 
 Offline the table is built per world (casmi26.zero.bench): B, C and D as the lanes hid them, and A, which is B with
 the library evidence of the molecule's own spectra, for the molecules that live in it. A candidate is the answer when
@@ -21,6 +27,7 @@ its InChIKey first block is one of the answer's in the training file, or its met
 it) is the answer's; an answer that a set may not hold in its world is dropped and counted.
 
     python -m casmi26.zero.table --folds SPLIT --lanes BENCH --lib LIB --cache CACHE --out OUT [--frag FRAG] [--lane4 LANE4]
+        [--lane5 LANE5]
 Writes OUT/table.parquet (mol, world, set, lane, key14, smiles, y, role, fold, gid and the columns) and OUT/table.json.
 With --frag (the folder of casmi26.zero.frag) the table also holds mass_ppm, the structure's mass against the query's:
 it is not a ranker's column, because a library that files the computed precursor instead of the measured one makes it
@@ -50,6 +57,9 @@ ABOUT = ["g_n", "n_known", "n_pub", "q_nspec", "q_peaks", "q_mass", "q_tims"]
 # its rules stand among the usual ones (casmi26.zero.derive.LIKELY)
 DER = ["d_steps", "d_votes", "d_prank", "d_pscore", "d_gain", "d_like"]
 FEATURES = {"K": ENC + LIB + ABOUT, "P": ENC + ABOUT, "D": ENC + DER + ABOUT}
+# what the generator says of a structure it wrote (casmi26.zero.lane5): the log-probability of the writing, and the log of
+# its place among the query's writings by it; NaN for a derivative the generator did not write
+GEN = ["g_score", "g_lr"]
 FRAG = ["frag_pars", "frag_one", "frag_cut", "frag_z"]    # casmi26.zero.frag; frag_z: frag_pars against the others of the set
 JUDGE = ["x", "x_z"]                                      # casmi26.zero.judge's score; x_z: against the others of the set
 SIM = ["s", "s_z"]                                        # casmi26.zero.sim's cosine; s_z: against the others of the set
@@ -58,20 +68,23 @@ SIM = ["s", "s_z"]                                        # casmi26.zero.sim's c
 SIM2 = ["s_max", "s_min", "s_w", "s_gap", "s_lr"]
 SDIS = ["s_dis"]                                          # with two simulators or more: how far apart their cosines are
 # columns a table has only when the bench ran their job
-OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS}
+OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN}
+ONLY = {"gen": ("P", "D")}                                # an optional group that only some sets have: the others' rankers do not read it
 UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
-      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap"}
-# log of the rank, cleavages a peak needs, rules from the parent, rank of the parent: the lower, the better
-DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr"}
+      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap", "g_score"}
+# log of the rank, cleavages a peak needs, rules from the parent, rank of the parent, place among the writings: the lower, the better
+DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr"}
 LANE_OF = {"K": 2, "P": 3, "D": 4}
 LANE4 = ["steps", "votes", "p_rank", "p_score", "score", "path"]   # what casmi26.zero.lane4 says of a derivative
+LANE5 = ["g_score", "g_place"]                                     # what casmi26.zero.lane5 says of a writing
 
 
 def features(kind: str, have, without=()) -> list[str]:
     """The columns the ranker of set `kind` reads in a table that has the columns `have`: the base ones and every
     optional group the table holds whole (without: groups to leave out by name)."""
     have = set(have)
-    return FEATURES[kind] + [c for name, group in OPTIONAL.items() if name not in without and all(x in have for x in group) for c in group]
+    return FEATURES[kind] + [c for name, group in OPTIONAL.items()
+                             if name not in without and kind in ONLY.get(name, (kind,)) and all(x in have for x in group) for c in group]
 
 
 def monotone(features) -> list[int]:
@@ -221,6 +234,51 @@ def derived_set(d: pd.DataFrame, held: pd.DataFrame, by: list) -> pd.DataFrame:
     return d[d["_held"].isna()].drop(columns="_held")
 
 
+def written_columns(g_score, g_place) -> dict:
+    """The columns GEN of writings, from what casmi26.zero.lane5 says of them (LANE5); NaN where it says nothing."""
+    score, place = np.asarray(g_score, np.float64), np.asarray(g_place, np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return {"g_score": score.astype(np.float32), "g_lr": np.log(place).astype(np.float32)}
+
+
+def written_into(d: pd.DataFrame, g: pd.DataFrame, held: pd.DataFrame, by: list) -> pd.DataFrame:
+    """The set D with the generator's writings in it. d: the derivatives' rows (the set as derived_set left it, with its
+    columns); g: the writings' rows, with the columns GEN and every column of d they have a value for; held: the rows
+    of K and P; by: the columns that say which query, with key14. A writing K or P hold is left out; a derivative the
+    generator wrote too keeps its row and takes the columns GEN; the other writings are rows of their own, with no
+    value in the columns only a derivative has. The bench (build) and a query file (casmi26.zero.infer) both make the
+    set here."""
+    g = g.drop_duplicates(by)
+    g = g.merge(held[by].drop_duplicates().assign(_held=True), on=by, how="left")
+    g = g[g["_held"].isna()].drop(columns="_held")
+    cols = [c for c in d.columns if c not in GEN]
+    d = d[cols].merge(g[[*by, *GEN]], on=by, how="left")
+    new = g.merge(d[by].assign(_in=True), on=by, how="left")
+    new = new[new["_in"].isna()].drop(columns="_in").reindex(columns=[*cols, *GEN])
+    out = pd.concat([d, new], ignore_index=True) if len(new) else d
+    for c in (*DER, *GEN):
+        if c in out.columns:
+            out[c] = out[c].astype(np.float32)
+    return out
+
+
+def written_too(t: pd.DataFrame, g: pd.DataFrame, by: list, kinds=("P",)) -> int:
+    """The columns GEN on the rows of t, in place: what the generator says of a candidate of the sets `kinds` it wrote
+    too (g: the writings' rows with GEN; by: the columns that say which query, with key14), NaN on every other row.
+    Returns how many rows took a value. The bench and a query file both mark their rows here."""
+    g = g.drop_duplicates(by)
+    rows = np.flatnonzero(t["set"].isin(kinds).to_numpy())
+    at = np.full(len(rows), -1, np.int64)
+    if len(rows) and len(g):
+        at = pd.MultiIndex.from_frame(g[by].astype(object)).get_indexer(pd.MultiIndex.from_frame(t.iloc[rows][by].astype(object)))
+    hit = at >= 0
+    for c in GEN:
+        v = np.full(len(t), np.nan, np.float32)
+        v[rows[hit]] = g[c].to_numpy(np.float32)[at[hit]]
+        t[c] = v
+    return int(hit.sum())
+
+
 # ---- the table of the bench -------------------------------------------------------------------------
 def query_facts(data, mols: list, max_spec: int = 8) -> pd.DataFrame:
     """What the query of a panel molecule looks like: number of spectra, of peaks, whether the test's instrument family
@@ -234,7 +292,7 @@ def query_facts(data, mols: list, max_spec: int = 8) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None, sims=None, judge=None) -> pd.DataFrame:
+def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None, sims=None, judge=None, lane5=None) -> pd.DataFrame:
     from casmi26.zero.encoder import Data
 
     start = time.time()
@@ -254,7 +312,9 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     p = p[p["_known"].isna()].drop(columns="_known")
     base = ["mol", "world", "set", "key14", "smiles", "s_fp", "s_emb"]
     t = pd.concat([k.assign(set="K"), p.assign(set="P")], ignore_index=True)[base]
-    made = None
+    made, wrote, extra_keys = None, None, {}
+    if lane5 and not lane4:
+        raise ValueError("--lane5 puts the generator's writings in the set D, next to the derivatives: it needs --lane4")
     if lane4:                                                            # D = lane 4 without what K or P hold in the same world
         made = lane4_facts(lane4, panel, worlds)
         d = pd.read_parquet(Path(lane4) / "lane4_rows.parquet")
@@ -262,7 +322,23 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
         d = derived_set(d, t, ["mol", "world", "key14"]).assign(set="D")[[*base, *LANE4]]
         for name, v in derived_columns(*(d[c].to_numpy() for c in LANE4)).items():
             d[name] = v
-        t = pd.concat([t, d[[*base, *DER]]], ignore_index=True)
+        d = d[[*base, *DER]]
+        if lane5:                                                        # ... and what the generator wrote for the query, in every world
+            g = pd.read_parquet(Path(lane5) / "lane5_rows.parquet")
+            g = g[g["mol"].isin(at) & g["world"].isin(worlds)].assign(set="D")
+            for name, v in written_columns(*(g[c].to_numpy() for c in LANE5)).items():
+                g[name] = v
+            if "metric_key" in g.columns:                                # the keys lane 5 computed: a writing is no database's
+                extra_keys = dict(zip(g["smiles"], g["metric_key"]))
+            n_d = len(d)
+            d = written_into(d, g, t, ["mol", "world", "key14"])
+            in_p = written_too(t, g, ["mol", "world", "key14"])
+            note = Path(lane5) / "lane5.json"
+            wrote = {"dir": str(lane5), "molecules": int(g["mol"].nunique()), "panel": int(len(panel)), "rows": int(len(d) - n_d), "in_p": in_p,
+                     "derived_too": int(d["g_score"].notna().sum() - (len(d) - n_d)),
+                     **{k: v for k, v in (json.loads(note.read_text()) if note.exists() else {}).items() if k in ("generator", "width", "files")}}
+            del g
+        t = pd.concat([t, d], ignore_index=True)
         del d
     del rows, k, p
 
@@ -290,6 +366,8 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     t = t.merge(right.drop_duplicates().assign(y=True), on=["mol", "key14"], how="left")
     known_keys = bench.KeyCache(lanes / "keycache.parquet").keys
     mk = t["smiles"].map(known_keys)
+    if extra_keys:
+        mk = mk.where(mk.notna(), t["smiles"].map(extra_keys))
     by_metric = np.fromiter((isinstance(k, str) and k in ans[m] for m, k in zip(t["mol"], mk)), bool, len(t))
     t["y"] = t["y"].notna().to_numpy() | by_metric
     lane = t["set"].map(LANE_OF).to_numpy()
@@ -360,6 +438,11 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     if made is not None:
         made["with_fragments"] = round(float(t.loc[t["set"] == "D", "frag_pars"].notna().mean()), 4) if frag and (t["set"] == "D").any() else None
         info["lane4"] = made
+    if wrote is not None:
+        w = t[(t["set"] == "D") & t["g_score"].notna()]
+        wrote["with_fragments"] = round(float(w["frag_pars"].notna().mean()), 4) if frag and len(w) else None
+        wrote["answers"] = {str(k): int(v) for k, v in w[w["y"]].groupby("world")["mol"].nunique().items()}
+        info["lane5"] = wrote
     info.update(slipped={f"{w}{s}": int(n) for (w, s), n in slipped.items()}, scales=scales, worlds=sorted(set(t["world"])),
                 lanes=str(lanes), lib=str(lib) if lib else None, seconds=round(time.time() - start, 1))
     t.attrs["info"] = info
@@ -448,6 +531,13 @@ def lines(info: dict) -> list[str]:
                    + (f"; NOT run for the worlds {','.join(made['worlds_missing'])}, which have no derivative" if made["worlds_missing"] else "")
                    + ("; a molecule the lane did not run on counts as a miss of world D" if made["molecules"] < made["panel"] else "")
                    + ("" if made.get("with_fragments") is None else f"; {made['with_fragments']:.1%} of the derivatives have the pieces' evidence"))
+    if info.get("lane5"):
+        w = info["lane5"]
+        out.append(f"ZTABLE lane 5: the generator's writings of {w['molecules']:,} of {w['panel']:,} panel molecules are in the set D: "
+                   f"{w['rows']:,} rows K, P and the derivatives do not hold, {w['derived_too']:,} derivatives it wrote too"
+                   + ("" if w.get("in_p") is None else f", and {w['in_p']:,} candidates of P it wrote too take its columns") + "; the answer is "
+                   "among a molecule's writings in D for " + (", ".join(f"{n:,} molecules of world {k}" for k, n in w["answers"].items()) or "no molecule")
+                   + ("" if w.get("with_fragments") is None else f"; {w['with_fragments']:.1%} of the writings have the pieces' evidence"))
     out.append("ZTABLE world A: " + ", ".join(f"{r} {d['in_world_a']:,} of {d['molecules']:,}" for r, d in info["world_a"].items()))
     for r, d in info["query_mass_error_ppm"].items():
         out.append(f"ZTABLE query mass minus the structure's, ppm, {r} ({d['n']:,}): p05 {d['p05']:+.2f}, median {d['p50']:+.2f}, "
@@ -482,13 +572,15 @@ def cli(argv=None) -> None:
     ap.add_argument("--folds", required=True); ap.add_argument("--lanes", required=True); ap.add_argument("--lib", default=None)
     ap.add_argument("--cache", required=True); ap.add_argument("--out", required=True); ap.add_argument("--frag", default=None)
     ap.add_argument("--lane4", default=None, help="the folder of casmi26.zero.lane4 run on the table's worlds: adds the set D")
+    ap.add_argument("--lane5", default=None, help="the folder of casmi26.zero.lane5 rows (lane5_rows.parquet): the generator's writings "
+                                                  "join the set D (needs --lane4)")
     ap.add_argument("--sims", nargs="+", default=None, metavar="NAME",
                     help="simulators of casmi26.zero.frag --sims: s is the mean of their cosines, and the table also holds what they "
                          "say beyond it (s_max, s_min, s_w, s_gap, s_lr; s_dis with two or more)")
     ap.add_argument("--judge", default=None, metavar="NAME",
                     help="a judge of casmi26.zero.frag --judges: x is its score (without it, the score of the job's one judge)")
     a = ap.parse_args(argv)
-    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4, sims=a.sims, judge=a.judge)
+    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4, sims=a.sims, judge=a.judge, lane5=a.lane5)
     for line in lines(t.attrs["info"]):
         print(line, flush=True)
 

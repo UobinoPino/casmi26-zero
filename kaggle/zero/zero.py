@@ -58,8 +58,9 @@ WIDTH = 256                                                                 # th
 RERANK = -1.0                                                               # 0 or more: the writings are ordered by the encoder's match + this much of G's own
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
-LANE5 = LIST == "gen" or LIST.endswith("g")                                 # a list with lane 5: gen, or another list's name and a g
-BASE = None if LIST == "gen" else LIST[:-1] if LANE5 else LIST              # the list casmi26.zero.infer writes (None: none)
+INSIDE = LIST == "chain5"                                                   # lane 5 inside chain4: the writings join the set D, the rankers read them
+LANE5 = LIST == "gen" or LIST.endswith("g") or INSIDE                       # a list with lane 5: gen, chain5, or another list's name and a g
+BASE = None if LIST == "gen" else "chain4" if INSIDE else LIST[:-1] if LANE5 else LIST   # the list casmi26.zero.infer writes (None: none)
 RERUN = bool(os.getenv("KAGGLE_IS_COMPETITION_RERUN"))
 HOURS = float(os.environ.get("ZERO_HOURS", 8.0))                            # (the variable: a rehearsal of a run that is short of time)
 INPUT = Path(os.environ.get("ZERO_INPUT", "/kaggle/input"))                 # (the two variables: a rehearsal off Kaggle)
@@ -150,10 +151,23 @@ def left() -> float:
 
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}", flush=True)
 info = None
+writings, broke5 = None, 0
+if INSIDE:                                                    # the generator writes first: the set D waits for its writings
+    from casmi26.zero import lane5  # noqa: E402
+
+    try:
+        g = lane5.run(test, pack, weights, OUT, hours=min(GEN_HOURS, left()), procs=cores, device=DEV, width=WIDTH, only=True)
+        writings, broke5 = OUT.with_name(lane5.FILE), len(g["failed"])
+        print(f"ZINFER lane 5 molecules that broke: {broke5}", flush=True)
+    except Exception as err:  # noqa: BLE001
+        traceback.print_exc()
+        print(f"ZINFER FALLBACK: lane 5 failed as a whole ({type(err).__name__}: {err}): the list is {BASE} without the generator's "
+              "writings", flush=True)
 if BASE is not None:
     # with lane 5 after it, the list is made on the CPU: the very list its own kernel writes, whatever this machine has
     info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=BASE, procs=cores, errors="molecule",
-                     hours=max(left() - (GEN_HOURS if LANE5 else 0.0), 0.001), device="cpu" if LANE5 else None)
+                     hours=max(left() - (GEN_HOURS if LANE5 and not INSIDE else 0.0), 0.001), device="cpu" if LANE5 else None,
+                     **({"writings": writings} if writings is not None else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"
@@ -172,8 +186,8 @@ if BASE is not None:
     except Exception as err:  # noqa: BLE001
         print(f"ZINFER rehearsal: could not be compared ({type(err).__name__}: {err})", flush=True)
 
-broke = len(info["failed"]) if info else 0
-if LANE5:
+broke = (len(info["failed"]) if info else 0) + broke5
+if LANE5 and not INSIDE:
     from casmi26.zero import lane5  # noqa: E402
 
     if BASE is None:                                          # the writings alone: nothing stands behind them

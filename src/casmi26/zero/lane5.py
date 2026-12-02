@@ -273,6 +273,8 @@ def lines(info: dict) -> list[str]:
         out.append(f"ZINFER FALLBACK: lane 5, {info['fallback']}")
     if info.get("left"):
         out.append(f"ZINFER TIME SHORT: lane 5 did not reach {info['left']:,} of {info['with_query']:,} molecules")
+    if "only" in info:
+        out.append(f"ZINFER lane 5 for the set D: {info['only']['structures']:,} structures written, for the rankers to read")
     if "alone" in info:
         a = info["alone"]
         out.append(f"ZINFER lane 5 alone: {a['full']:,} lists with {GUESSES} structures, {a['empty']:,} empty (one carbon atom), median "
@@ -291,14 +293,17 @@ def lines(info: dict) -> list[str]:
 
 def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: float = 0.0, width: int = WIDTH, procs: int = 4,
         limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1,
-        rerank: float | None = None) -> dict:
+        rerank: float | None = None, only: bool = False) -> dict:
     """The writings of a query file and the submission made of them: alone, or inside the list `base`. `out` is the
-    submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json)."""
+    submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json). only: the
+    writings and no submission (casmi26.zero.infer takes them into its set D: run(..., writings=...))."""
     out = Path(out)
     info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank)
     names = info.pop("names")
     writings = pd.read_parquet(out.with_name(FILE))
-    if base is None:
+    if only:
+        info["only"] = {"file": str(out.with_name(FILE)), "structures": int(len(writings))}
+    elif base is None:
         info["alone"] = alone(writings, names, out, procs)
     else:
         tmp = out.with_name(out.name + ".lane5")                   # the list stays whole until the new one is checked and written
@@ -312,17 +317,140 @@ def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: flo
     return info
 
 
-def _match_all(tower, fps: np.ndarray, zs: np.ndarray, es: np.ndarray) -> np.ndarray:
-    """encoder_match for many structures at once, each with its own query's z and e (rows of zs, es)."""
+def _scores_all(tower, fps: np.ndarray, zs: np.ndarray, es: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The encoder's two scores (s_fp, s_emb: what the lanes file with a candidate) for many structures at once, each
+    with its own query's z and e (rows of zs, es)."""
     from casmi26.zero import fp as zfp
 
     emb = tower(fps)
-    out = np.zeros(len(fps), np.float32)
+    s_fp, s_emb = np.zeros(len(fps), np.float32), np.zeros(len(fps), np.float32)
     for a in range(0, len(fps), 2048):
         sl = slice(a, a + 2048)
-        f = (zfp.unpack(fps[sl]) * zs[sl].astype(np.float32)).sum(1)
-        out[sl] = tower.scale_fp * f + tower.scale_emb * (emb[sl] * es[sl].astype(np.float32)).sum(1)
-    return out
+        s_fp[sl] = (zfp.unpack(fps[sl]) * zs[sl].astype(np.float32)).sum(1)
+        s_emb[sl] = (emb[sl] * es[sl].astype(np.float32)).sum(1)
+    return s_fp, s_emb
+
+
+def _match_all(tower, fps: np.ndarray, zs: np.ndarray, es: np.ndarray) -> np.ndarray:
+    """encoder_match for many structures at once, each with its own query's z and e (rows of zs, es)."""
+    s_fp, s_emb = _scores_all(tower, fps, zs, es)
+    return (tower.scale_fp * s_fp + tower.scale_emb * s_emb).astype(np.float32)
+
+
+def _files(writings: list) -> list:
+    """The panel_gen.parquet files under the folders named (or the files themselves)."""
+    files = []
+    for w in writings:
+        w = Path(w)
+        files += (sorted(w.glob("*/panel_gen.parquet")) or sorted(w.glob("panel_gen.parquet"))) if w.is_dir() else [w]
+    if not files:
+        raise SystemExit(f"ZGEN FAILED: no panel_gen.parquet under {', '.join(map(str, writings))}")
+    return files
+
+
+def _keys14(smiles: list, procs: int = 1) -> list:
+    """The InChIKey first block of every structure (None where it has none), as lane 4 files its derivatives."""
+    from casmi26.zero import derive
+
+    if procs <= 1 or len(smiles) < 2000:
+        return [derive.key_of(x) for x in smiles]
+    import multiprocessing as mp
+
+    with mp.get_context("fork").Pool(procs) as pool:
+        return pool.map(derive.key_of, smiles, chunksize=500)
+
+
+def place_by_score(mol: np.ndarray, score: np.ndarray) -> np.ndarray:
+    """The place of every writing among its molecule's by the generator's own log-probability (1: the likeliest; the
+    order of the rows breaks a tie). The bench's rows and a query file's candidates both take it from here."""
+    f = pd.DataFrame({"mol": np.asarray(mol), "score": np.asarray(score, np.float64)})
+    return f.groupby("mol", sort=False)["score"].rank(method="first", ascending=False).to_numpy(np.float64)
+
+
+def candidates(writings: pd.DataFrame, tower, z: np.ndarray, e: np.ndarray, procs: int = 1) -> pd.DataFrame:
+    """A query file's writings (the file `write` leaves: mol, smiles, score) as candidates for the set D of
+    casmi26.zero.infer: mol, set, lane, key14, smiles, s_fp, s_emb and the columns casmi26.zero.table.GEN. The
+    encoder's scores are the ones of the tower given, with each molecule's own z and e. A writing without a
+    fingerprint or a key is left out."""
+    from casmi26.zero import fp as zfp
+    from casmi26.zero import table
+
+    cols = ["mol", "set", "lane", "key14", "smiles", "s_fp", "s_emb", *table.GEN]
+    g = writings[["mol", "smiles", "score"]].copy()
+    if not len(g):
+        return pd.DataFrame({c: [] for c in cols})
+    g["mol"] = g["mol"].astype(np.int64)
+    g = g.sort_values(["mol", "score"], ascending=[True, False], kind="stable").reset_index(drop=True)
+    g["g_place"] = place_by_score(g["mol"].to_numpy(), g["score"].to_numpy())
+    fps, ok = zfp.packed_many(g["smiles"].tolist(), procs)
+    g["key14"] = _keys14(g["smiles"].tolist(), procs)
+    keep = ok & g["key14"].notna().to_numpy()
+    g, fps = g[keep].reset_index(drop=True), fps[keep]
+    if not len(g):
+        return pd.DataFrame({c: [] for c in cols})
+    i = g["mol"].to_numpy()
+    g["s_fp"], g["s_emb"] = _scores_all(tower, fps, np.asarray(z)[i], np.asarray(e)[i])
+    for name, v in table.written_columns(g["score"].to_numpy(), g["g_place"].to_numpy()).items():
+        g[name] = v
+    return g.assign(set="D", lane=np.int8(5))[cols]
+
+
+def rows(writings: list, pred, ckpt, folds, lanes_dir, out, procs: int = 8, device: str | None = "cpu") -> dict:
+    """The panel's writings as rows for the bench's evidence table: every structure the generator wrote for a panel
+    molecule (panel_gen.parquet of the margin tests, each molecule written by weights that never saw it), in every
+    world the lanes ran, with the fold copy of the encoder's two scores, the generator's
+    log-probability and its place by it, the InChIKey first block and the metric key. casmi26.zero.frag --more reads
+    the file for the pieces' evidence, casmi26.zero.table --lane5 puts the rows in the set D."""
+    from casmi26.zero import bench, lanes
+    from casmi26.zero import fp as zfp
+
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    panel = bench.load_panel(folds)
+    at = panel.index()
+    files = _files(writings)
+    g = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    pz = np.load(pred, allow_pickle=False)
+    row = {str(m): j for j, m in enumerate(pz["mol"])}
+    zs, es = pz["z"], pz["e"]
+    g = g[g["mol"].isin(at) & g["mol"].astype(str).isin(row)].drop_duplicates(["mol", "smiles"])
+    g = g.sort_values(["mol", "score"], ascending=[True, False], kind="stable").reset_index(drop=True)
+    g["g_score"] = g["score"].astype(np.float64)
+    g["g_place"] = place_by_score(g["mol"].to_numpy(), g["score"].to_numpy())
+    fps, ok = zfp.packed_many(g["smiles"].tolist(), procs)
+    g["key14"] = _keys14(g["smiles"].tolist(), procs)
+    keep = ok & g["key14"].notna().to_numpy()
+    lost = int((~keep).sum())
+    g, fps = g[keep].reset_index(drop=True), fps[keep]
+    g["metric_key"] = bench.KeyCache().get(g["smiles"], procs)
+    j_of = g["mol"].astype(str).map(row).to_numpy(np.int64)
+    tower = lanes.Tower(ckpt, device)
+    s_fp, s_emb = np.zeros(len(g), np.float32), np.zeros(len(g), np.float32)
+    for a in range(0, len(g), 8192):                             # the queries' z and e are read a block at a time
+        sl = np.arange(a, min(a + 8192, len(g)))
+        sl = sl[np.argsort(j_of[sl], kind="stable")]
+        s_fp[sl], s_emb[sl] = _scores_all(tower, fps[sl], zs[j_of[sl]], es[j_of[sl]])
+    g["s_fp"], g["s_emb"] = s_fp, s_emb
+    # every world the lanes ran, as lane 4 does: a query whose mass window is empty in a world has its writings all the same
+    worlds = pd.DataFrame({"world": sorted(pd.read_parquet(Path(lanes_dir) / "lane_rows.parquet", columns=["world"])["world"].unique())})
+    cols = ["mol", "world", "lane", "smiles", "key14", "s_fp", "s_emb", "g_score", "g_place", "metric_key"]
+    frame = g.merge(worlds, how="cross").assign(lane=np.int8(5))[cols]
+    frame = frame.sort_values(["mol", "world", "g_place"], kind="stable").reset_index(drop=True)
+    frame.to_parquet(out / "lane5_rows.parquet", index=False)
+    hit = np.fromiter((isinstance(k, str) and k in panel.answers[at[m]] for k, m in zip(g["metric_key"], g["mol"])), bool, len(g))
+    info = {"files": [str(f) for f in files], "molecules": int(g["mol"].nunique()), "structures": int(len(g)), "rows": int(len(frame)),
+            "worlds": sorted(set(frame["world"])), "left_out": lost, "with_the_answer": int(g.loc[hit, "mol"].nunique()),
+            "per_molecule": float(g.groupby("mol").size().median()) if len(g) else 0.0, "minutes": round((time.time() - start) / 60, 1)}
+    (out / "lane5.json").write_text(json.dumps(info, indent=1) + "\n")
+    return info
+
+
+def rows_report(info: dict) -> list[str]:
+    return [f"ZGEN rows | {info['structures']:,} structures the generator wrote for {info['molecules']:,} panel molecules ({len(info['files'])} files, "
+            f"median {info['per_molecule']:.0f} a molecule; {info['left_out']:,} without a fingerprint or a key left out); the answer is among the "
+            f"writings of {info['with_the_answer']:,} molecules | {info['rows']:,} rows in the worlds {', '.join(info['worlds'])} | "
+            f"{info['minutes']} minutes"]
 
 
 def measure(writings: list, pred, ckpt, folds, out=None, procs: int = 8, top: int = GUESSES, device: str | None = "cpu") -> dict:
@@ -337,12 +465,7 @@ def measure(writings: list, pred, ckpt, folds, out=None, procs: int = 8, top: in
     start = time.time()
     panel = bench.load_panel(folds)
     at = panel.index()
-    files = []
-    for w in writings:
-        w = Path(w)
-        files += sorted(w.glob("*/panel_gen.parquet")) or sorted(w.glob("panel_gen.parquet")) if w.is_dir() else [w]
-    if not files:
-        raise SystemExit(f"ZGEN FAILED: no panel_gen.parquet under {', '.join(map(str, writings))}")
+    files = _files(writings)
     g = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     pz = np.load(pred, allow_pickle=False)
     row = {str(m): j for j, m in enumerate(pz["mol"])}
@@ -437,6 +560,20 @@ def cli(argv=None) -> None:
         for line in measure_report(measure(a.writings, a.pred, a.ckpt, a.folds, a.out, a.procs, device=a.device)):
             print(line, flush=True)
         return
+    if argv and argv[0] == "rows":
+        m = argparse.ArgumentParser(description="the panel's writings as rows for the evidence table (casmi26.zero.table --lane5)")
+        m.add_argument("--writings", nargs="+", required=True, help="folders of margin tests (panel_gen.parquet), or the files")
+        m.add_argument("--pred", required=True, help="the fold copy's predictions for the panel (panel_pred_fold.npz)")
+        m.add_argument("--ckpt", required=True, help="the fold copy of the encoder (enc_fold.pt)")
+        m.add_argument("--folds", required=True)
+        m.add_argument("--lanes", required=True, help="the bench's folder (lane_rows.parquet: the worlds of every molecule)")
+        m.add_argument("--out", required=True, help="the folder for lane5_rows.parquet and lane5.json")
+        m.add_argument("--procs", type=int, default=8)
+        m.add_argument("--device", default="cpu")
+        a = m.parse_args(argv[1:])
+        for line in rows_report(rows(a.writings, a.pred, a.ckpt, a.folds, a.lanes, a.out, a.procs, device=a.device)):
+            print(line, flush=True)
+        return
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--test", required=True)
     p.add_argument("--pack", required=True)
@@ -454,9 +591,10 @@ def cli(argv=None) -> None:
     p.add_argument("--procs", type=int, default=4)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--device", default=None)
+    p.add_argument("--only", action="store_true", help="the writings (zgen_writings.parquet next to --out) and no submission")
     a = p.parse_args(argv)
     run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device, sure=a.sure, sure_at=a.sure_at,
-        sure_take=a.sure_take, rerank=a.rerank)
+        sure_take=a.sure_take, rerank=a.rerank, only=a.only)
 
 
 if __name__ == "__main__":

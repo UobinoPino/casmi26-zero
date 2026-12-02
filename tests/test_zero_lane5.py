@@ -372,3 +372,199 @@ def test_the_writings_ordered_by_what_the_encoder_says_of_them(small, tmp_path, 
     assert v["held"] is not None and (tmp_path / "rerank.json").exists()
     text = "\n".join(lane5.measure_report(res))
     assert "ZGEN rerank | every" in text and "the generator's own order" in text and "L inf (its own order)" in text
+
+
+def test_the_writings_join_the_set_d_on_the_bench_and_on_a_query_file(bench_pack, small, tmp_path, monkeypatch, capsys):
+    """Lane 5 inside the lists: the panel's writings are rows of the set D next to the derivatives, its ranker reads
+    what the generator says of each, and a query file's writings become the same candidates with the same columns."""
+    from casmi26.zero import gate, lane4, rank, table
+    from test_zero_infer import _linked
+
+    k = bench_pack
+    w, tmp, enc, asked = k["w"], tmp_path, k["enc"], k["asked"]
+    lane4.run(w["folds"], enc / "panel_pred_fold.npz", tmp / "lane4", coconut=w["coconut"], ckpt=enc / "enc_fold.pt", worlds=("B", "C", "D"),
+              choices=("mix",), procs=2, only=asked)
+    st = pd.read_parquet(w["folds"] / "molecules.parquet", columns=["mol", "smiles"])
+    own = dict(zip(st["mol"], st["smiles"]))
+    d4 = pd.read_parquet(tmp / "lane4" / "lane4_rows.parquet")
+    rng = np.random.default_rng(3)
+    pool = st["smiles"].drop_duplicates().to_numpy()
+    lr = pd.read_parquet(k["tmp"] / "bench" / "lane_rows.parquet", columns=["mol", "world", "lane", "smiles", "key14"])
+    lr = lr[lr["world"] == "B"]                                     # PubChem's candidates where the answer is known: a query file's too
+    lr = lr[lr["lane"] == 3].merge(lr.loc[lr["lane"] == 2, ["mol", "key14"]].assign(known=True), on=["mol", "key14"], how="left")
+    lr = lr[lr["known"].isna()]                                     # ... the ones no known structure is: the set P
+    rows = []
+    for j, m in enumerate(asked):
+        if j % 5 == 4:                                              # the generator wrote nothing of this query's mass
+            continue
+        wrote = list(rng.choice(pool, size=3, replace=False))
+        if j % 2 == 0:
+            wrote.insert(1, own[m])                                 # the answer: K holds it where the world does not hide it
+        mine = d4.loc[(d4["mol"] == m) & (d4["world"] == "B"), "smiles"]
+        if len(mine) and j % 3 == 0:
+            wrote.append(mine.iloc[0])                              # a structure lane 4 derived too
+        theirs = lr.loc[lr["mol"] == m, "smiles"]
+        if len(theirs) and j % 4 == 1:
+            wrote.append(theirs.iloc[0])                            # a candidate of PubChem's window
+        wrote = list(dict.fromkeys(wrote))
+        rows += [{"mol": m, "place": i + 1, "smiles": s, "score": -0.3 - 0.7 * i} for i, s in enumerate(wrote)]
+    g = pd.DataFrame(rows)
+    (tmp / "g" / "fold0").mkdir(parents=True)
+    g.to_parquet(tmp / "g" / "fold0" / "panel_gen.parquet", index=False)
+
+    made = lane5.rows([tmp / "g"], enc / "panel_pred_fold.npz", enc / "enc_fold.pt", w["folds"], k["tmp"] / "bench", tmp / "g", procs=2)
+    r5 = pd.read_parquet(tmp / "g" / "lane5_rows.parquet")
+    assert made["molecules"] == g["mol"].nunique() and made["structures"] == len(g) and made["worlds"] == ["B", "C", "D"]
+    assert list(r5.columns) == ["mol", "world", "lane", "smiles", "key14", "s_fp", "s_emb", "g_score", "g_place", "metric_key"]
+    assert len(r5) == 3 * len(g) and (r5["lane"] == 5).all() and r5["key14"].notna().all() and made["with_the_answer"] >= len(asked) // 3
+    one = r5[(r5["mol"] == asked[0]) & (r5["world"] == "B")]
+    assert one["g_place"].tolist() == list(range(1, len(one) + 1)) and one["g_score"].is_monotonic_decreasing
+    assert any("ZGEN rows | " in x for x in lane5.rows_report(made))
+    with pytest.raises(ValueError, match="needs --lane4"):
+        table.build(w["folds"], k["tmp"] / "bench", k["tmp"] / "rank", k["cache"], lane5=tmp / "g")
+
+    t = table.build(w["folds"], k["tmp"] / "bench", k["tmp"] / "rank", k["cache"], tmp / "rank5", lane4=tmp / "lane4", lane5=tmp / "g")
+    t4 = table.build(w["folds"], k["tmp"] / "bench", k["tmp"] / "rank", k["cache"], lane4=tmp / "lane4")
+    note = t.attrs["info"]["lane5"]
+    wrote = t[(t["set"] == "D") & t["g_score"].notna()]
+    only = wrote[wrote["d_steps"].isna()]
+    made_a = wrote["world"] == "A"                                  # world A is made of world B afterwards: the note counts B, C and D
+    assert note["rows"] == (only["world"] != "A").sum() > 0 and note["molecules"] == g["mol"].nunique()
+    assert note["derived_too"] == (~made_a).sum() - (only["world"] != "A").sum() >= 1
+    assert len(t) == len(t4) + len(only) and t.loc[t["set"] == "K", table.GEN].isna().all().all()
+    marked = t[(t["set"] == "P") & t["g_score"].notna()]            # a candidate of P the generator wrote too: its columns, in its own row
+    assert note["in_p"] == (marked["world"] != "A").sum() >= 3 and marked["g_lr"].notna().all()
+    seen = marked[marked["world"] != "A"].merge(r5.drop_duplicates(["mol", "world", "key14"]), on=["mol", "world", "key14"], suffixes=("", "_r"))
+    assert len(seen) == note["in_p"] and np.allclose(seen["g_score"], seen["g_score_r"], atol=1e-6)
+    assert t[[c for c in t4.columns if c not in ("gid",)]][t["set"] != "D"].reset_index(drop=True).equals(
+        t4[[c for c in t4.columns if c not in ("gid",)]][t4["set"] != "D"].reset_index(drop=True))      # K and P: the rows they were
+    assert set(only["world"]) <= {"A", "B", "C", "D"} and (only["lane"] == 4).all() and not only["y"][only["world"].isin(["A", "B", "C"])].any()
+    assert only.loc[only["world"] == "D", "y"].sum() >= 3           # where no database holds the answer, a writing is it
+    held = t[t["set"] != "D"].merge(only[["mol", "world", "key14"]], on=["mol", "world", "key14"])
+    assert not len(held)                                            # no writing K or P hold in the same world
+    both = only.merge(r5.drop_duplicates(["mol", "world", "key14"]), on=["mol", "world", "key14"], suffixes=("", "_r"))
+    assert len(both) == (only["world"] != "A").sum() and np.allclose(both["g_lr"], np.log(both["g_place"]), atol=1e-6)
+    assert np.allclose(both["g_score"], both["g_score_r"], atol=1e-6)
+    feats = table.features("D", t.columns)
+    assert feats[-2:] == table.GEN and "g_score" not in table.features("K", t.columns) and "g_score" not in table.features("D", t4.columns)
+    assert table.features("P", t.columns)[-2:] == table.GEN and table.features("P", t.columns, without=("gen",)) == table.features("P", t4.columns)
+    assert any(x.startswith("ZTABLE lane 5: ") for x in table.lines(t.attrs["info"]))
+
+    res = rank.run(tmp / "rank5", w["folds"], k["tmp"] / "bench", tmp / "rank5", procs=2, rounds=30)
+    saved = json.loads((tmp / "rank5" / "rank.json").read_text())
+    assert set(table.GEN) <= set(saved["features"]["D"]) and not set(table.GEN) & set(saved["features"]["K"])
+    assert set(table.GEN) <= set(saved["features"]["P"]) and "ranker without gen" in res["variants"]      # what P's columns are worth
+    assert "P_no_gen" in res["rounds"] and "K_no_gen" not in res["rounds"]                                # K does not read them: not fit again
+    pack5 = tmp / "pack5"
+    pack5.mkdir()
+    for p in k["pack"].iterdir():
+        if not p.name.startswith("rank"):
+            (pack5 / p.name).symlink_to(p)
+    for name in ("rank.json", "rank_K.txt", "rank_P.txt", "rank_D.txt"):
+        if (tmp / "rank5" / name).exists():
+            shutil.copy(tmp / "rank5" / name, pack5 / name)
+
+    # ---- the same writings on a query file of the same molecules
+    names = [str(m) for m in infer.Store(k["test"]).molecules]
+    at = {m: i for i, m in enumerate(names)}
+    q = g.assign(molecule_id=g["mol"].astype(str), mol=g["mol"].astype(str).map(at), enc=np.nan)[["molecule_id", "mol", "place", "smiles", "score", "enc"]]
+    q.to_parquet(tmp / "zgen_writings.parquet", index=False)
+    out = tmp / "derived" / "submission.csv"
+    capsys.readouterr()
+    info = infer.run(k["test"], pack5, out, pubchem=w["pubchem"], which="derived", procs=2, errors="raise", device="cpu", writings=tmp / "zgen_writings.parquet")
+    said = capsys.readouterr().out
+    got = pd.read_parquet(out.with_name("zinfer_candidates.parquet"))
+    mine = got[got["lane"] == 5]
+    ref = only[(only["world"] == "B") & only["mol"].isin(asked)]
+    both = ref.merge(mine.assign(mol=mine["molecule_id"]), on=["mol", "key14"], how="outer", suffixes=("", "_q"), indicator=True)
+    assert len(ref) > 20 and (both["_merge"] == "both").mean() > 0.95, both["_merge"].value_counts()      # up to lane 4's near ties
+    same = both[both["_merge"] == "both"]
+    assert np.allclose(same["g_score"], same["g_score_q"], atol=1e-6) and np.allclose(same["g_lr"], same["g_lr_q"], atol=1e-6)
+    for c in ("fp", "emb", "logit"):                                # half precision of z and e: near, not equal
+        assert (np.abs(same[c] - same[f"{c}_q"]) < 0.05 + 0.01 * np.abs(same[c])).mean() > 0.9, c
+    assert (mine["set"] == "D").all() and mine[table.DER].isna().all().all() and got.loc[got["set"] == "K", table.GEN].isna().all().all()
+    l5 = info["lane5"]
+    assert l5["in_p"] == ((got["set"] == "P") & got["g_score"].notna()).sum() >= 1
+    assert l5["written"] == len(g) and l5["molecules"] == g["mol"].nunique() and l5["in_the_set"] == len(mine) and l5["derived_too"] >= 1
+    assert l5["lists_with_a_writing"] >= 1 and info["fallbacks"] == [] and info["failed"] == []
+    assert sum(x.startswith("ZINFER lane 5 in the set D: ") for x in said.splitlines()) == 1 and "this run has no writings" not in said
+    sub = pd.read_csv(out)
+    for text in sub["smiles"]:
+        keys = [metric_key(x) for x in text.split(";")]
+        assert len(keys) <= 25 and None not in keys and len(set(keys)) == len(keys)
+
+    capsys.readouterr()                                             # without the writings the ranker's columns are empty, and the log says so
+    bare = infer.run(k["test"], pack5, tmp / "bare" / "submission.csv", pubchem=w["pubchem"], which="derived", procs=2, errors="raise", device="cpu")
+    said = capsys.readouterr().out
+    assert bare["lane5"] == {"missing": True} and "this run has no writings" in said and "ZINFER lane 5 in the set D" not in said
+    alone = pd.read_parquet(tmp / "bare" / "zinfer_candidates.parquet")
+    assert (alone["lane"] != 5).all() and alone[table.GEN].isna().all().all()
+    kept = got[got["lane"] != 5].set_index(["molecule_id", "set", "key14"]).index
+    assert kept.sort_values().equals(alone.set_index(["molecule_id", "set", "key14"]).index.sort_values())   # the other candidates: all there
+
+    # ---- the kernel's list chain5: the generator writes first, then the chain of the gate with the writings in D
+    gate.run(tmp / "rank5", w["folds"], k["tmp"] / "bench", tmp / "gate5", procs=2, rounds=20)
+    pack5g = _linked(pack5, tmp / "pack5g")
+    gate.pack(tmp / "gate5", pack5g, "columns", 1.0)
+    inp = tmp / "input"
+    pack = inp / "casmi26-zero" / "versions" / "3"
+    shutil.copytree(pack5g, pack)
+    (pack / "pack.json").write_text(json.dumps({"made": "today", "files": {f.name: {"bytes": f.stat().st_size} for f in pack.iterdir() if f.is_file()}}))
+    gd = inp / "casmi26-zero-gen"
+    gd.mkdir()
+    shutil.copy(small["gen"], gd / "gen.pt")
+    (gd / "gen.json").write_text(json.dumps({"bytes": (gd / "gen.pt").stat().st_size, "md5": "x", "made": "today", "what": "tiny"}))
+    (inp / "casmi26-code").mkdir()
+    (inp / "casmi26-code" / "casmi26-0-py3-none-any.whl").write_bytes(b"")
+    (inp / "casmi26-zero-db").mkdir()
+    shutil.copy(w["pubchem"], inp / "casmi26-zero-db" / "pubchem_smiles.parquet")
+    data = tmp / "data"
+    data.mkdir()
+    shutil.copy(k["test"], data / "test.parquet")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0")
+    monkeypatch.setenv("ZERO_INPUT", str(inp))
+    monkeypatch.setenv("CASMI_DATA_DIR", str(data))
+    monkeypatch.setenv("KAGGLE_IS_COMPETITION_RERUN", "1")          # no GPU here: the scoring run goes on with what it has
+    source = (Path(__file__).parents[1] / "kaggle" / "zero" / "zero.py").read_text()
+    by_mass = {round(float(m), 6): s["smiles"].tolist() for m, s in q.groupby(q["mol"].map(lambda i: i))}
+
+    def kernel(out):
+        script = tmp / f"zero_{out}.py"
+        script.write_text(source.replace('LIST = "main"\n', 'LIST = "chain5"\n'))
+        monkeypatch.setenv("ZERO_OUT", str(tmp / out))
+        capsys.readouterr()
+        runpy.run_path(str(script), run_name="__main__")
+        return capsys.readouterr().out
+
+    calls = {"n": 0}
+    order = [i for i in range(len(names))]
+
+    def fake(model, vocab, kind, cond, mass, line, dev, width=256, *a, **kw):
+        i = order[calls["n"] % len(order)]                          # the queries are asked in the file's order
+        calls["n"] += 1
+        mine = q[q["mol"] == i]
+        return (pd.DataFrame({"smiles": mine["smiles"].tolist(), "score": mine["score"].tolist()}),
+                {"writings": width, "valid": 1.0, "right_mass": 1.0, "structures": len(mine)})
+
+    monkeypatch.setattr(gen, "generate", fake)
+    text = kernel("chain5")
+    for want in ("ZINFER list chain5 | Kaggle's scoring run: yes", "ZINFER lane 5: ", "ZINFER FALLBACK: lane 5, no GPU", "ZINFER lane 5 for the set D: ",
+                 "ZINFER lane 5 molecules that broke: 0", "ZINFER lane 5 in the set D: ", "ZINFER list chain4: ", "the list chain4 follows it at strength 1",
+                 "ZINFER SUBMISSION written: chain5/submission.csv", f"ZINFER DONE list chain5: {len(names)} molecules, 0 broke a step"):
+        assert want in text, want
+    assert "this run has no writings" not in text and calls["n"] == len(names)
+    ours = pd.read_parquet(tmp / "chain5" / "zinfer_candidates.parquet")
+    assert (ours["lane"] == 5).sum() == len(mine)                   # the writings of the file made by hand, written by the kernel's own writer
+    direct = infer.run(k["test"], pack5g, tmp / "c4" / "submission.csv", pubchem=w["pubchem"], which="chain4", procs=2, errors="raise", device="cpu",
+                       writings=tmp / "zgen_writings.parquet")
+    assert direct["lane5"]["in_the_set"] == len(mine) and (tmp / "c4" / "submission.csv").read_text() == (tmp / "chain5" / "submission.csv").read_text()
+
+    def broken(*a, **kw):
+        raise OSError("the weights cannot be read")
+
+    monkeypatch.setattr(gen, "load", broken)                        # lane 5 breaks as a whole: chain4 without the writings, and the log says so
+    text = kernel("lost")
+    assert "ZINFER FALLBACK: lane 5 failed as a whole (OSError: the weights cannot be read): the list is chain4 without" in text
+    assert "this run has no writings" in text and f"ZINFER DONE list chain5: {len(names)} molecules" in text
+    assert (pd.read_parquet(tmp / "lost" / "zinfer_candidates.parquet")["lane"] != 5).all()

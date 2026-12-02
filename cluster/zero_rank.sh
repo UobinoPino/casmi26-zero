@@ -15,6 +15,10 @@
 # its derivatives get the pieces' evidence too and stand in the table as a third set, D, with a ranker of its own
 # (rank_D.txt); the lists without them are measured as before and the log says what they change (ZRANK lane 4).
 # ZRANK_LANE4=0 leaves them out.
+# ZRANK_LANE5=NAME puts the writings of the generator zero/gen-NAME in the set D as well, next to the derivatives (lane 5
+# inside the lists): its lane5/lane5_rows.parquet, which python -m casmi26.zero.lane5 rows makes of the panel's
+# out-of-fold writings. The writings get the pieces' evidence like every candidate, the ranker of D reads what the
+# generator says of each, and the table's line says how many there are (ZTABLE lane 5). It needs lane 4.
 # The library reads the training spectra from a cache of its own on the node's scratch, built once per split (a few
 # minutes, no database needed). It never touches the encoder's cache, which a training job may be reading.
 # From the login node (every option after --submit goes to submit.sh):
@@ -57,7 +61,11 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: Phase 1 is queued there"; }
-  for v in ZENC_RUN ZRANK_ARGS ZRANK_FRAG ZRANK_JUDGE ZRANK_SIM ZRANK_LANE4 ZRANK_SIMS ZRANK_VARIANTS ZRANK_TAG ZRANK_JUDGES; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZRANK_ARGS ZRANK_FRAG ZRANK_JUDGE ZRANK_SIM ZRANK_LANE4 ZRANK_LANE5 ZRANK_SIMS ZRANK_VARIANTS ZRANK_TAG ZRANK_JUDGES; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  if [ -n "${ZRANK_LANE5:-}" ]; then   # writings that are not there stop here, not in the queue
+    f="$CASMI_RESULTS/zero/gen-$ZRANK_LANE5/lane5/lane5_rows.parquet"
+    [ -s "$f" ] || { echo "ZRANK FAILED: ZRANK_LANE5 names the generator $ZRANK_LANE5 and there is no $f (python -m casmi26.zero.lane5 rows)"; exit 2; }
+  fi
   for n in ${ZRANK_JUDGES:-}; do   # a judge that is not there stops here, not in the queue
     f="$CASMI_RESULTS/zero/judge-$n/judge_fold.pt"; [ "$n" = base ] && f="$CASMI_RESULTS/zero/judge/judge_fold.pt"
     [ -s "$f" ] || { echo "ZRANK FAILED: ZRANK_JUDGES names the judge $n and there is no fold copy in $f"; exit 2; }
@@ -125,6 +133,14 @@ lane4=(); more=()
 if [ "${ZRANK_LANE4:-1}" != 1 ]; then echo "ZRANK_LANE4=0: the derivatives are left out"
 elif [ -s "$L/lane4_rows.parquet" ]; then lane4=(--lane4 "$L"); more=(--more "$L/lane4_rows.parquet"); echo "lane 4: the derivatives of $L are the third set of the table"
 else echo "no lane 4 for the table in $L (${run:+ZENC_RUN=$run }ZLANE4_TABLE=1 bash cluster/zero_lane4.sh --submit): the known structures and PubChem only"; fi
+lane5=()
+if [ -n "${ZRANK_LANE5:-}" ]; then
+  G5="$CASMI_RESULTS/zero/gen-$ZRANK_LANE5/lane5"
+  [ -s "$G5/lane5_rows.parquet" ] || { echo "ZRANK FAILED: ZRANK_LANE5 names the generator $ZRANK_LANE5 and there is no lane5_rows.parquet in $G5 (python -m casmi26.zero.lane5 rows)"; exit 2; }
+  [ "${#lane4[@]}" -gt 0 ] || { echo "ZRANK FAILED: ZRANK_LANE5 puts the writings in the set D, next to the derivatives: it needs lane 4"; exit 2; }
+  lane5=(--lane5 "$G5"); more+=(--more "$G5/lane5_rows.parquet")
+  echo "lane 5: the writings of the generator $ZRANK_LANE5 ($G5) join the set D"
+fi
 
 echo "== 1 the training spectra"
 "$ZPY" -m casmi26.zero.encdata --data "$comp" --folds "$F" --out "$C" --procs "$P" || { echo "ZRANK FAILED: the spectra cache"; exit 1; }
@@ -173,7 +189,7 @@ if [ "${#sims[@]}" -gt 0 ]; then
     echo "== 4 the evidence table with the simulators: ${vs//+/ + }${vj:+, the judge $vj}"
     # shellcheck disable=SC2086
     "$ZPY" -m casmi26.zero.table --folds "$F" --lanes "$B" --lib "$R" --cache "$C" --out "$V" "${frag[@]}" --sims ${vs//+/ } ${vj:+--judge "$vj"} \
-      ${lane4[@]+"${lane4[@]}"} || { echo "ZRANK FAILED: the evidence table of the choice $v"; bad=1; continue; }
+      ${lane4[@]+"${lane4[@]}"} ${lane5[@]+"${lane5[@]}"} || { echo "ZRANK FAILED: the evidence table of the choice $v"; bad=1; continue; }
     echo "== 5 the rankers and the gate with the simulators: ${vs//+/ + }${vj:+, the judge $vj}"
     [ "${#lane4[@]}" -gt 0 ] || rm -f "$V/rank_D.txt" "$V/lists_rank4.parquet"   # an earlier run's, when this one has no derivatives
     rm -f "$V/rank.json"                                                          # an earlier run's must not stand for this one
@@ -189,7 +205,7 @@ if [ "${#sims[@]}" -gt 0 ]; then
   exit 0
 fi
 echo "== 4 the evidence table"
-"$ZPY" -m casmi26.zero.table --folds "$F" --lanes "$B" --lib "$R" --cache "$C" --out "$R" ${frag[@]+"${frag[@]}"} ${lane4[@]+"${lane4[@]}"} \
+"$ZPY" -m casmi26.zero.table --folds "$F" --lanes "$B" --lib "$R" --cache "$C" --out "$R" ${frag[@]+"${frag[@]}"} ${lane4[@]+"${lane4[@]}"} ${lane5[@]+"${lane5[@]}"} \
   || { echo "ZRANK FAILED: the evidence table"; exit 1; }
 echo "== 5 the rankers and the gate"
 # shellcheck disable=SC2086
