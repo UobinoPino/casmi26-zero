@@ -17,6 +17,12 @@ at random, and `near`, the structures of its PubChem window most like it).
   by m/z       where in the spectrum the pieces explain, and where a decoy explains as much
   by adduct    the same shares by the adduct of the spectrum, and by its instrument
   the cap      how many pieces a structure has, and what the first 256 or 384 explain of what all explain
+  what is left the intensity that no piece of today's kind explains (two or three cleavages, with or without one loss:
+               the most the simulator's cut reaches), shared out in this order: an isotope peak of an explained peak
+               (13C, or two mass units up), two losses in a row, one loss of a longer list (MORE), more hydrogens
+               moved, any other subformula of the structure (a fragment no cut of ours makes), nothing at all. Next
+               to the answer and its decoys, what chance gives: the answer's own peaks all moved by SHIFTED Da (half
+               a CH2: the peaks keep the mass defect of an organic ion, and no fragment is there for a reason)
 
     python -m casmi26.zero.smeasure --cache CACHE --folds SPLIT --out OUT [--neg MINE] [--procs 28] [--limit N]
 Writes OUT/smeasure.json; the log ends with the lines to read (ZSM). Nothing is trained and nothing is changed.
@@ -33,6 +39,7 @@ import numpy as np
 import pandas as pd
 
 from casmi26 import fragtree
+from casmi26.chem import formula_mass
 from casmi26.zero import frag
 from casmi26.zero.encdata import ADDUCTS, INSTRUMENTS
 
@@ -47,6 +54,15 @@ WHO = ("answer", "iso", "near")
 STEPS = ("today", "hydrogens", "loss", "third")
 PER_KIND = 2                                # decoys of each kind looked at, per molecule
 GROUP_MIN = 30                              # spectra a group (an adduct, an instrument) needs to get a line
+ISO1 = 1.0033548                            # a 13C in the place of a 12C
+ISO2 = (1.9957959, 1.9970499, 1.9979535, 2.0067097)   # 34S, 37Cl, 81Br, two 13C
+# losses the simulator does not have, one for each set of heavy atoms (the hydrogens moved make CH3 and CH4 one loss, HCN and CH5N another)
+MORE = {f: formula_mass(f) for f in ("CH4", "C2H4", "C3H6", "C4H8", "CH3N", "C2H3N", "CHNO", "C2H4O2", "C3H6O", "HF", "HCl", "HBr", "SO2",
+                                     "SO3", "HPO3", "H3PO4")}
+TWO = {f"{a}+{b}": LOSSES[a] + LOSSES[b] for i, a in enumerate(LOSSES) for b in list(LOSSES)[i:]}
+LEFT = ("iso", "two", "more", "wide", "formula", "none", "big")
+SHIFTED = 7.00783                           # half a CH2: a spectrum moved by this is explained by chance alone
+FORMULA_MAX = 4_000_000                     # subformulae of a structure enumerated; beyond, its rest is counted as `big`
 _STATE: dict = {}
 
 
@@ -87,14 +103,77 @@ def reach(fr, mz: np.ndarray, adduct: int) -> np.ndarray:
     return out
 
 
+def subformulae(whole: np.ndarray) -> np.ndarray | None:
+    """The sorted masses of the subformulae of a composition (fragtree.ELEMENTS) that a fragment could have: every
+    count of every element up to the molecule's, with no more hydrogens than 2 C + N + P + 3. None when there are
+    more than FORMULA_MAX of them."""
+    whole = np.asarray(whole).round().astype(np.int64)
+    h = fragtree.EL_INDEX["H"]
+    if int(np.prod(whole + 1)) > FORMULA_MAX:
+        return None
+    mass, rule = np.zeros(1), np.full(1, 3.0)
+    for e, n in enumerate(whole):
+        if e == h or n <= 0:
+            continue
+        k = np.arange(n + 1)
+        mass = (mass[:, None] + k[None, :] * fragtree.EL_MASS[e]).ravel()
+        rule = (rule[:, None] + k[None, :] * {"C": 2.0, "N": 1.0, "P": 1.0}.get(fragtree.ELEMENTS[e], 0.0)).ravel()
+    k = np.arange(int(whole[h]) + 1)
+    full = mass[:, None] + k[None, :] * fragtree.H
+    out = full[(k[None, :] <= rule[:, None]) & (full >= fragtree.MIN_FRAGMENT_MASS)]
+    return np.sort(out)
+
+
+def left_over(fr, mz: np.ndarray, w: np.ndarray, adduct: int, hit: np.ndarray, memo: dict | None = None) -> dict:
+    """What the peaks no piece of today's kind explains are made of. hit [STEPS, peaks] as one_spectrum has it; w the
+    peaks' shares of the intensity. `have`: the share today's pieces, one loss and a third cleavage explain together;
+    left_*: the rest shared out in the order of LEFT (each peak counted once, by the first that explains it);
+    more:LOSS and two:LOSS+LOSS: the rows `more` and `two` by the loss whose ion is nearest. memo: kept between the
+    spectra of one structure."""
+    memo = {} if memo is None else memo
+    offsets = fragtree.ion_offsets(frag.polarity_of(adduct), ADDUCTS[int(adduct)])
+    key = tuple(np.round(offsets, 6))
+    if key not in memo:
+        sub = subformulae(fr.whole) if len(fr) else None
+        memo[key] = (ions_of(fr.mass[fr.depth <= frag.DEPTH], frag.SHIFTS, offsets),
+                     None if sub is None else np.sort((sub[:, None] + offsets[None, :]).ravel()))
+    base, sub = memo[key]
+    have = hit[0] | hit[2] | hit[3]
+    rest = ~have
+    out = {"have": float(w[have].sum()), **{f"left_{k}": 0.0 for k in LEFT},
+           **{f"more:{k}": 0.0 for k in MORE}, **{f"two:{k}": 0.0 for k in TWO}}
+    if not rest.any():
+        return out
+    heavy = mz >= fragtree.MIN_FRAGMENT_MASS                # a piece that lost something is still a piece
+    seen = np.sort(mz[have])
+    iso = nearest(np.sort(np.concatenate([seen + d for d in (ISO1, *ISO2)])), mz) <= frag.TOL_DA if len(seen) else np.zeros(len(mz), bool)
+    d_two = np.stack([nearest(base, mz + m) for m in TWO.values()])
+    d_more = np.stack([nearest(base, mz + m) for m in MORE.values()])
+    steps = {"iso": iso, "two": heavy & (d_two.min(0) <= frag.TOL_DA), "more": heavy & (d_more.min(0) <= frag.TOL_DA), "wide": hit[1]}
+    for name, mask in steps.items():
+        take = rest & mask
+        out[f"left_{name}"] = float(w[take].sum())
+        for table, d, tag in ((TWO, d_two, "two"), (MORE, d_more, "more")):
+            if name == tag and take.any():
+                for j, share in zip(d[:, take].argmin(0), w[take]):
+                    out[f"{tag}:{list(table)[int(j)]}"] += float(share)
+        rest = rest & ~mask
+    if sub is None:
+        out["left_big"] = float(w[rest].sum())
+        return out
+    on = nearest(sub, mz) <= frag.TOL_DA
+    out["left_formula"], out["left_none"] = float(w[rest & on].sum()), float(w[rest & ~on].sum())
+    return out
+
+
 def tolerance(mz: np.ndarray) -> np.ndarray:
     """The tolerance that follows the mass: PPM of the m/z, never more than frag.TOL_DA."""
     return np.minimum(frag.TOL_DA, mz * PPM * 1e-6)
 
 
-def one_spectrum(fr, mz, it, adduct, prec) -> dict | None:
-    """The shares of one spectrum's intensity (below the precursor) that each way of cutting explains; None for a
-    spectrum with no such peak."""
+def one_spectrum(fr, mz, it, adduct, prec, memo: dict | None = None) -> dict | None:
+    """The shares of one spectrum's intensity (below the precursor) that each way of cutting explains, and what the
+    rest is made of (left_over); None for a spectrum with no such peak. memo: left_over's, for one structure."""
     mz, it = np.asarray(mz, np.float64), np.maximum(np.asarray(it, np.float64), 0.0)
     keep = (mz < prec - frag.BELOW) if np.isfinite(prec) else np.ones(len(mz), bool)
     mz, it = mz[keep], it[keep]
@@ -112,6 +191,7 @@ def one_spectrum(fr, mz, it, adduct, prec) -> dict | None:
     out["bin_w"] = np.bincount(b, w, len(BINS) - 1)
     out["bin_hit"] = np.bincount(b, w * first, len(BINS) - 1)
     out["bin_tight"] = np.bincount(b, w * tight[0], len(BINS) - 1)
+    out.update(left_over(fr, mz, w, adduct, hit, memo))
     return out
 
 
@@ -167,8 +247,9 @@ def _one(job) -> dict | None:
                     fr = fragtree.EMPTY
                 if not len(fr):
                     continue
+                memo: dict = {}
                 for (mz, it, adduct, prec), ins in zip(spectra, inst):
-                    got = one_spectrum(fr, mz, it, adduct, prec)
+                    got = one_spectrum(fr, mz, it, adduct, prec, memo)
                     if got is None:
                         continue
                     for k, v in got.items():
@@ -179,6 +260,16 @@ def _one(job) -> dict | None:
                         g[0] += 1; g[1] += got["today"]; g[2] += got["all"]
             if n:
                 out["who"][who] = {"n": n, **acc}
+            if who == "answer" and n:                               # what chance gives: the answer against its own spectra, moved
+                fr, memo, acc, n = fragtree.fragments(truth, frag.DEPTH + 1), {}, {}, 0
+                for mz, it, adduct, prec in spectra:
+                    got = one_spectrum(fr, np.asarray(mz, np.float64) + SHIFTED, it, adduct, prec + SHIFTED, memo)
+                    if got is not None:
+                        for k, v in got.items():
+                            acc[k] = acc.get(k, 0.0) + v
+                        n += 1
+                if n:
+                    out["who"]["moved"] = {"n": n, **acc}
         if "answer" not in out["who"]:
             return None
         out["cap"] = capped(truth, spectra)
@@ -225,7 +316,7 @@ def run(cache, folds, out, neg=None, procs: int = 1, limit: int = 0, seed: int =
     broken = [g for g in got if g and "error" in g]
     info = summarise([g for g in got if g and "error" not in g])
     info.update(molecules_asked=len(jobs), broken=len(broken), broken_first=[f"{g['mol']}: {g['error']}" for g in broken[:3]],
-                losses=list(LOSSES), ppm=PPM, seconds=round(time.time() - start, 1))
+                losses=list(LOSSES), more=list(MORE), ppm=PPM, seconds=round(time.time() - start, 1))
     (out / "smeasure.json").write_text(json.dumps(info, indent=1) + "\n")
     for line in lines(info):
         print(line, flush=True)
@@ -240,12 +331,16 @@ def summarise(got: list) -> dict:
         if not mine:
             continue
         cell = {"molecules": len(mine), "who": {}}
-        for who in WHO:
+        for who in (*WHO, "moved"):
             parts = [g["who"][who] for g in mine if who in g["who"]]
             n = sum(p["n"] for p in parts)
             if not n:
                 continue
-            d = {k: round(sum(p[k] for p in parts) / n, 4) for k in ("today", "hydrogens", "loss", "third", "all", "ppm", "ppm_all")}
+            d = {k: round(sum(p[k] for p in parts) / n, 4) for k in ("today", "hydrogens", "loss", "third", "all", "ppm", "ppm_all", "have",
+                                                                     *(f"left_{x}" for x in LEFT))}
+            for tag, table in (("more", MORE), ("two", TWO)):
+                by = {x: round(sum(p[f"{tag}:{x}"] for p in parts) / n, 4) for x in table}
+                d[f"{tag}_by"] = dict(sorted(((x, v) for x, v in by.items() if v > 0), key=lambda kv: -kv[1]))
             w = np.sum([p["bin_w"] for p in parts], 0)
             d["bins"] = {"share": [round(float(x), 4) for x in w / max(w.sum(), 1e-12)],
                          "explained": [round(float(x), 4) for x in np.sum([p["bin_hit"] for p in parts], 0) / np.maximum(w, 1e-12)],
@@ -295,6 +390,34 @@ def lines(info: dict) -> list[str]:
             fmt = (lambda v: "  -  " if v is None else f"{v:+.3f}") if add else (lambda v: "  -  " if v is None else f"{v:.3f}")
             cells.append(f"{role} {fmt(a)} | {fmt(i)} | {fmt(n)}" + ("" if a is None or i is None else f" ({a - i:+.3f})"))
         out.append(f"ZSM {names[key]:44} | " + " | ".join(cells))
+    left = {"have": "explained by today's kind of pieces", "left_iso": "+ an isotope peak of an explained peak",
+            "left_two": "+ two losses in a row", "left_more": "+ one loss of the longer list", "left_wide": f"+ hydrogens {WIDE[0]}..+{WIDE[-1]}",
+            "left_formula": "+ another subformula of the structure", "left_none": "left with no explanation",
+            "left_big": "left, the structure too large to ask"}
+    chance = [f"{role} today {m['today']:.3f}, all three {m['all']:.3f}" for role in roles if (m := info["roles"][role]["who"].get("moved"))]
+    if chance:
+        out.append(f"ZSM chance: the answer against its own peaks all moved by {SHIFTED:g} Da (half a CH2, where no fragment is for a reason): "
+                   + " | ".join(chance))
+    out.append("ZSM what is left: the intensity no piece of today's kind explains (two or three cleavages, with or without one loss, the most "
+               "the simulator's cut reaches), shared out in this order, each peak counted once; as answer | isomer decoys | near decoys | the "
+               "answer with its peaks moved (chance), and in brackets answer minus chance. A row worth adding to the simulator gives the "
+               "answer more than chance and more than the decoys")
+    for key, name in left.items():
+        cells = []
+        for role in roles:
+            who = info["roles"][role]["who"]
+            a, i, n, m = (who.get(x, {}).get(key) for x in (*WHO, "moved"))
+            fmt = (lambda v: "  -  " if v is None else f"{v:.3f}") if key == "have" else (lambda v: "  -  " if v is None else f"{v:+.3f}")
+            cells.append(f"{role} {fmt(a)} | {fmt(i)} | {fmt(n)} | {fmt(m)}" + ("" if a is None or m is None else f" ({a - m:+.3f})"))
+        if key != "left_big" or any(info["roles"][r]["who"].get("answer", {}).get(key) for r in roles):
+            out.append(f"ZSM   {name:42} | " + " | ".join(cells))
+    for role in [r for r in ("gold", "every") if r in roles]:
+        who = info["roles"][role]["who"]
+        for tag, title in (("two", "two losses in a row"), ("more", "one loss of the longer list")):
+            a, i = who.get("answer", {}).get(f"{tag}_by", {}), who.get("moved", {}).get(f"{tag}_by", {})
+            if a:
+                out.append(f"ZSM   {title}, {role}, by the loss, answer (chance): "
+                           + ", ".join(f"{x} {v:+.3f} ({i.get(x, 0.0):+.3f})" for x, v in list(a.items())[:12]))
     edges = [f"under {BINS[1]:g}", *(f"{BINS[k]:g}-{BINS[k + 1]:g}" for k in range(1, len(BINS) - 2)), f"over {BINS[-2]:g}"]
     for role in [r for r in ("gold", "every") if r in roles]:
         who = info["roles"][role]["who"]
