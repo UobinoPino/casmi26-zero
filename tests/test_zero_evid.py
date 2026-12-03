@@ -1,0 +1,128 @@
+"""The evidence weighed in before the lists are cut (casmi26.zero.evid) and the documentation's table (casmi26.zero.docs)."""
+import gzip
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from casmi26.zero import docs, evid
+
+
+def test_the_mass_error_as_evidence():
+    ll = evid.loglike([-1.8, -0.5, -3.1, 8.0, np.nan], -1.8, 1.3)
+    assert ll[0] == pytest.approx(0.0, abs=1e-12)                     # at the instrument's centre: nothing is taken
+    assert ll[1] == pytest.approx(ll[2]) and ll[3] < ll[1] < 0        # as far above as below; farther costs more
+    assert ll[3] == pytest.approx(np.log(evid.EPS), abs=1e-3)         # ... but never more than the share of wild errors
+    assert np.isnan(ll[4])
+    assert evid.loglike([1e6, -1e6], 0.0, 1.0).tolist() == pytest.approx([np.log(evid.EPS)] * 2)
+
+    e = evid.evidence(np.array([0, 0, 0, 1, 1]), [-1.8, 8.0, np.nan, np.nan, np.nan], -1.8, 1.3)
+    assert e[2] == pytest.approx((e[0] + e[1]) / 2)                   # no mass: neither preferred nor put last
+    assert (e[3:] == 0).all()                                         # a molecule whose candidates have no mass: nothing is said
+
+    prob, mol = np.array([0.5, 0.3, 0.1, 0.2, 0.1]), np.array([0, 0, 0, 1, 1])
+    new = evid.weigh(prob, mol, e, 1.0)
+    assert new[:3].sum() == pytest.approx(0.9) and new[3:].tolist() == pytest.approx([0.2, 0.1])   # a molecule's chances keep their sum
+    assert new[0] / new[1] == pytest.approx(prob[0] / prob[1] * np.exp(e[0] - e[1]))
+    assert new[0] > prob[0] and new[1] < prob[1]
+    half = evid.weigh(prob, mol, e, 0.5)
+    assert prob[0] < half[0] < new[0]
+    assert evid.weigh(prob, mol, e, 0.0).tolist() == pytest.approx(prob.tolist())
+    assert evid.weigh(np.array([0.0, 0.0]), np.array([0, 0]), np.array([-1.0, 0.0]), 1.0).tolist() == [0.0, 0.0]
+
+
+def test_the_instrument_is_read_from_the_file():
+    rng = np.random.default_rng(0)
+    rows = []
+    for m in range(40):                                               # 30 molecules with a strong library match, 10 without
+        firm = m < 30
+        rows.append((m, "K", 0.95 if firm else 0.3, rng.normal(-2.2, 0.9)))
+        rows += [(m, "K", 0.2, rng.uniform(-10, 10)) for _ in range(5)]
+        rows += [(m, "P", np.nan, rng.uniform(-10, 10)) for _ in range(5)]
+    t = pd.DataFrame(rows, columns=["mol", "set", "lib_best", "mass_ppm"])
+    m = evid.fit(t)
+    assert m["from"] == "the file" and m["molecules"] == 30
+    assert abs(m["mu"] + 2.2) < 0.5 and evid.SIGMA_RANGE[0] <= m["sigma"] <= 1.5
+    few = evid.fit(t[t["mol"] < 10])
+    assert few["from"] == "the constants" and (few["mu"], few["sigma"]) == (evid.MU, evid.SIGMA) and few["molecules"] == 10
+    far = evid.fit(t.assign(mass_ppm=t["mass_ppm"] - 6.0))            # a file off calibration: read, but held to the range
+    assert far["from"] == "the file" and far["mu"] == evid.MU_RANGE[0] and far["read"]["mu"] < -7
+    one = evid.fit(t.assign(mass_ppm=-2.0))
+    assert one["sigma"] == evid.SIGMA_RANGE[0]                        # no spread at all: the narrowest the instrument is given
+    by_mass = t.assign(q_mass=300.0, cand_mass=300.0 * (1 + t["mass_ppm"] * 1e-6)).drop(columns="mass_ppm")
+    assert evid.ppm_of(by_mass) == pytest.approx(t["mass_ppm"].to_numpy(), abs=1e-6)
+    with pytest.raises(ValueError, match="the candidates have no mass"):
+        evid.fit(t.drop(columns="mass_ppm"))
+    by_smiles = pd.DataFrame({"smiles": ["CCO", "CC(=O)[O-].[Na+]", "not a structure"], "q_mass": [46.0, 60.0, 50.0]})
+    ppm = evid.ppm_of(by_smiles)                                      # no pieces: the parent's own mass, computed here
+    assert ppm[0] == pytest.approx((46.041865 / 46.0 - 1) * 1e6, abs=0.5) and abs(ppm[1] - (60.021129 / 60.0 - 1) * 1e6) < 0.5 and np.isnan(ppm[2])
+    line = evid.mass_line({**m, "weight": 1.0, "known": 1.0, "firsts": {"other": 3, "of": 40}})
+    assert line.startswith("ZINFER mass: weight 1, the error centred at -") and "from the file (30 molecules" in line
+    assert evid.mass_line({"error": "ValueError: x"}) == "ZINFER mass: FAILED (ValueError: x): the lists are without it"
+
+
+def test_the_documentation_weights():
+    assert evid.parse_docs("0.3") == {"K": 0.3, "P": 0.3}
+    assert evid.parse_docs("K:0.2,P:0.4") == {"K": 0.2, "P": 0.4} and evid.parse_docs("p:1") == {"P": 1.0}
+    assert evid.parse_docs("") == {} and evid.parse_docs(None) == {} and evid.parse_docs("0") == {} and evid.parse_docs("K:0") == {}
+    assert evid.parse_docs({"K": 0.5}) == {"K": 0.5}
+    for bad in ("D:1", "x", "K:-1", "K:a", "0.3,0.4"):
+        with pytest.raises(ValueError, match="--docs-weight"):
+            evid.parse_docs(bad)
+    assert docs.pop([1, 2, 10, 0], [0, 0, 5, 0]).tolist() == pytest.approx([0.0, np.log(2), np.log(10) + np.log(6), 0.0])
+
+
+def test_the_documentation_table(tmp_path):
+    # our PubChem table: 400 compounds sorted by mass; the compounds 2k and 2k + 1 are two stereo forms of one structure
+    rng = np.random.default_rng(1)
+    mass = np.sort(np.repeat(rng.uniform(150, 900, 200), 2))
+    keys = np.repeat([f"KEY{i:011d}" for i in range(200)], 2)
+    cid = rng.permutation(np.arange(1, 401))
+    pc = tmp_path / "pubchem_smiles.parquet"
+    pq.write_table(pa.table({"smiles": ["C"] * 400, "key14": keys, "mass": mass, "cid": cid}), pc, row_group_size=64)
+    n_sid = rng.integers(1, 4, 401)
+    n_sid[0] = 0
+    n_pm = np.where(rng.random(401) < 0.3, rng.integers(1, 30, 401), 0)
+    with gzip.open(tmp_path / "CID-SID.gz", "wt") as f:               # three columns, each line twice, not in order
+        for c in rng.permutation(np.arange(1, 401)):
+            for j in range(n_sid[c]):
+                f.write(f"{c}\t{1000 * c + j}\t1\n" * 2)
+        f.write("999\t5\t1\n")                                        # a compound our table does not hold
+    with gzip.open(tmp_path / "CID-PMID.gz", "wt") as f:              # two columns
+        for c in range(1, 401):
+            for j in range(n_pm[c]):
+                f.write(f"{c}\t{70 + j}\n")
+    out = tmp_path / "docs" / "docs.parquet"
+    info = docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, out, row_group=32, batch=90)
+    got = pd.read_parquet(out)
+    assert list(got.columns) == ["key14", "mass", "sids", "pmids"] and got["mass"].is_monotonic_increasing
+    want = pd.DataFrame({"key14": keys, "sids": n_sid[cid], "pmids": n_pm[cid]}).groupby("key14").sum()
+    want = want[(want["sids"] >= 2) | (want["pmids"] >= 1)]            # one deposit and no article: not written (its push is 0)
+    assert len(got) == len(want) == info["kept"] and info["structures"] == 200 and info["compounds"] == 400
+    assert got.set_index("key14")["sids"].to_dict() == want["sids"].to_dict()      # a structure's stereo forms add, a line twice counts once
+    assert got.set_index("key14")["pmids"].to_dict() == want["pmids"].to_dict()
+    assert info["sid"]["columns"] == 3 and info["pmid"]["columns"] == 2 and info["sid"]["pairs"] == int(n_sid.sum()) + 1
+    assert pq.ParquetFile(out).metadata.num_row_groups > 3
+
+    q = mass[[10, 200, 390]]
+    near = docs.read(out, q, 12.0)
+    inside = got[np.any(np.abs(got["mass"].to_numpy()[:, None] / q[None, :] - 1) <= 12e-6, axis=1)]
+    assert set(near["key14"]) == set(inside["key14"]) and len(near) == len(inside) > 0
+    asked = [near["key14"].iloc[0], "NOT-IN-THE-TABLE"]
+    row = near.iloc[0]
+    assert evid.DOCS_PPM == 12.0 and docs.of(near, asked).tolist() == pytest.approx([float(docs.pop(row["sids"], row["pmids"])), 0.0])
+    assert len(docs.read(out, [5000.0], 12.0)) == 0 and docs.of(docs.read(out, [5000.0], 12.0), asked).tolist() == [0.0, 0.0]
+
+    # files that are not what the code reads are refused, and nothing is written over the table
+    (tmp_path / "head.txt").write_text("cid\tsid\n1\t2\n")
+    with pytest.raises(ValueError, match="is not lines of CID, tab, id"):
+        docs.counts(tmp_path / "head.txt")
+    pq.write_table(pa.table({"smiles": ["C"] * 3, "key14": ["A", "B", "C"], "mass": [3.0, 2.0, 1.0], "cid": [1, 2, 3]}), tmp_path / "unsorted.parquet")
+    with pytest.raises(ValueError, match="is not sorted by mass"):
+        docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", tmp_path / "unsorted.parquet", tmp_path / "x.parquet")
+    before = out.read_bytes()
+    with pytest.raises(SystemExit, match="ZDOCS FAILED: the files do not say of caffeine or aspirin what everyone knows"):
+        docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, out, check=True)
+    assert out.read_bytes() == before and not out.with_name(out.name + ".part").exists()

@@ -203,7 +203,7 @@ def read(path, masses, ppm: float = 12.0) -> pd.DataFrame:
     for at in range(0, len(groups), 32):
         chunk = pf.read_row_groups(groups[at:at + 32], columns=["key14", "mass", "sids", "pmids"])
         keep = _inside(chunk.column("mass").to_numpy().astype(np.float64), iv)
-        parts.append(chunk.filter(pa.array(keep)).drop_columns(["mass"]).to_pandas())
+        parts.append(chunk.filter(pa.array(keep)).select(["key14", "sids", "pmids"]).to_pandas())
     if not parts:
         return pd.DataFrame({"key14": pd.Series([], dtype=object), "sids": pd.Series([], dtype=np.int64), "pmids": pd.Series([], dtype=np.int64)})
     f = pd.concat(parts, ignore_index=True)

@@ -39,9 +39,14 @@ the gate say what it would move (ZINFER public column); only pub and the two lis
 --list chainpub and --list chain4pub are chain and chain4 with that column, for a pack that holds both a chain and the
 column: the column changes the known candidates' chances inside their set, the chain says what the sets are worth, as
 it does without the column (it reads the sets as the lab did: by the encoder's order, or by the rankers' own scores).
+--after names steps of casmi26.zero.after, which order the finished lists again by evidence no ranker reads: net (the
+file as a network of related molecules), adducts (which adducts a molecule showed and which it did not), uniq (one
+structure, one molecule) and synth (the training file's synthetic compounds go to the end). They need nothing the pack
+does not hold. No structure enters or leaves a list. The list as the gate left it is written next to the submission
+(submission_before.csv): it is the one the cluster rehearsed. The log says what every step moved (ZINFER after).
 
     python -m casmi26.zero.infer --test test.parquet --pack PACK --out submission.csv [--pubchem pubchem_smiles.parquet]
-        [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
+        [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub] [--after net,uniq] [--procs 4] [--limit N] [--errors molecule|raise|stage] [--hours H]
 --hours is the time the run may take (Kaggle stops a notebook at nine hours and gives no score). The two steps that
 cost a query at a time are then held to it: the candidates' pieces, and lane 4 with the pieces of its derivatives,
 which come last so that the main list is whole before any derivative is asked for. When the time is short, the
@@ -81,6 +86,9 @@ import pandas as pd
 from casmi26.chem import ADDUCT_DELTA
 from casmi26.data import collision_energy, load_meta, load_peaks, neutral_masses, normalise_adduct, polarity
 from casmi26.spectra import Spectra, _offsets, _ranges
+from casmi26.zero import after as zafter
+from casmi26.zero import docs as zdocs
+from casmi26.zero import evid as zevid
 from casmi26.zero import bench, lanes, libev, table
 from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
@@ -99,6 +107,7 @@ SLOWER = 8.0        # ... or this many times the longest wait between two answer
 AGAIN = 2           # times the molecules a pool lost with a worker the system killed are asked again, in a pool of their own
 N_TEST_ADDUCTS = len(ADDUCTS) - 2
 LIB = ["lib_best", "lib_mean", "lib_same"]
+BEFORE = "submission_before.csv"   # with --after: the list as the gate left it, next to the submission
 STRONG = 0.7        # a library similarity that reads as "the training file measured this molecule" (for the log only)
 FRAG = [*zfrag.COLUMNS, "cand_mass"]
 SIM_STATS = [name for _, name in table.SIM_JOIN]     # what a pack whose table was made with --sims gives a candidate, per simulator's stat
@@ -800,14 +809,39 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
-        device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None) -> dict:
+        device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
+        docs=None, docs_weight=None) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
+    after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
+    no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
+    step that breaks as a whole leaves the lists as they were before it and says so (FALLBACK), whatever `errors` is
+    but raise: a list without a step after the gate is still the pipeline's list.
+    mass, docs + docs_weight: evidence no ranker reads, weighed into every candidate's chance before the lists are cut
+    (casmi26.zero.evid): the weight of the candidate's mass error (0: not read), and the table of casmi26.zero.docs with the
+    weight of a candidate's documentation inside the sets K and P ('0.3', or 'K:0.2,P:0.4'). With either, the list without
+    them is the one written next to the submission (submission_before.csv), and one that breaks as a whole leaves the
+    chances as they were and says so (FALLBACK), as a step after the gate does.
     writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
     join the set D of a list with lane 4, as on the bench (casmi26.zero.table --lane5)."""
     if which not in LISTS:
         raise ValueError(f"--list is one of {LISTS}, not {which!r}")
     if errors not in ERRORS:
         raise ValueError(f"--errors is one of {ERRORS}, not {errors!r}")
+    after = zafter.parse(after)                               # (an unknown step stops the run here, before any lane)
+    if after and which not in GATED:
+        raise ValueError(f"--after is for a list that goes through the gate ({', '.join(GATED)}), not {which}: its steps add to the gate's "
+                         "probabilities")
+    mass = float(mass or 0.0)
+    docs_w = zevid.parse_docs(docs_weight)
+    if mass < 0 or not np.isfinite(mass):
+        raise ValueError(f"--mass is the weight of the mass evidence, 0 or more, not {mass}")
+    if docs_w and docs is None:
+        raise ValueError("--docs-weight needs the table of the documentation (--docs docs.parquet, cluster/zero_docs.sh)")
+    if (mass or docs_w) and which not in GATED:
+        raise ValueError(f"--mass and --docs are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh the "
+                         "gate's chances")
+    if docs_w and not Path(docs).is_file():                    # said before any lane runs: on Kaggle that is hours
+        raise FileNotFoundError(f"{docs}: no table of the documentation there (the dataset casmi26-zero-docs of cluster/zero_docs.sh)")
     start = time.time()
     clock = Clock(hours, start)
     short: dict = {}                                                         # step -> (queries it did not reach, queries it had)
@@ -1118,7 +1152,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     base = kag.get("encoder_column", "logit")
     t["score"] = np.nan_to_num(t[base].to_numpy(np.float64), nan=-50.0)       # the encoder's own order, until a ranker speaks
     t["final"], t["prob"] = np.nan, np.nan
-    by, within = {}, {}
+    by, within, inside = {}, {}, {}                           # (inside: what the softmax of a set reads)
 
     def ranked(kind: str, sel: np.ndarray) -> np.ndarray:
         """What the pack's ranker of a set gives the set's candidates."""
@@ -1143,7 +1177,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             temp = float(kag[kind]["temperature"] or temp)
         if sel.any():
             starts, sizes = table.groups(t.loc[sel, "gid"].to_numpy())
-            p = _softmax(t.loc[sel, "score"].to_numpy(np.float64) / temp, starts, sizes)
+            inside[kind] = t.loc[sel, "score"].to_numpy(np.float64) / temp
+            p = _softmax(inside[kind], starts, sizes)
             t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
             within[kind] = (sel, sizes, p)                    # the candidates' chances inside their set
         info[f"{kind}_by"], info[f"{kind}_temperature"] = by[kind], temp
@@ -1177,6 +1212,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 t.loc[sel, "score"] = new
                 t["prob"] = prob
                 within["K"] = (sel, sizes, p)
+                inside["K"] = new
                 info["K_temperature"] = round(1.0 / float(th["a"]), 4)
         except Exception as err:  # noqa: BLE001
             info["pub"] = {"error": f"{type(err).__name__}: {err}"}
@@ -1188,6 +1224,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     # through the gate says what the chain reads of the file; chain and chain4 (and the two of them with the public column)
     # follow it, the others keep the constants. The chain reads the sets as the lab did: never the public column's scores
     chain = cfgp.get("gate") if which in GATED else None
+    rechain = None                                            # the chain's own way from the sets to the chances, once it is followed
     follows = plain in FOLLOWS and bool(chain)
     if chain:
         try:
@@ -1221,6 +1258,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             info["gate"] = read_
             if follows:                                       # the list's order: the chain at the pack's strength; what it expects: the chain's own word
                 t["prob"], t["belief"] = new, belief
+                rechain = (through, told, post)
         except Exception as err:  # noqa: BLE001
             info["gate"] = {"error": f"{type(err).__name__}: {err}"}
             if follows:
@@ -1231,36 +1269,139 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         t["final"] = np.where(t["set"] == "K", t["score"], np.nan)
     else:
         t["final"] = np.where(t["set"] == "K", t["lib_best"].to_numpy(np.float64), np.nan)
-    rows = t[np.isfinite(t["final"])].sort_values(["mol", "final"], ascending=[True, False], kind="stable").reset_index(drop=True)
-    rows["r"] = rows.groupby("mol", sort=False).cumcount() + 1
     clock.mark("rankers")
-
-    # ---- one structure per metric key, at most 25
     cache = bench.KeyCache()
     cache.seed(known["smiles"], known["metric_key"])
-    total = rows.groupby("mol").size().to_dict()
-    lists, need = {}, set(total)
-    said = "belief" if "belief" in rows.columns else "prob"   # a candidate's chance as the gate says it (a list that follows the chain: the chain's)
-    for depth in (SHORT, 4 * SHORT, None):
-        part = rows[rows["mol"].isin(need)] if depth is None else rows[rows["mol"].isin(need) & (rows["r"] <= depth)]
-        part = part.assign(metric_key=cache.get(part["smiles"], procs))
-        part = part[part["metric_key"].notna()]
-        # a structure's chance is that of every drawing of it among the candidates looked at (the list keeps the first)
-        part = part.assign(chance=part.groupby(["mol", "metric_key"], sort=False)[said].transform("sum") if len(part) else np.float64(0.0))
-        for i, g in part.drop_duplicates(["mol", "metric_key"]).groupby("mol", sort=False):
-            if len(g) >= GUESSES or depth is None or total[i] <= depth:
-                lists[int(i)] = g.head(GUESSES)
-                need.discard(i)
-        need -= {i for i in need if depth is None or total[i] <= depth}       # nothing readable among all its candidates
-        if not need:
-            break
+    said = "belief" if "belief" in t.columns else "prob"      # a candidate's chance as the gate says it (a list that follows the chain: the chain's)
+
+    def cut() -> tuple[pd.DataFrame, dict]:
+        """The candidates in the order of `final`, and every molecule's list: one structure per metric key, at most 25."""
+        rows = t[np.isfinite(t["final"])].sort_values(["mol", "final"], ascending=[True, False], kind="stable").reset_index(drop=True)
+        rows["r"] = rows.groupby("mol", sort=False).cumcount() + 1
+        total = rows.groupby("mol").size().to_dict()
+        lists, need = {}, set(total)
+        for depth in (SHORT, 4 * SHORT, None):
+            part = rows[rows["mol"].isin(need)] if depth is None else rows[rows["mol"].isin(need) & (rows["r"] <= depth)]
+            part = part.assign(metric_key=cache.get(part["smiles"], procs))
+            part = part[part["metric_key"].notna()]
+            # a structure's chance is that of every drawing of it among the candidates looked at (the list keeps the first)
+            part = part.assign(chance=part.groupby(["mol", "metric_key"], sort=False)[said].transform("sum") if len(part) else np.float64(0.0))
+            for i, g in part.drop_duplicates(["mol", "metric_key"]).groupby("mol", sort=False):
+                if len(g) >= GUESSES or depth is None or total[i] <= depth:
+                    lists[int(i)] = g.head(GUESSES)
+                    need.discard(i)
+            need -= {i for i in need if depth is None or total[i] <= depth}   # nothing readable among all its candidates
+            if not need:
+                break
+        return rows, lists
+
+    # ---- evidence no ranker reads, weighed in before the lists are cut (casmi26.zero.evid): how documented a candidate
+    # of K or P is, inside its set; then every candidate's mass against the query's. The list without them is made first:
+    # it is the one the cluster rehearsed, and it is written next to the submission
+    bare = None
+    if which in GATED and (mass or docs_w):
+        _, bare = cut()
+        mol = t["mol"].to_numpy()
+
+        def firsts(before: np.ndarray, now: np.ndarray) -> dict:
+            a = pd.Series(before).groupby(mol).idxmax().to_numpy()
+            b = pd.Series(now).groupby(mol).idxmax().to_numpy()
+            return {"other": int((a != b).sum()), "of": int(len(a))}
+
+        def lost(what: str, err: Exception) -> dict:          # the chances stand as they were, and the log says so
+            if errors == "raise":
+                raise err
+            traceback.print_exception(type(err), err, err.__traceback__)
+            info["fallbacks"].append(what)
+            print(f"ZINFER FALLBACK: {what} failed ({type(err).__name__}: {err}): the chances are as they were before it", flush=True)
+            return {"error": f"{type(err).__name__}: {err}"}
+
+        if docs_w:
+            kept = (dict(within), t["prob"].to_numpy(np.float64).copy(), t["belief"].to_numpy(np.float64).copy() if "belief" in t.columns else None)
+            try:
+                q = t["q_mass"].to_numpy(np.float64)
+                found = zdocs.read(docs, np.unique(q[np.isfinite(q)]), zevid.DOCS_PPM)
+                pop = zdocs.of(found, t["key14"].to_numpy(dtype=object))
+                sets_said = {}
+                for kind, w in docs_w.items():
+                    if kind not in within:
+                        continue
+                    sel, sizes, _ = within[kind]
+                    starts = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int64)
+                    p = _softmax(inside[kind] + w * pop[sel], starts, sizes)
+                    within[kind] = (sel, sizes, p)
+                    sets_said[kind] = {"candidates": int(sel.sum()), "documented": round(float((pop[sel] > 0).mean()), 4)}
+                    if rechain is None:
+                        t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
+                if rechain is not None:                       # the chain's chances of the sets, with the sets' new insides
+                    through, told, post = rechain
+                    t["prob"], t["belief"] = through(told), through(post)
+                info["docs"] = {"weights": docs_w, "rows": int(len(found)), "sets": sets_said, "table": Path(docs).name,
+                                "firsts": firsts(kept[1], t["prob"].to_numpy(np.float64))}
+            except Exception as err:  # noqa: BLE001
+                within.clear()
+                within.update(kept[0])
+                t["prob"] = kept[1]
+                if kept[2] is not None:
+                    t["belief"] = kept[2]
+                info["docs"] = lost("the documentation", err)
+        if mass:
+            try:
+                m = zevid.fit(t)
+                ppm = zevid.ppm_of(t)
+                ll = zevid.evidence(mol, ppm, m["mu"], m["sigma"])
+                old = t["prob"].to_numpy(np.float64)
+                now = zevid.weigh(old, mol, ll, mass)
+                belief = zevid.weigh(t["belief"].to_numpy(np.float64), mol, ll, mass) if "belief" in t.columns else None
+                info["mass"] = {**m, "weight": mass, "eps": zevid.EPS, "known": round(float(np.isfinite(ppm).mean()), 4) if len(ppm) else 0.0,
+                                "firsts": firsts(old, now)}
+                t["prob"] = now
+                if belief is not None:
+                    t["belief"] = belief
+            except Exception as err:  # noqa: BLE001
+                info["mass"] = lost("the mass evidence", err)
+        t["final"] = np.log(np.maximum(t["prob"].to_numpy(np.float64), 1e-300))
+        clock.mark("evidence")
+
+    # ---- one structure per metric key, at most 25
+    rows, lists = cut()
     _log(f"metric keys: {cache.new:,} computed", start)
     clock.mark("keys")
 
     from casmi26.submission import build, validate, write
 
-    cands = {names[i]: g["smiles"].tolist() for i, g in lists.items()}
-    keys = {names[i]: g["metric_key"].tolist() for i, g in lists.items()}
+    # ---- after the gate (casmi26.zero.after): the lists ordered again by evidence no ranker reads
+    final = lists
+    if bare is not None:                                      # the list as the rankers and the gate alone leave it: the cluster's
+        write(build({names[i]: g["smiles"].tolist() for i, g in bare.items()}, list(names),
+                    keys={names[i]: g["metric_key"].tolist() for i, g in bare.items()}), out.with_name(BEFORE))
+    if after:
+        try:
+            if bare is None:
+                write(build({names[i]: g["smiles"].tolist() for i, g in lists.items()}, list(names),
+                            keys={names[i]: g["metric_key"].tolist() for i, g in lists.items()}), out.with_name(BEFORE))
+
+            def broke(step: str, err: Exception) -> None:     # the lists stand as they were before the step, and the log says so
+                if errors == "raise":
+                    raise err
+                traceback.print_exception(type(err), err, err.__traceback__)
+                info["fallbacks"].append(f"after {step}")
+                print(f"ZINFER FALLBACK: the step {step} after the gate failed ({type(err).__name__}: {err}): the lists are as they "
+                      "were before it", flush=True)
+
+            final, info["after"] = zafter.apply(after, lists, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke)
+        except Exception as err:  # noqa: BLE001
+            if errors == "raise":
+                raise
+            traceback.print_exc()
+            final = lists
+            info["fallbacks"].append("after the gate")
+            info["after"] = {"steps": [], "error": f"{type(err).__name__}: {err}"}
+            print(f"ZINFER FALLBACK: the steps after the gate failed ({type(err).__name__}: {err}): the lists are the gate's", flush=True)
+        clock.mark("after")
+
+    cands = {names[i]: g["smiles"].tolist() for i, g in final.items()}
+    keys = {names[i]: g["metric_key"].tolist() for i, g in final.items()}
     sub = build(cands, list(names), keys=keys)
     validate(sub, list(names))
     write(sub, out)
@@ -1335,7 +1476,7 @@ def _members(note: dict) -> str:
 
 
 STEPS = {"queries": "the queries", "known": "known structures", "pubchem": "PubChem", "library": "library", "pieces": "pieces of K and P",
-         "lane4": "lane 4", "pieces_d": "pieces of D", "rankers": "rankers", "keys": "metric keys", "files": "files"}
+         "lane4": "lane 4", "pieces_d": "pieces of D", "rankers": "rankers", "evidence": "mass and documentation", "keys": "metric keys", "after": "after the gate", "files": "files"}
 MANY = ("known", "pubchem", "pieces", "lane4", "pieces_d", "keys")     # the steps that use every core (for an estimate on other cores)
 
 
@@ -1489,6 +1630,9 @@ def lines(info: dict) -> list[str]:
            *([pub_line(info["pub"], info["list"])] if info.get("pub") else []),
            *(gate_lines(info["gate"], info["list"]) if info.get("gate") else []),
            *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
+           *([zevid.docs_line(info["docs"])] if info.get("docs") else []),
+           *([zevid.mass_line(info["mass"])] if info.get("mass") else []),
+           *(zafter.lines(info["after"]) if info.get("after") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "
            f"median length {ln['median']:.0f} | {info['seconds']:.0f} s on {info['device']}",
            *time_lines(info)]
@@ -1503,8 +1647,13 @@ def cli(argv=None) -> None:
     ap.add_argument("--errors", choices=ERRORS, default="molecule"); ap.add_argument("--device", default=None)
     ap.add_argument("--hours", type=float, default=0.0, help="the time the run may take (0: all it needs)")
     ap.add_argument("--writings", default=None, help="the generator's writings for the same file (casmi26.zero.lane5): they join the set D")
+    ap.add_argument("--after", default="", help="steps of casmi26.zero.after that order the finished lists again: net,uniq / adducts,synth")
+    ap.add_argument("--mass", type=float, default=0.0, help="the weight of the mass evidence (casmi26.zero.evid; 0: not read)")
+    ap.add_argument("--docs", default=None, help="docs.parquet of casmi26.zero.docs (cluster/zero_docs.sh)")
+    ap.add_argument("--docs-weight", default="", help="the weight of the documentation inside the sets K and P: 0.3, or K:0.2,P:0.4")
     a = ap.parse_args(argv)
-    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings)
+    run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
+        docs_weight=a.docs_weight)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -29,6 +29,20 @@
 #               kout-...-rL). Each list has a kernel of its own, casmi26-z-LIST
 #               (casmi26-z-main, casmi26-z-known, ...), clear of the datasets' names: the first push, under the
 #               pack's own name casmi26-zero, was answered 409 Conflict.
+#   --after STEPS  steps of casmi26.zero.after that order the finished list again by evidence no ranker reads, like
+#               --after net,uniq (the file as a network, one structure per molecule) or --after adducts,synth (the
+#               adducts a molecule showed and did not show, the training file's synthetic compounds to the end).
+#               They need nothing the pack does not hold. The kernel has a name of its own, casmi26-z-LIST[-NAME]-XX
+#               (the steps' first letters), so that two of them run side by side, and its output a folder of its own
+#               (kout-...-aXX). Not with gen or chain4g. The list compared with the cluster's is the one the gate left.
+#   --mass W    the weight of the mass evidence (casmi26.zero.evid), like --mass 1: every candidate's chance takes how
+#               likely its mass error is on Enveda's instrument, whose centre and spread the kernel reads from the file
+#   --docs W    the weight of a candidate's documentation in PubChem inside the sets K and P (casmi26.zero.docs), like
+#               --docs 0.3 or --docs K:0.2,P:0.4; the kernel then attaches the dataset casmi26-zero-docs, which
+#               cluster/zero_docs.sh uploads. Both are weighed in before the list is cut, so they come before the
+#               steps of --after; the kernel's name takes -m, -d or -md before the steps' letters, its output a
+#               folder of its own (kout-...-eXX). Not with gen or chain4g. The list compared with the cluster's is
+#               the one without them.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
 #   --no-wheel  the wheel on Kaggle is already this working tree's (a second list right after the first)
 #   --resume V  version V of the kernel is already running or done: wait for it, check it, submit it
@@ -47,8 +61,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS=""
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -63,6 +77,9 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --sure-take) SURE_TAKE="${2:-}"; shift 2 ;;
     --width) WIDTH="${2:-}"; shift 2 ;;
     --rerank) RERANK="${2:-}"; shift 2 ;;
+    --after) AFTER="${2:-}"; shift 2 ;;
+    --mass) MASS="${2:-}"; shift 2 ;;
+    --docs) DOCS="${2:-}"; shift 2 ;;
     *) echo "unknown option $1"; echo "$usage"; exit 2 ;;
   esac
 done
@@ -88,6 +105,35 @@ if [[ -n "$RERANK" ]]; then
   RERANK_PY=$(awk -v x="$RERANK" 'BEGIN { printf "%.6f", x }')
 fi
 [[ -z "$RESUME" || "$RESUME" =~ ^[0-9]+$ ]] || { echo "--resume takes the kernel's version, a number"; exit 2; }
+# the steps after the gate, in the order casmi26.zero.after runs them, and their first letters for the kernel's name
+ATAG=""
+if [[ -n "$AFTER" ]]; then
+  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--after is for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
+  asked=",$AFTER,"; AFTER=""
+  for s in ${asked//,/ }; do
+    case "$s" in net|adducts|uniq|synth) ;; *) echo "--after names steps among net, adducts, uniq, synth (like net,uniq), not '$s'"; exit 2 ;; esac
+  done
+  for s in net adducts uniq synth; do
+    if [[ "$asked" == *",$s,"* ]]; then AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG${s:0:1}"; fi
+  done
+  [[ -n "$AFTER" ]] || { echo "--after names steps among net, adducts, uniq, synth (like net,uniq)"; exit 2; }
+fi
+# the evidence weighed in before the list is cut: the mass, the documentation; their letters for the kernel's name
+ETAG="" MASS_PY=0.0
+if [[ -n "$MASS" ]]; then
+  [[ "$MASS" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] && awk -v x="$MASS" 'BEGIN { exit !(x + 0 > 0) }' || { echo "--mass is the weight of the mass evidence, above 0, like 1 or 0.5"; exit 2; }
+  MASS=$(awk -v x="$MASS" 'BEGIN { printf "%g", x }')        # as the kernel's log writes it
+  MASS_PY=$(awk -v x="$MASS" 'BEGIN { printf "%.6f", x }')
+  ETAG="m"
+fi
+if [[ -n "$DOCS" ]]; then
+  [[ "$DOCS" =~ ^(([0-9]+|[0-9]*\.[0-9]+)|[KP]:([0-9]+|[0-9]*\.[0-9]+)(,[KP]:([0-9]+|[0-9]*\.[0-9]+))?)$ ]] || { echo "--docs is the weight of the documentation inside K and P: 0.3, or K:0.2,P:0.4"; exit 2; }
+  ETAG="${ETAG}d"
+fi
+if [[ -n "$ETAG" ]]; then
+  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass and --docs are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
+  case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--mass and --docs weigh the gate's chances: not for the list $LIST"; exit 2 ;; esac
+fi
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
 say() { printf '\n==> %s\n' "$*"; }
@@ -95,11 +141,13 @@ VERSION=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.to
 DATASET=$(uv run python -c "import json;print(json.load(open('kaggle/code-dataset/dataset-metadata.json'))['id'])")
 OWNER="${DATASET%%/*}"
 PACK="casmi26-zero${RUN:+-$RUN}"
-KERNEL="casmi26-z-$LIST${RUN:+-$RUN}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
+KERNEL="casmi26-z-$LIST${RUN:+-$RUN}${ETAG:+-$ETAG}${ATAG:+-$ATAG}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
 ID="$OWNER/$KERNEL"
 OUTDIR="kout-${PACK#casmi26-}"; [[ "$LIST" == main ]] || OUTDIR="$OUTDIR-$LIST"
 [[ "$WIDTH" == 256 ]] || OUTDIR="$OUTDIR-w$WIDTH"
 [[ -z "$RERANK" ]] || OUTDIR="$OUTDIR-r$RERANK"
+[[ -z "$ETAG" ]] || OUTDIR="$OUTDIR-e$ETAG"
+[[ -z "$ATAG" ]] || OUTDIR="$OUTDIR-a$ATAG"
 WHL="kaggle/code-dataset/casmi26-$VERSION-py3-none-any.whl"
 [[ -f kaggle/zero/zero.py ]] || { echo "no kaggle/zero/zero.py"; exit 1; }
 
@@ -118,7 +166,7 @@ from pathlib import Path
 wheel = zipfile.ZipFile(sys.argv[1])
 names = sorted(n for n in wheel.namelist() if n.startswith("casmi26/") and n.endswith(".py"))
 need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp", "lane4", "derive", "ensemble",
-                                         "gen", "lane5")]
+                                         "gen", "lane5", "after", "evid", "docs")]
 need += [f"casmi26/{n}.py" for n in ("data", "spectra", "databases", "metric", "submission", "paths")]
 missing = [n for n in need if n not in names]
 if missing:
@@ -149,12 +197,14 @@ if [[ -z "$RESUME" ]]; then
   need=("$PACK" casmi26-wheels)
   if (( GATED )); then need+=(casmi26-zero-db); fi
   if (( G5 )); then need+=(casmi26-zero-gen); fi
+  if [[ -n "$DOCS" ]]; then need+=(casmi26-zero-docs); fi
   for d in "${need[@]}"; do
     status=$(uv run kaggle datasets status "$OWNER/$d" 2>&1 || true)
     if [[ "$status" != *ready* ]]; then
       echo "  $d is not ready on Kaggle: $(tail -1 <<<"$status")"
       echo "  the pack and the PubChem table are uploaded by the cluster: bash cluster/zero_pack.sh --submit"
       echo "  the generator's weights (casmi26-zero-gen) too: bash cluster/zero_gen_pack.sh, as a job"
+      echo "  the documentation's table (casmi26-zero-docs): bash cluster/zero_docs.sh --submit"
       exit 1
     fi
     echo "  $d: ready"
@@ -164,23 +214,26 @@ if [[ -z "$RESUME" ]]; then
   trap 'rm -rf "$K"' EXIT
   sed -e "s/^LIST = .*/LIST = \"$LIST\"/" -e "s/^PACK = .*/PACK = \"$PACK\"/" -e "s/^AT = [0-9]*/AT = $AT/" -e "s/^TAKE = [0-9]*/TAKE = $TAKE/" \
     -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
-    -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" \
+    -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
+    -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" \
     kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?)$" "$K/zero.py") != 9 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH and RERANK lines to set"; exit 1
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?)$" "$K/zero.py") != 12 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS and DOCS lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
   # a list with lane 5 runs with a GPU: Kaggle's T4s (ZERO_GPU names another machine; empty leaves the choice to Kaggle)
-  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" <<'EOF'
+  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" <<'EOF'
 import json
 import sys
 
-folder, owner, kernel, pack, which, comp, image, lane5, machine = sys.argv[1:10]
+folder, owner, kernel, pack, which, comp, image, lane5, machine, docs = sys.argv[1:11]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
 data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub") else [])
 if lane5 == "1":
     data.append(f"{owner}/casmi26-zero-gen")
+if docs == "1":
+    data.append(f"{owner}/casmi26-zero-docs")
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": lane5 == "1", "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -207,7 +260,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -283,6 +336,20 @@ else
   expect "the encoder's all copy" "encoder all copy"
 fi
 expect "the list asked for" "ZINFER list $LIST "
+if [[ -n "$MASS" ]]; then
+  expect "the mass evidence was asked" "| mass $MASS"
+  expect "the mass evidence was weighed in" "ZINFER mass: weight $MASS, the error centred at "
+fi
+if [[ -n "$DOCS" ]]; then
+  expect "the documentation was asked" "| docs $DOCS"
+  expect "the documentation's table is attached" "ZINFER documentation table: "
+  expect "the documentation was weighed in" "ZINFER docs: "
+fi
+if [[ -n "$AFTER" ]]; then
+  expect "the steps after the gate were asked" "| after the gate: $AFTER"
+  for s in ${AFTER//,/ }; do expect "the step $s ran" "ZINFER after $s: "; done
+  expect "the steps after the gate reached their end" "ZINFER after (${AFTER//,/, }): "
+fi
 expect "submission written" "ZINFER SUBMISSION written"
 expect "no molecule broke a step, no step fell back" "ZINFER molecules that broke a step: 0 | steps that fell back: 0"
 if [[ -n "$BASE" ]]; then

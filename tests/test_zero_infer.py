@@ -750,3 +750,161 @@ def test_the_list_with_the_public_column(kaggle):
     assert (tmp / "cp_nocol_stage" / "submission.csv").read_bytes() == (tmp / "cp_nocol_chain" / "submission.csv").read_bytes()
     with pytest.raises(ValueError, match="--list is one of"):
         infer.run(test, pack_p, tmp / "cp_bad" / "submission.csv", which="pubchain", errors="raise", **few)
+
+
+def test_the_steps_after_the_gate(kaggle, monkeypatch):
+    """--after orders the gate's lists again (casmi26.zero.after): the same structures in every list, the gate's own list
+    kept next to it, and a step that breaks leaves the gate's list."""
+    from casmi26.zero import after as zafter
+
+    tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
+    how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
+    with pytest.raises(ValueError, match="--after names steps among net, adducts, uniq, synth"):   # said before anything is read or written
+        infer.run(test, pack, tmp / "a_bad" / "submission.csv", after="net,sink", errors="raise", **how)
+    with pytest.raises(ValueError, match="--after is for a list that goes through the gate"):
+        infer.run(test, pack, tmp / "a_bad" / "submission.csv", which="known", after="net", errors="raise", **how)
+    assert not (tmp / "a_bad").exists()
+    plain = infer.run(test, pack, tmp / "a_plain" / "submission.csv", errors="raise", **how)
+    assert "after" not in plain and not (tmp / "a_plain" / infer.BEFORE).exists()
+    assert not any(x.startswith("ZINFER after") for x in infer.lines(plain))
+
+    info = infer.run(test, pack, tmp / "a_all" / "submission.csv", after="synth,uniq,net,adducts", errors="raise", **how)
+    assert info["fallbacks"] == [] and info["failed"] == [] and info["after"]["steps"] == ["net", "adducts", "uniq", "synth"]
+    assert (tmp / "a_all" / infer.BEFORE).read_bytes() == (tmp / "a_plain" / "submission.csv").read_bytes()      # the gate's list, kept
+    a, b = pd.read_csv(tmp / "a_plain" / "submission.csv"), pd.read_csv(tmp / "a_all" / "submission.csv")
+    assert a["molecule_id"].tolist() == b["molecule_id"].tolist() == kaggle["asked"]
+    assert all(sorted(x.split(";")) == sorted(y.split(";")) for x, y in zip(a["smiles"], b["smiles"]))           # only the order changes
+    moved = int((a["smiles"] != b["smiles"]).sum())
+    assert moved == info["after"]["lists_changed"] > 0 and info["after"]["lists"] == len(kaggle["asked"])
+    firsts = sum(x.split(";")[0] != y.split(";")[0] for x, y in zip(a["smiles"], b["smiles"]))
+    assert firsts == info["after"]["firsts_changed"]
+    # the file is made of molecules the training file measured, each asked once: no structure is first in two lists
+    assert info["after"]["uniq"]["first_in_several_lists"] == 0
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp / "a_all" / "zinfer_candidates.parquet"),                  # what the gate said stays on file
+                                  pd.read_parquet(tmp / "a_plain" / "zinfer_candidates.parquet"))
+    assert info["expects"] == plain["expects"] and info["first_from"] == plain["first_from"]
+    said = [x for x in infer.lines(info) if x.startswith("ZINFER after")]
+    assert [x.split(":")[0] for x in said] == ["ZINFER after net", "ZINFER after adducts", "ZINFER after uniq", "ZINFER after synth",
+                                               "ZINFER after (net, adducts, uniq, synth)"]
+    assert json.loads((tmp / "a_all" / "zinfer.json").read_text())["after"]["steps"] == info["after"]["steps"]
+    assert "after the gate" in [x for x in infer.lines(info) if x.startswith("ZINFER time")][0]
+    again = infer.run(test, pack, tmp / "a_again" / "submission.csv", after="net,adducts,uniq,synth", errors="raise",
+                      **{**how, "procs": 1})
+    assert (tmp / "a_again" / "submission.csv").read_bytes() == (tmp / "a_all" / "submission.csv").read_bytes()   # the same list on one core
+    assert again["after"]["lists_changed"] == moved
+
+    # a step that breaks: the lists are as they were before it, and the log says FALLBACK (the ship refuses such a kernel)
+    def breaks(state, *args, **kwargs):
+        raise RuntimeError("no network today")
+
+    monkeypatch.setattr(zafter, "net", breaks)
+    with pytest.raises(RuntimeError, match="no network today"):
+        infer.run(test, pack, tmp / "a_raise" / "submission.csv", after="net", errors="raise", **how)
+    soft = infer.run(test, pack, tmp / "a_soft" / "submission.csv", after="net", **how)
+    assert soft["fallbacks"] == ["after net"] and soft["after"]["failed_steps"] == ["net"] and soft["after"]["lists_changed"] == 0
+    assert (tmp / "a_soft" / "submission.csv").read_bytes() == (tmp / "a_plain" / "submission.csv").read_bytes()
+    assert [x for x in infer.lines(soft) if x.startswith("ZINFER after")][0] == (
+        "ZINFER after net: FAILED (RuntimeError: no network today): the lists are as they were before it")
+    monkeypatch.setattr(zafter, "apply", breaks)                                 # the whole of it breaking: the gate's lists
+    soft = infer.run(test, pack, tmp / "a_soft2" / "submission.csv", after="net,uniq", **how)
+    assert soft["fallbacks"] == ["after the gate"] and soft["after"] == {"steps": [], "error": "RuntimeError: no network today"}
+    assert (tmp / "a_soft2" / "submission.csv").read_bytes() == (tmp / "a_plain" / "submission.csv").read_bytes()
+
+
+def test_the_evidence_before_the_cut(kaggle, monkeypatch):
+    """--mass and --docs weigh every candidate's chance before the lists are cut (casmi26.zero.evid): the list without them
+    is kept next to the submission, a molecule's chances keep their sum, and one that breaks leaves the chances as they were."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from casmi26.zero import docs as zdocs
+    from casmi26.zero import evid
+
+    tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
+    how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
+    pc = pd.read_parquet(kaggle["w"]["pubchem"], columns=["key14", "mass"]).drop_duplicates("key14").sort_values("mass", kind="stable")
+    rng = np.random.default_rng(5)
+    table_d = tmp / "docs.parquet"                                          # every other structure of PubChem is documented
+    half = pc.iloc[::2]
+    pq.write_table(pa.table({"key14": half["key14"].to_numpy(dtype=object), "mass": half["mass"].to_numpy(np.float64),
+                             "sids": rng.integers(2, 60, len(half)).astype(np.int32), "pmids": rng.integers(0, 40, len(half)).astype(np.int32)},
+                            schema=zdocs.SCHEMA), table_d, row_group_size=64)
+    for bad, text in ((dict(mass=-1.0), "--mass is the weight of the mass evidence"), (dict(docs_weight="0.3"), "--docs-weight needs the table"),
+                      (dict(mass=1.0, which="known"), "--mass and --docs are for a list that goes through the gate"),
+                      (dict(docs=table_d, docs_weight="D:1"), "--docs-weight names the sets K, P")):
+        with pytest.raises(ValueError, match=text):                         # said before anything is read or written
+            infer.run(test, pack, tmp / "e_bad" / "submission.csv", errors="raise", **how, **bad)
+    with pytest.raises(FileNotFoundError, match="no table of the documentation there"):
+        infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=tmp / "nowhere.parquet", docs_weight="0.3", errors="raise", **how)
+    assert not (tmp / "e_bad").exists()
+
+    plain = infer.run(test, pack, tmp / "e_plain" / "submission.csv", errors="raise", **how)
+    assert "mass" not in plain and "docs" not in plain and not (tmp / "e_plain" / infer.BEFORE).exists()
+    # this world's candidates are isomers of their query (one mass each): the candidates are given errors of their own
+    import zlib
+
+    monkeypatch.setattr(evid, "ppm_of", lambda t: np.array([zlib.crc32(str(x).encode()) % 2001 / 100.0 - 10.0 for x in t["smiles"]]))
+    info = infer.run(test, pack, tmp / "e_both" / "submission.csv", mass=1.0, docs=table_d, docs_weight="K:0.5,P:1", errors="raise", **how)
+    assert info["fallbacks"] == [] and info["failed"] == []
+    assert (tmp / "e_both" / infer.BEFORE).read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()     # the list without them, kept
+    a, b = pd.read_csv(tmp / "e_plain" / "submission.csv"), pd.read_csv(tmp / "e_both" / "submission.csv")
+    assert a["molecule_id"].tolist() == b["molecule_id"].tolist() == kaggle["asked"]
+    m, d = info["mass"], info["docs"]
+    assert m["weight"] == 1.0 and m["from"] == "the file" and m["molecules"] >= evid.MIN and m["known"] == 1.0
+    assert m["firsts"]["of"] == len(kaggle["asked"]) and evid.SIGMA_RANGE[0] <= m["sigma"] <= evid.SIGMA_RANGE[1]
+    assert d["weights"] == {"K": 0.5, "P": 1.0} and d["rows"] > 0 and set(d["sets"]) == {"K", "P"} and 0 < d["sets"]["P"]["documented"] < 1
+    c0, c1 = pd.read_parquet(tmp / "e_plain" / "zinfer_candidates.parquet"), pd.read_parquet(tmp / "e_both" / "zinfer_candidates.parquet")
+    assert len(c0) == len(c1)
+    assert c1.groupby("mol")["prob"].sum().to_numpy() == pytest.approx(c0.groupby("mol")["prob"].sum().to_numpy())   # a molecule's chances keep their sum
+    assert c1.groupby(["mol", "set"])["prob"].sum().to_numpy() != pytest.approx(c0.groupby(["mol", "set"])["prob"].sum().to_numpy())
+    assert c1["final"].to_numpy() == pytest.approx(np.log(np.maximum(c1["prob"].to_numpy(), 1e-300)))
+    assert (c1.groupby("mol")["final"].apply(lambda v: v.is_monotonic_decreasing)).all()
+    said = infer.lines(info)
+    assert [x.split(",")[0] for x in said if x.startswith(("ZINFER docs:", "ZINFER mass:"))] == ["ZINFER docs: K weight 0.5", "ZINFER mass: weight 1"]
+    assert "mass and documentation" in [x for x in said if x.startswith("ZINFER time")][0]
+    got = json.loads((tmp / "e_both" / "zinfer.json").read_text())
+    assert got["mass"]["mu"] == m["mu"] and got["docs"]["weights"] == {"K": 0.5, "P": 1.0}
+
+    # the documentation alone moves chances inside the sets only: every set keeps its own
+    only = infer.run(test, pack, tmp / "e_docs" / "submission.csv", docs=table_d, docs_weight="2", errors="raise", **how)
+    c2 = pd.read_parquet(tmp / "e_docs" / "zinfer_candidates.parquet")
+    assert c2.groupby(["mol", "set"])["prob"].sum().to_numpy() == pytest.approx(c0.groupby(["mol", "set"])["prob"].sum().to_numpy())
+    assert "mass" not in only and only["docs"]["firsts"]["other"] > 0
+    c = pd.read_csv(tmp / "e_docs" / "submission.csv")
+    assert 0 < sum(x.split(";")[0] != y.split(";")[0] for x, y in zip(a["smiles"], c["smiles"])) <= only["docs"]["firsts"]["other"]
+    # a documented candidate gains on one that is not, inside its set, by the weight times its pop
+    j = c0.merge(c2, on=["mol", "set", "smiles"], suffixes=("0", "2"))
+    pop = zdocs.of(zdocs.read(table_d, np.unique(c0["q_mass"].dropna()), evid.DOCS_PPM), j["key140"].to_numpy(dtype=object))
+    j = j.assign(pop=pop, gain=np.log(j["prob2"] / j["prob0"]))
+    one = j[(j["set"] == "P")].groupby("mol").filter(lambda g: g["pop"].nunique() > 1).groupby("mol")
+    assert len(one) > 0
+    for _, g in one:
+        g = g.sort_values("pop")
+        assert g["gain"].iloc[-1] - g["gain"].iloc[0] == pytest.approx(2.0 * (g["pop"].iloc[-1] - g["pop"].iloc[0]), abs=1e-6)
+
+    # the mass, with an instrument far from the candidates' own centre, moves first places; with a step after the gate,
+    # the list kept next to the submission is still the one without any of it
+    monkeypatch.setattr(evid, "fit", lambda t: {"mu": 6.0, "sigma": 0.8, "from": "the constants", "molecules": 0, "firm": evid.FIRM, "min": evid.MIN})
+    assert plain["library"]["strong_match"] >= evid.MIN                         # (the file above did say its own numbers)
+    off = infer.run(test, pack, tmp / "e_off" / "submission.csv", mass=1.0, after="uniq", errors="raise", **how)
+    assert off["mass"]["firsts"]["other"] > 0 and off["after"]["steps"] == ["uniq"]
+    assert (tmp / "e_off" / infer.BEFORE).read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
+    assert (tmp / "e_off" / "submission.csv").read_bytes() != (tmp / "e_plain" / "submission.csv").read_bytes()
+    monkeypatch.undo()
+
+    # one that breaks as a whole: the chances are as they were, and the log says FALLBACK (the ship refuses such a kernel)
+    def breaks(*args, **kwargs):
+        raise RuntimeError("the table is torn")
+
+    monkeypatch.setattr(zdocs, "read", breaks)
+    with pytest.raises(RuntimeError, match="the table is torn"):
+        infer.run(test, pack, tmp / "e_raise" / "submission.csv", docs=table_d, docs_weight="1", errors="raise", **how)
+    soft = infer.run(test, pack, tmp / "e_soft" / "submission.csv", docs=table_d, docs_weight="1", **how)
+    assert soft["fallbacks"] == ["the documentation"] and soft["docs"] == {"error": "RuntimeError: the table is torn"}
+    assert (tmp / "e_soft" / "submission.csv").read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
+    assert [x for x in infer.lines(soft) if x.startswith("ZINFER docs:")] == ["ZINFER docs: FAILED (RuntimeError: the table is torn): the lists are without it"]
+    monkeypatch.setattr(evid, "evidence", breaks)
+    soft = infer.run(test, pack, tmp / "e_soft2" / "submission.csv", mass=1.0, **how)
+    assert soft["fallbacks"] == ["the mass evidence"] and soft["mass"] == {"error": "RuntimeError: the table is torn"}
+    assert (tmp / "e_soft2" / "submission.csv").read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
+

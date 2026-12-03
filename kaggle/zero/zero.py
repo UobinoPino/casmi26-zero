@@ -7,6 +7,7 @@ Attached through the kernel's metadata, which scripts/ship_zero.sh writes:
   casmi26-zero      the pack of cluster/zero_pack.sh: the encoder, the two rankers, the known structures, the training
                     spectra the library compares with, and the lists the cluster made of the visible test
   casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the lists main, derived, chain and chain4)
+  casmi26-zero-docs docs.parquet of cluster/zero_docs.sh, only with DOCS: how documented PubChem's structures are
 LIST says which list is written: main (the gate over the known structures and PubChem), known (the known structures
 alone, by their ranker), library (only the candidates with a reference spectrum, by its similarity) or derived (main
 with the derivatives of known structures, lane 4, as a third set of the gate); chain and chain4 are main and derived
@@ -21,6 +22,11 @@ take SURE_TAKE writings from place SURE_AT on instead, and TAKE may be 0). The l
 makes it, and compared with the cluster's before they come in.
 scripts/ship_zero.sh sets LIST, PACK, AT, TAKE, the three of SURE, WIDTH (the beam's width) and RERANK (0 or more: a molecule's
 writings are ordered by what the encoder says of each, plus that much of the generator's own log-probability).
+AFTER names steps of casmi26.zero.after (net,uniq / adducts,synth) that order the finished list again by evidence no
+ranker reads; the list compared with the cluster's is then the one the gate left, before those steps.
+MASS and DOCS are evidence weighed into every candidate's chance before the list is cut (casmi26.zero.evid): the weight
+of the candidate's mass error against the instrument's, and the weight of its documentation in PubChem inside the sets
+K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then the one without them.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -56,6 +62,9 @@ SURE_AT = 1                                                                 # ..
 SURE_TAKE = 1
 WIDTH = 256                                                                 # the beam of lane 5 (the bench's writings: 256)
 RERANK = -1.0                                                               # 0 or more: the writings are ordered by the encoder's match + this much of G's own
+AFTER = ""                                                                  # steps after the gate (casmi26.zero.after), like "net,uniq"
+MASS = 0.0                                                                  # the weight of the mass evidence (casmi26.zero.evid; 0: not read)
+DOCS = ""                                                                   # the documentation's weight inside K and P: "0.3", "K:0.2,P:0.4" ("": not read)
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
 INSIDE = LIST == "chain5"                                                   # lane 5 inside chain4: the writings join the set D, the rankers read them
@@ -137,6 +146,15 @@ if BASE in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub"
     print(f"ZINFER PubChem table: {rows:,} structures, " + ("the bench's table" if rows == want else f"NOT the bench's table ({want})"),
           flush=True)
 
+docs = None
+if DOCS:
+    found = sorted(p for folder in under("casmi26-zero-docs") for p in folder.rglob("docs.parquet"))
+    if not found:
+        raise RuntimeError("no docs.parquet under a dataset called casmi26-zero-docs: attach the table of cluster/zero_docs.sh")
+    docs = found[0]
+    md = pq.ParquetFile(docs).metadata
+    print(f"ZINFER documentation table: {md.num_rows:,} structures in {md.num_row_groups:,} row groups", flush=True)
+
 from casmi26.paths import data_dir  # noqa: E402
 from casmi26.zero import infer  # noqa: E402
 
@@ -149,7 +167,8 @@ def left() -> float:
     return max(HOURS - (time.time() - T0) / 3600.0, 0.001)
 
 
-print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}", flush=True)
+print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" + (f" | mass {MASS:g}" if MASS else "")
+      + (f" | docs {DOCS}" if DOCS else "") + (f" | after the gate: {AFTER}" if AFTER else ""), flush=True)
 info = None
 writings, broke5 = None, 0
 if INSIDE:                                                    # the generator writes first: the set D waits for its writings
@@ -167,11 +186,13 @@ if BASE is not None:
     # with lane 5 after it, the list is made on the CPU: the very list its own kernel writes, whatever this machine has
     info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=BASE, procs=cores, errors="molecule",
                      hours=max(left() - (GEN_HOURS if LANE5 and not INSIDE else 0.0), 0.001), device="cpu" if LANE5 else None,
-                     **({"writings": writings} if writings is not None else {}))
+                     **({"writings": writings} if writings is not None else {}), **({"after": AFTER} if AFTER else {}),
+                     **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"
-        ours = pd.read_csv(OUT).set_index("molecule_id")["smiles"]
+        gate_s = OUT.with_name(infer.BEFORE)                   # with AFTER, MASS or DOCS: the list without them is the one the cluster made
+        ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
         theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
         if theirs is None:
             print(f"ZINFER rehearsal: the pack holds no list {BASE} of the cluster's", flush=True)
