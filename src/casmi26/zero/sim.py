@@ -15,6 +15,11 @@ The options of a later simulator (the plan's S2) widen what the pieces can give,
   --ppm X       a predicted ion and a peak are matched within X ppm of the m/z, 0.005 Da at most: a light peak is
                 matched more tightly, so less often by chance
   --late 1      the adduct, the energy and the instrument are read again by the last layer, next to every piece
+  --entropy 1   the similarity of this simulator is the entropy similarity and not the cosine, while it trains and at
+                work: 1 minus the Jensen-Shannon divergence between the predicted shares and the measured spectrum
+                (its square-root intensities, summing to 1), in units of ln 2. Where the cosine hardly sees a share
+                spread thin over ions that match no peak, this one counts every bit of it, and of what is measured
+                and not predicted
 A checkpoint carries its options: whoever scores with it cuts and matches as it was trained.
 
 It learns by regression from the training file alone: the spectrum predicted for a molecule's own structure against
@@ -64,6 +69,7 @@ import argparse
 import copy as copylib
 import hashlib
 import json
+import math
 import os
 import time
 import zlib
@@ -96,7 +102,8 @@ for _i, (_, _atoms) in enumerate(LOSSES):
     for _el, _n in _atoms.items():
         LOSS_COMP[_i, fragtree.EL_INDEX[_el]] = _n
 # what a second phase keeps of the checkpoint it starts from: the network and the cut
-PHASE_FIXED = ("dg", "gnn_layers", "d", "layers", "heads", "ff", "dc", "head", "f_max", "h_lo", "h_hi", "losses", "depth3", "ppm", "late")
+PHASE_FIXED = ("dg", "gnn_layers", "d", "layers", "heads", "ff", "dc", "head", "f_max", "h_lo", "h_hi", "losses", "depth3", "ppm", "late",
+               "entropy")
 _S: dict = {}                             # what the workers of `structures` read (set before the pool forks)
 
 
@@ -125,10 +132,13 @@ class Config:
     depth3: int = 0           # structures with fewer pieces than this are cut with a third cleavage as well
     ppm: float = 0.0          # a tolerance that follows the mass: ppm of the m/z, frag.TOL_DA at most (0: frag.TOL_DA)
     late: int = 0             # the conditions are read again by the last layer
+    entropy: int = 0          # 1: its similarity is the entropy similarity (similarity), in training and at work
 
     def __post_init__(self):
         if not (self.h_lo <= 0 <= self.h_hi and self.f_max >= 1 and 0 <= self.losses <= len(LOSSES) and self.depth3 >= 0 and self.ppm >= 0):
             raise ValueError(f"a simulator cannot be cut like this: {cut_of(self)}")
+        if self.entropy not in (0, 1):
+            raise ValueError(f"entropy is 0 (the cosine) or 1 (the entropy similarity), not {self.entropy!r}")
 
 
 def shifts_of(cfg) -> np.ndarray:
@@ -165,7 +175,14 @@ def cut_text(cfg) -> str:
         out.append(f"{cfg.ppm:g} ppm")
     if cfg.late:
         out.append("the conditions in the last layer")
+    if getattr(cfg, "entropy", 0):
+        out.append("the entropy similarity in the place of the cosine")
     return ", ".join(out)
+
+
+def sim_name(cfg) -> str:
+    """What the similarity of a simulator of this configuration is called in the logs."""
+    return "entropy similarity" if getattr(cfg, "entropy", 0) else "cosine"
 
 
 def file_cut(cfg) -> dict:
@@ -390,13 +407,25 @@ def to_torch(batch: dict, dev=None) -> dict:
 
 
 # ---- the model ------------------------------------------------------------------------------------------------
-def similarity(ps, sp_slot, pk):
+def similarity(ps, sp_slot, pk, entropy: bool = False):
     """[pairs]: the cosine between predicted and measured spectra. ps [pairs, ions + 1] the predicted shares, sp_slot
-    where each ion falls (a peak's place; pk.shape[1]: no peak there; pk.shape[1] + 1: not shown), pk [pairs, peaks]."""
+    where each ion falls (a peak's place; pk.shape[1]: no peak there; pk.shape[1] + 1: not shown), pk [pairs, peaks].
+    With `entropy`, their entropy similarity instead: both read as distributions (the shares as they are, pk over its
+    sum), 1 - (2 H(mean) - H(predicted) - H(measured)) / ln 4, from 0 (nothing in common) to 1 (the same). A share on
+    an ion with no peak, and a peak with no share, each cost half of themselves, however they are spread."""
     import torch
 
     pm = pk.shape[1]
     q = torch.zeros(len(ps), pm + 2, dtype=ps.dtype, device=ps.device).scatter_add_(1, sp_slot, ps)
+    if entropy:
+        p = q[:, :pm]
+        total = pk.sum(1, keepdim=True)
+        t = pk / total.clamp(min=1e-12)
+        m = 0.5 * (p + t)
+        xlx = lambda x: x * torch.log(x.clamp(min=1e-12))             # noqa: E731  (0 at 0, and a slope that stays a number there)
+        off = (1.0 - p.sum(1)).clamp(min=0.0)                         # predicted where no peak is, or not predicted at all
+        twice = (xlx(p) + xlx(t) - 2.0 * xlx(m)).sum(1) + off * math.log(2.0)
+        return (1.0 - twice / math.log(4.0)).clamp(0.0, 1.0) * (total.squeeze(1) > 0)
     norm2 = (q[:, :pm] ** 2).sum(1) + (ps**2 * (sp_slot == pm)).sum(1)       # ions with no peak: each its own
     return (q[:, :pm] * pk).sum(1) / (norm2.sqrt() * pk.norm(dim=1)).clamp(min=1e-12)
 
@@ -478,8 +507,9 @@ def build_model(cfg: Config):
             return torch.zeros(len(p), b["sp_slot"].shape[1], dtype=p.dtype, device=p.device).scatter_add_(1, ent, p)
 
         def forward(self, b: dict):
-            """[pairs]: the cosine between the spectrum predicted for the structure and the one measured."""
-            return similarity(self.shares(self.pieces(b), b), b["sp_slot"], b["pk"])
+            """[pairs]: the similarity (the cosine, or cfg.entropy's) between the spectrum predicted for the structure
+            and the one measured."""
+            return similarity(self.shares(self.pieces(b), b), b["sp_slot"], b["pk"], bool(cfg.entropy))
 
     return Sim()
 
@@ -489,7 +519,7 @@ def run_model(model, b: dict, amp: bool = False):
 
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
         h = model.pieces(b)
-    return similarity(model.shares(h.float(), b), b["sp_slot"], b["pk"])
+    return similarity(model.shares(h.float(), b), b["sp_slot"], b["pk"], bool(getattr(getattr(model, "cfg", None), "entropy", 0)))
 
 
 def on_peaks(ps, sp_slot, pk):
@@ -1061,7 +1091,8 @@ def evaluate(model, batches: list, dev, amp: bool) -> dict:
             reach.append(b["reach"].numpy())
     model.train()
     cos, reach = (np.concatenate(x) if x else np.zeros(0) for x in (cos, reach))
-    return {"pairs": int(len(cos)), "cos": float(cos.mean()) if len(cos) else 0.0, "reach": float(reach.mean()) if len(reach) else 0.0}
+    return {"pairs": int(len(cos)), "cos": float(cos.mean()) if len(cos) else 0.0, "reach": float(reach.mean()) if len(reach) else 0.0,
+            **({"entropy": 1} if getattr(getattr(model, "cfg", None), "entropy", 0) else {})}
 
 
 def _rank_one(job) -> dict | None:
@@ -1138,7 +1169,8 @@ def evaluate_rank(model, sets: list, dev, amp: bool) -> dict:
 
 
 def eval_text(r: dict, rank: dict | None) -> str:
-    out = f"{r['pairs']:,} spectra | cosine {r['cos']:.4f} (the pieces can reach {r['reach']:.4f})"
+    out = (f"{r['pairs']:,} spectra | entropy similarity {r['cos']:.4f} (as a cosine the pieces can reach {r['reach']:.4f})" if r.get("entropy")
+           else f"{r['pairs']:,} spectra | cosine {r['cos']:.4f} (the pieces can reach {r['reach']:.4f})")
     if rank and rank.get("molecules"):
         out += (f" | as a judge, {rank['molecules']:,} molecules against their hard negatives: the answer first {rank['first']:.1%} "
                 f"(pieces by intensity: {rank['first_hand']:.1%}), MRR {rank['mrr']:.4f} ({rank['mrr_hand']:.4f}); it beats a negative, by kind: "
@@ -1323,7 +1355,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
         if tag == "start":
             before.update(eval=r, rank=rank)
         if r["pairs"]:
-            log(f"{tag}, step {step:,}: {eval_text(r, rank)} | best {'MRR as a judge' if by_judge else 'cosine'} {best['score']:.4f} at step "
+            log(f"{tag}, step {step:,}: {eval_text(r, rank)} | best {'MRR as a judge' if by_judge else sim_name(cfg)} {best['score']:.4f} at step "
                 f"{best['step']:,}" + (f" | the cosine is more than {c_drop:g} under the start's: this step cannot be kept" if fell else ""))
 
     if first is not None:
@@ -1363,7 +1395,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
             w = cfg.ema if first is not None else min(cfg.ema, (1 + step) / (10 + step))   # a phase starts from weights worth keeping
             for pe, pm in zip(ema.parameters(), model.parameters()):
                 pe.lerp_(pm, 1 - w)
-        agg["cosine"] = agg.get("cosine", 0.0) + float(own.detach().mean())
+        agg[sim_name(cfg)] = agg.get(sim_name(cfg), 0.0) + float(own.detach().mean())
         agg["reach"] = agg.get("reach", 0.0) + float((b["reach"][b["pos"]] if con is not None else b["reach"]).mean())
         if con is not None:
             agg["contrast"] = agg.get("contrast", 0.0) + float(con.detach())
@@ -1404,11 +1436,11 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
             if before.get("eval", {}).get("pairs"):
                 print("ZSIM the margin, before the phase: " + eval_text(before["eval"], before.get("rank")), flush=True)
         if curve and checks and by_judge:
-            print(f"ZSIM margin cosine over time, and in brackets the MRR as a judge the checkpoint is chosen on (a step whose cosine is more than "
+            print(f"ZSIM margin {sim_name(cfg)} over time, and in brackets the MRR as a judge the checkpoint is chosen on (a step whose {sim_name(cfg)} is more than "
                   f"{c_drop:g} under the start's cannot be kept, and is marked): "
                   + ", ".join(f"{p['minutes']:.0f}' {p['score']:.3f} [{p.get('mrr', 0.0):.3f}]" + ("!" if p.get("fell") else "") for p in curve), flush=True)
         elif curve and checks:
-            print("ZSIM margin cosine over time (the checkpoint is chosen on it): "
+            print(f"ZSIM margin {sim_name(cfg)} over time (the checkpoint is chosen on it): "
                   + ", ".join(f"{p['minutes']:.0f}' {p['score']:.3f}" + (f" [first {p['first']:.0%}]" if "first" in p else "") for p in curve), flush=True)
         if best.get("eval", {}).get("pairs"):
             print("ZSIM the margin, the step kept: " + eval_text(best["eval"], best.get("rank")), flush=True)
@@ -1501,7 +1533,7 @@ def cli(argv=None) -> None:
     t.add_argument("--eval-minutes", type=float, default=10.0); t.add_argument("--select", type=int, default=2000)
     t.add_argument("--rank-select", type=int, default=250); t.add_argument("--limit", type=int, default=0); t.add_argument("--device", default=None)
     for name, kind in (("dg", int), ("gnn-layers", int), ("d", int), ("layers", int), ("heads", int), ("ff", int), ("head", int), ("batch", int),
-                       ("k-spec", int), ("lr", float), ("dropout", float), ("late", int), ("warmup", int), *cut_options):
+                       ("k-spec", int), ("lr", float), ("dropout", float), ("late", int), ("entropy", int), ("warmup", int), *cut_options):
         t.add_argument(f"--{name}", type=kind, default=None)
     t.add_argument("--init", default=None, help="a second phase: the checkpoint to start from")
     t.add_argument("--contrast", type=float, default=0.0, help="the weight of the contrastive loss of a second phase")
@@ -1527,7 +1559,8 @@ def cli(argv=None) -> None:
     elif a.cmd == "pick":
         pick(a.fold, a.source, a.out)
     else:
-        names = ("dg", "gnn_layers", "d", "layers", "heads", "ff", "head", "batch", "k_spec", "lr", "dropout", "late", "warmup", *cut_names)
+        names = ("dg", "gnn_layers", "d", "layers", "heads", "ff", "head", "batch", "k_spec", "lr", "dropout", "late", "entropy", "warmup",
+                 *cut_names)
         over = {k: getattr(a, k) for k in names if getattr(a, k) is not None}
         train(a.cache, a.folds, a.out, a.copy, a.structs, a.neg, a.minutes, a.steps, a.workers, a.seed, None if a.init else Config(**over), a.device,
               a.eval_minutes, a.select, a.rank_select, a.limit, keep_every=a.keep_every, init=a.init, over=over if a.init else None,
