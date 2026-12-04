@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--fast] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -44,6 +44,10 @@
 #               folder of its own (kout-...-eXX). Not with gen or chain4g. The list compared with the cluster's is
 #               the one without them.
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
+#   --fast      the fast commit: outside Kaggle's scoring run the kernel only checks what it attaches and writes as its
+#               submission the list the cluster rehearsed with the pack, in minutes; the scoring run makes the list
+#               itself. Nothing of that run is checked here (its log cannot be read): for a pack whose kind of list
+#               has already run whole on Kaggle with this wheel. Not with gen
 #   --no-wheel  the wheel on Kaggle is already this working tree's (a second list right after the first)
 #   --resume V  version V of the kernel is already running or done: wait for it, check it, submit it
 #   --run NAME  the pack of ZENC_RUN=NAME (dataset casmi26-zero-NAME, kernels casmi26-z-LIST-NAME)
@@ -61,12 +65,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS=""
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--fast] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
     --submit) SUBMIT=1; shift ;;
+    --fast) FAST=1; shift ;;
     --no-wheel) WHEEL=0; shift ;;
     --resume) RESUME="${2:-}"; WHEEL=0; shift 2 ;;
     --run) RUN="${2:-}"; shift 2 ;;
@@ -137,6 +142,13 @@ fi
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
 say() { printf '\n==> %s\n' "$*"; }
+# the fast commit: outside the scoring run the kernel writes the list the cluster rehearsed, so there is a list to check only on the cluster
+FAST_PY=False
+if (( FAST )); then
+  [[ -n "$BASE" ]] || { echo "--fast is for a list the cluster rehearsed with the pack: not gen"; exit 2; }
+  FAST_PY=True
+fi
+
 VERSION=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
 DATASET=$(uv run python -c "import json;print(json.load(open('kaggle/code-dataset/dataset-metadata.json'))['id'])")
 OWNER="${DATASET%%/*}"
@@ -215,10 +227,10 @@ if [[ -z "$RESUME" ]]; then
   sed -e "s/^LIST = .*/LIST = \"$LIST\"/" -e "s/^PACK = .*/PACK = \"$PACK\"/" -e "s/^AT = [0-9]*/AT = $AT/" -e "s/^TAKE = [0-9]*/TAKE = $TAKE/" \
     -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
     -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
-    -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" \
+    -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
     kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?)$" "$K/zero.py") != 12 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS and DOCS lines to set"; exit 1
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?)$" "$K/zero.py") != 13 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS and FAST lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
@@ -260,7 +272,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -319,6 +331,28 @@ say "$KERNEL v$VER: checks"
 ok=0
 expect() { if grep -qF -- "$2" "$TXT"; then echo "  ok    $1"; else echo "  FAIL  $1 (no: $2)"; ok=1; fi; }
 refuse() { if grep -qF -- "$2" "$TXT"; then echo "  FAIL  $1 (found: $2)"; ok=1; else echo "  ok    $1"; fi; }
+if (( FAST )); then   # the fast commit: what the kernel attaches, and the cluster's list as its submission
+  expect "the code of the wheel built here" "ZINFER code $CODE "
+  expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
+  if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
+  expect "the list asked for" "ZINFER list $LIST "
+  if [[ -n "$MASS" ]]; then expect "the mass evidence was asked" "| mass $MASS"; fi
+  if [[ -n "$DOCS" ]]; then
+    expect "the documentation was asked" "| docs $DOCS"
+    expect "the documentation's table is attached" "ZINFER documentation table: "
+  fi
+  if [[ -n "$AFTER" ]]; then expect "the steps after the gate were asked" "| after the gate: $AFTER"; fi
+  if (( G5 )); then
+    expect "the generator as the cluster wrote it" "gen.pt of the size the cluster wrote"
+    refuse "the kernel had a GPU" "GPU: NONE"
+  fi
+  expect "the fast commit wrote the cluster's list" "ZINFER FAST: outside Kaggle's scoring run"
+  refuse "the fast commit was possible" "ZINFER FAST not possible"
+  expect "submission written" "ZINFER SUBMISSION written"
+  expect "the run reached its end" "ZINFER DONE list $LIST"
+  refuse "no error" "Traceback"
+  echo "  note  a fast commit: the list is made in Kaggle's scoring run, whose log cannot be read; nothing of it was checked here"
+else
 expect "the code of the wheel built here" "ZINFER code $CODE "
 expect "the pack as the cluster wrote it" "files, each of the size the cluster wrote"
 if (( GATED )); then expect "the PubChem table the bench ranked" "structures, the bench's table"; fi
@@ -384,6 +418,7 @@ refuse "no failed step" "FAILED"
 refuse "no fallback" "FALLBACK"
 refuse "every step had its time" "TIME SHORT"
 refuse "no error" "Traceback"
+fi
 [[ -s "$OUTDIR/submission.csv" ]] || { echo "  FAIL  no submission.csv among the kernel's output"; ok=1; }
 uv run python - "$OUTDIR/zinfer.json" <<'EOF' || true   # how long it took, against the time the kernel gives itself
 import json

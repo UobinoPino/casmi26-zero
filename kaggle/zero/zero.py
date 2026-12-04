@@ -27,6 +27,9 @@ ranker reads; the list compared with the cluster's is then the one the gate left
 MASS and DOCS are evidence weighed into every candidate's chance before the list is cut (casmi26.zero.evid): the weight
 of the candidate's mass error against the instrument's, and the weight of its documentation in PubChem inside the sets
 K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then the one without them.
+FAST is the fast commit: outside Kaggle's scoring run the kernel checks what it attaches and writes as its submission
+the list the cluster rehearsed on the visible test with this pack (rehearsal_<list>.csv), in minutes; the scoring run
+makes the list itself. Its log cannot be read: nothing of that run is checked before the board's number.
 
 A molecule that breaks a step loses that step and is counted. A step that breaks as a whole stops the run: the log of
 a scoring run cannot be read, so a list that lacks one of its lanes would be taken on the board for the pipeline's
@@ -65,6 +68,7 @@ RERANK = -1.0                                                               # 0 
 AFTER = ""                                                                  # steps after the gate (casmi26.zero.after), like "net,uniq"
 MASS = 0.0                                                                  # the weight of the mass evidence (casmi26.zero.evid; 0: not read)
 DOCS = ""                                                                   # the documentation's weight inside K and P: "0.3", "K:0.2,P:0.4" ("": not read)
+FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
 INSIDE = LIST == "chain5"                                                   # lane 5 inside chain4: the writings join the set D, the rankers read them
@@ -171,7 +175,24 @@ print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" +
       + (f" | docs {DOCS}" if DOCS else "") + (f" | after the gate: {AFTER}" if AFTER else ""), flush=True)
 info = None
 writings, broke5 = None, 0
-if INSIDE:                                                    # the generator writes first: the set D waits for its writings
+fast = False
+if FAST and not RERUN and BASE is not None:                   # the fast commit: the list is the one the cluster rehearsed
+    try:
+        there = pack / f"rehearsal_{BASE}.csv"
+        theirs = pd.read_csv(there)
+        ids = pq.read_table(test, columns=["molecule_id"]).column("molecule_id").to_pylist()
+        if list(theirs.columns) != ["molecule_id", "smiles"] or len(theirs) != len(set(ids)) or set(theirs["molecule_id"]) != set(ids):
+            raise ValueError(f"{there.name} is not a list of the visible test's {len(set(ids)):,} molecules")
+        OUT.parent.mkdir(parents=True, exist_ok=True)
+        OUT.write_bytes(there.read_bytes())
+        fast, info = True, {"molecules": int(len(theirs)), "failed": []}
+        print(f"ZINFER FAST: outside Kaggle's scoring run the submission is the list the cluster rehearsed with this pack "
+              f"({there.name}, {len(theirs):,} molecules); the scoring run makes the list itself, and nothing of it is checked here",
+              flush=True)
+        print(f"ZINFER SUBMISSION written: {OUT.parent.name}/{OUT.name} ({len(theirs):,} molecules, the cluster's list {BASE})", flush=True)
+    except Exception as err:  # noqa: BLE001
+        print(f"ZINFER FAST not possible ({type(err).__name__}: {err}): the kernel makes the list itself", flush=True)
+if INSIDE and not fast:                                                    # the generator writes first: the set D waits for its writings
     from casmi26.zero import lane5  # noqa: E402
 
     try:
@@ -182,7 +203,7 @@ if INSIDE:                                                    # the generator wr
         traceback.print_exc()
         print(f"ZINFER FALLBACK: lane 5 failed as a whole ({type(err).__name__}: {err}): the list is {BASE} without the generator's "
               "writings", flush=True)
-if BASE is not None:
+if BASE is not None and not fast:
     # with lane 5 after it, the list is made on the CPU: the very list its own kernel writes, whatever this machine has
     info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=BASE, procs=cores, errors="molecule",
                      hours=max(left() - (GEN_HOURS if LANE5 and not INSIDE else 0.0), 0.001), device="cpu" if LANE5 else None,
@@ -208,7 +229,7 @@ if BASE is not None:
         print(f"ZINFER rehearsal: could not be compared ({type(err).__name__}: {err})", flush=True)
 
 broke = (len(info["failed"]) if info else 0) + broke5
-if LANE5 and not INSIDE:
+if LANE5 and not INSIDE and not fast:
     from casmi26.zero import lane5  # noqa: E402
 
     if BASE is None:                                          # the writings alone: nothing stands behind them
