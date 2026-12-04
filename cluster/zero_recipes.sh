@@ -57,6 +57,7 @@
 #   s4    s2a trained and read with the entropy similarity in the place of the cosine (casmi26.zero.sim --entropy 1):
 #         what is predicted where no peak is, and what is measured and not predicted, are counted in full. A second
 #         phase on it (ZDUO_S3_FROM=s4) keeps that similarity
+#   s4l   the long contrastive phase from s4 (120 minutes, 3 negatives); s4x the same for 240 minutes
 recipe() {
   local item="$1" kind name seed="" half="" learn="--k-hard 24 --np-weight 3 --hide-inst 0.15" i
   local wide="--dg 256 --gnn-layers 6 --d 256 --layers 4 --ff 768 --head 384"
@@ -92,6 +93,10 @@ recipe() {
     sim:s3n)  R_MIN=120; R_INIT="${ZDUO_S3_FROM:-s2}"
               R_ARGS="--contrast 1 --c-neg 8 --c-drop 0.04 --lr 1e-4 --warmup 100 --eval-minutes 6 --rank-select 600" ;;
     sim:s4)   R_MIN=150; R_ARGS="$give --entropy 1"; R_ALTS=("$R_ARGS --batch 64") ;;
+    sim:s4l)  R_MIN=120; R_INIT="s4"
+              R_ARGS="--contrast 1 --c-neg 3 --c-drop 0.04 --lr 1e-4 --warmup 100 --eval-minutes 6 --rank-select 600" ;;
+    sim:s4x)  R_MIN=240; R_INIT="s4"
+              R_ARGS="--contrast 1 --c-neg 3 --c-drop 0.04 --lr 1e-4 --warmup 100 --eval-minutes 8 --rank-select 600" ;;
     sim:s3t)  R_MIN=20; R_INIT="${ZDUO_S3_FROM:-s2}"; R_ARGS="--only-inst timstof --lr 1e-4 --warmup 100 --eval-minutes 3" ;;
     *) return 1 ;;
   esac
@@ -109,4 +114,4 @@ recipe() {
   fi
   return 0
 }
-RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:e3s enc:e3b enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3l sim:s2l sim:s3n sim:s3t sim:s4 (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"
+RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:e3s enc:e3b enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3l sim:s2l sim:s3n sim:s3t sim:s4 sim:s4l sim:s4x (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"
