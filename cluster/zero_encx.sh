@@ -16,6 +16,8 @@
 # While it trains, from the login node: tail -2 /work/$USER/casmi-results/zero/encx/h0.log
 # ZENC_RUN=name keeps another run's results apart; ZENC_ARGS changes the model (not --k-hard nor --sim-share: a half
 # cannot hold what those tables were built with); ZENC_DRAWS is the number of conditions written per molecule (4).
+# ZENC_DEVICES names the GPUs to use when others fill some of the node's (ZENC_DEVICES=1: the second one only, the
+# two halves one after the other; ZENC_DEVICES="1 0": half 0 on GPU 1).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -37,6 +39,18 @@ echo "== 1 environment"
 zero_env || { echo "ZENC FAILED: the environment with torch could not be built on $(hostname)"; exit 1; }
 gpus="${ZENC_GPUS:-$("$ZPY" -c 'import torch; print(torch.cuda.device_count())')}"
 [ "${gpus:-0}" -ge 1 ] || [ "${ZENC_CPU:-0}" = 1 ] || { echo "ZENC FAILED: torch sees no GPU on $(hostname)"; exit 1; }
+devs=(${ZENC_DEVICES:-0 1})
+for d in "${devs[@]}"; do case "$d" in ''|*[!0-9]*) echo "ZENC FAILED: ZENC_DEVICES names GPUs by number (ZENC_DEVICES=1), not '$d'"; exit 2 ;; esac; done
+if [ -n "${ZENC_DEVICES:-}" ]; then
+  [ "${#devs[@]}" -le 2 ] || { echo "ZENC FAILED: ZENC_DEVICES names one GPU or two"; exit 2; }
+  gpus="${#devs[@]}"; echo "the GPUs asked for: ${devs[*]}"
+  if [ "${ZENC_CPU:-0}" != 1 ]; then
+    for d in "${devs[@]}"; do
+      "$ZPY" -c 'import sys, torch; f, t = torch.cuda.mem_get_info(int(sys.argv[1])); print(f"GPU {sys.argv[1]}: {f / 2**30:.1f} GB free of {t / 2**30:.1f}")' "$d" \
+        || { echo "ZENC FAILED: GPU $d cannot be read on $(hostname)"; exit 1; }
+    done
+  fi
+fi
 
 echo "== 2 data"
 co=""; for f in "$DBW/coconut.parquet" "$DBS/coconut.parquet" "$W/coconut.parquet" "$HOME/casmi-db/coconut.parquet"; do [ -s "$f" ] && { co="$f"; break; }; done
@@ -58,7 +72,7 @@ half() {   # gpu half minutes out [more arguments]
 echo "== 3 rehearsal"
 if [ "${ZENC_REHEARSAL:-1}" = 1 ]; then
   rm -f "$S/held_cond.npz"
-  half 0 0 "${ZENC_REHEARSAL_MINUTES:-1.5}" "$S" --eval-minutes 0.5 --select 300 > "$R/rehearsal.log" 2>&1
+  half "${devs[0]}" 0 "${ZENC_REHEARSAL_MINUTES:-1.5}" "$S" --eval-minutes 0.5 --select 300 > "$R/rehearsal.log" 2>&1
   rc=$?
   grep -E "^\[zenc.*(steps/s|parameters|cross-fit)" "$R/rehearsal.log" | tail -4
   [ "$rc" = 0 ] && [ -s "$S/held_cond.npz" ] || { tail -40 "$R/rehearsal.log"; echo "ZENC FAILED: the rehearsal (nothing was trained; whole output in $R/rehearsal.log)"; exit 1; }
@@ -72,13 +86,13 @@ echo "== 4 training: $MIN minutes per half, $WK workers each (follow with: tail 
   done ) &
 beat=$!
 if [ "${gpus:-0}" -ge 2 ]; then
-  half 0 0 "$MIN" "$O/h0" > "$R/h0.log" 2>&1 & p1=$!
-  half 1 1 "$MIN" "$O/h1" > "$R/h1.log" 2>&1 & p2=$!
+  half "${devs[0]}" 0 "$MIN" "$O/h0" > "$R/h0.log" 2>&1 & p1=$!
+  half "${devs[1]}" 1 "$MIN" "$O/h1" > "$R/h1.log" 2>&1 & p2=$!
   wait "$p1"; r1=$?; wait "$p2"; r2=$?
 else
   echo "one device only: the two halves run one after the other"
-  half 0 0 "$MIN" "$O/h0" > "$R/h0.log" 2>&1; r1=$?
-  half 0 1 "$MIN" "$O/h1" > "$R/h1.log" 2>&1; r2=$?
+  half "${devs[0]}" 0 "$MIN" "$O/h0" > "$R/h0.log" 2>&1; r1=$?
+  half "${devs[0]}" 1 "$MIN" "$O/h1" > "$R/h1.log" 2>&1; r2=$?
 fi
 pkill -P "$beat" 2>/dev/null; kill "$beat" 2>/dev/null; wait "$beat" 2>/dev/null
 
