@@ -136,3 +136,20 @@ def test_the_library_promotes_the_best_match_of_a_list():
     assert evid.promoted(group, lib, 0.6).tolist() == [True, False, False, True, True, False, False, True]   # a tie: each of them
     assert not evid.promoted(group, np.full(8, np.nan), 0.0).any()                                           # nobody measured: nobody promoted
     assert evid.promoted(group[::-1].copy(), lib[::-1].copy(), 0.8).tolist() == [True, False, False, False, False, False, False, True]
+
+
+def test_how_natural_a_candidate_looks():
+    from casmi26.zero import nplike
+
+    glycoside = "C[C@H]1O[C@@H](O[C@@H]2[C@@H](O)[C@H](O)[C@@H](CO)O[C@H]2Oc2cc(O)c3c(c2)OC(c2ccc(O)cc2)CC3=O)[C@H](O)[C@H](O)[C@H]1O"
+    sulfonamide = "FC(F)(F)c1ccc(Cl)cc1S(=O)(=O)N"
+    got = nplike.scores([glycoside, sulfonamide, "not a structure", None, glycoside])
+    assert got[0] > 1.0 and got[1] < -1.0                      # a flavonoid glycoside is natural, a fluorinated sulfonamide is not
+    assert np.isnan(got[2]) and np.isnan(got[3]) and got[4] == got[0]
+    assert np.allclose(nplike.scores([glycoside, sulfonamide] * 3, procs=2)[:2], got[:2])        # the same in several processes
+    assert np.isnan(nplike.scores([None, ""])).all()
+    # as evidence: cut at the ends; a candidate without a score takes its list's mean, a list without any takes 0
+    e = nplike.evidence([5.0, -4.0, np.nan, np.nan, np.nan, 1.0], ["a", "a", "a", "b", "b", "c"])
+    assert np.allclose(e, [3.0, -3.0, 0.0, 0.0, 0.0, 1.0])
+    e = nplike.evidence([2.0, np.nan, 0.0], ["a", "a", "a"])
+    assert np.allclose(e, [2.0, 1.0, 0.0])

@@ -20,6 +20,11 @@ lab    What the two are worth on the bench, on the files of Phase 1 (out of fold
        read for the mass (their precursor is computed), and the documentation is worth more on the bench than on a test
        of molecules nobody published a spectrum of (the module text of casmi26.zero.docs): gold and silver are the roles
        to read, the board has the last word.
+       The lab also measures how much a candidate looks like a natural product (casmi26.zero.nplike: RDKit's
+       NP-likeness, cut at -3 and +3, added inside every set at NP_WEIGHTS), which no list for Kaggle applies yet either:
+       the test is natural products and no column of the rankers says what kind of molecule a candidate is. Gold is the
+       role to read (the molecules Enveda measured as natural products). Silver says nothing here: the split chose its
+       molecules by this very number (NP-likeness above 0), so there the evidence gains by construction.
        The lab also measures a promotion from the library, which no list for Kaggle applies yet: the candidate of a list
        that the reference spectra match best, when that match is LIB_FROM or more, takes LIB_ODDS times its chance (at
        1000 it is first unless the list was all but sure of another). The rankers read the same similarity as columns;
@@ -46,6 +51,7 @@ MU_RANGE, SIGMA_RANGE = (-4.0, 1.0), (0.8, 2.0)
 WINDOW = 10.0                        # an error beyond this is not this instrument's (the sets are cut at 10 ppm): the fit does not read it
 DOCS_PPM = 12.0                      # the documentation's rows are read this far around a query's mass
 DOCS_KINDS = ("K", "P")
+NP_WEIGHTS = (0.25, 0.5, 1.0)        # the lab's NP-likeness: what one unit of it is worth inside a set, in the score's units
 LIB_FROM = (0.9, 0.8, 0.7, 0.6)      # the lab's promotion from the library: the similarities from which the best match is promoted
 LIB_ODDS = (1000.0, 20.0)            # ... and by how much its chance grows (1000: to the first place; 20: a strong push)
 
@@ -196,7 +202,7 @@ def line(name: str, r: dict, plain: dict | None = None) -> str:
     return text
 
 
-def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1, lib_from=LIB_FROM) -> dict:
+def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1, lib_from=LIB_FROM, np_weights=NP_WEIGHTS) -> dict:
     from casmi26.zero import gate, rank
     from casmi26.zero import docs as zdocs
 
@@ -229,7 +235,7 @@ def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1, lib_from=LIB_FRO
             parts.append((s, lp if across is None else lp + across[cut[j]:cut[j + 1]]))
         return rank.shortlist(parts)
 
-    res: dict = {"rank": str(rank_dir), "kinds": kinds, "priors": prior, "temperatures": temp, "variants": {}, "mass": {}, "docs": {}, "lib": {}}
+    res: dict = {"rank": str(rank_dir), "kinds": kinds, "priors": prior, "temperatures": temp, "variants": {}, "mass": {}, "docs": {}, "lib": {}, "np": {}}
     print("ZEVID MRR@25 out of fold by role and world, then (>) what the list would score on the board if the worlds' shares are right; "
           "at the end of a line, what it changes on that board against the list of Phase 1", flush=True)
     rows0 = listed()
@@ -310,6 +316,39 @@ def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1, lib_from=LIB_FRO
         pops = {}
         print("ZEVID no table of the documentation given (--docs): the mass alone", flush=True)
 
+    # ---- how much a candidate looks like a natural product: the answers against the others, then the lists
+    if np_weights:
+        from casmi26.zero import nplike
+
+        raw = {k: nplike.scores(sets[k].t["smiles"].to_numpy(dtype=object), procs) for k in kinds}
+        nat = {k: nplike.evidence(raw[k], np.repeat(np.arange(len(sets[k].sizes)), sets[k].sizes)) for k in kinds}
+        _log(f"NP-likeness: {sum(len(v) for v in raw.values()):,} candidates, {sum(int(np.isfinite(v).sum()) for v in raw.values()):,} scored", start)
+        for k in kinds:
+            y, r_of = sets[k].y > 0, np.repeat(sets[k].role, sets[k].sizes)
+            res["np"][k] = {}
+            for r in ("gold", "silver", "bronze"):
+                a, o = raw[k][y & (r_of == r)], raw[k][~y & (r_of == r)]
+                a, o = a[np.isfinite(a)], o[np.isfinite(o)]
+                if not len(a) or not len(o):
+                    continue
+                res["np"][k][r] = {"answers": int(len(a)), "answers_median": round(float(np.median(a)), 3), "answers_above_0": round(float((a > 0).mean()), 4),
+                                   "others_median": round(float(np.median(o)), 3), "others_above_0": round(float((o > 0).mean()), 4)}
+                g = res["np"][k][r]
+                print(f"ZEVID np {k} {r}: of {g['answers']:,} answers {g['answers_above_0']:.1%} look like a natural product (NP-likeness above 0; "
+                      f"median {g['answers_median']:+.2f}); of the other candidates {g['others_above_0']:.1%} (median {g['others_median']:+.2f})", flush=True)
+        print("ZEVID np: gold is the role to read in the lines below; silver was chosen by this number (NP-likeness above 0) and gains by "
+              "construction", flush=True)
+        for w in np_weights:
+            said(f"np, every set {w:g}", judge(listed(inside={k: w * nat[k] for k in kinds})))
+        mid = sorted(np_weights)[len(np_weights) // 2]
+        if len(kinds) > 1:
+            for k in kinds:
+                said(f"np, {k} alone {mid:g}", judge(listed(inside={k: mid * nat[k]})))
+        if best_mass is not None and pops:
+            for w in np_weights:
+                said(f"mass, docs 0.3 and np {w:g}",
+                     judge(listed(inside={k: w * nat[k] + (0.3 * pops[k] if k in pops else 0.0) for k in kinds}, across=best_mass)))
+
     # ---- the library: how often a list's best match is the answer, then the lists with that candidate promoted
     lib = whole["lib"].to_numpy(np.float64)
     if np.isfinite(lib).any():
@@ -353,8 +392,11 @@ def main() -> None:
     ap.add_argument("--procs", type=int, default=4)
     ap.add_argument("--lib-from", default=",".join(f"{x:g}" for x in LIB_FROM),
                     help="the lab's promotion from the library: the similarities from which a list's best match is promoted")
+    ap.add_argument("--np", default=",".join(f"{x:g}" for x in NP_WEIGHTS),
+                    help="the lab's NP-likeness: what one unit of it is worth inside a set (several values: each is measured; '' leaves it out)")
     a = ap.parse_args()
-    lab(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, tuple(float(x) for x in a.lib_from.split(",") if x.strip()))
+    lab(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, tuple(float(x) for x in a.lib_from.split(",") if x.strip()),
+        tuple(float(x) for x in a.np.split(",") if x.strip()))
 
 
 if __name__ == "__main__":
