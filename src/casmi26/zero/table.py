@@ -20,6 +20,13 @@ candidate of the set). A derivative also has how it was made (DER): the rules be
 parents give it, where the encoder puts its parent. A writing has what the generator says of it (GEN): the
 log-probability it gave the writing and the log of its place among the query's writings; a derivative the generator
 wrote too has both.
+With --specnb (the folder of casmi26.zero.specnb: the molecules of the training file whose spectra look like the query's
+when a group may have changed) a candidate also has how alike it is to those neighbours (ANA): a_best, the best of
+similarity x Tanimoto over the query's first NB_TOP neighbours, a_mean, the mean Tanimoto weighted by the similarity
+squared, a_z, a_best against the others of the set. A neighbour says nothing of itself as a candidate: that is the
+library's evidence. And a derivative has d_pspec (PSPEC), the similarity of its parent's spectra to the query's: of the
+parents the encoder chose, the one whose spectrum shares the query's fragments, moved by a group, is the likelier one.
+In world A the molecule's own spectra are a neighbour too, as they will be on the test; in the others they are not.
 
 Offline the table is built per world (casmi26.zero.bench): B, C and D as the lanes hid them, and A, which is B with
 the library evidence of the molecule's own spectra, for the molecules that live in it. A candidate is the answer when
@@ -27,7 +34,11 @@ its InChIKey first block is one of the answer's in the training file, or its met
 it) is the answer's; an answer that a set may not hold in its world is dropped and counted.
 
     python -m casmi26.zero.table --folds SPLIT --lanes BENCH --lib LIB --cache CACHE --out OUT [--frag FRAG] [--lane4 LANE4]
-        [--lane5 LANE5]
+        [--lane5 LANE5] [--specnb SPECNB]
+    python -m casmi26.zero.table --from RANK --specnb SPECNB --folds SPLIT --out OUT [--lane4 LANE4] [--procs 28]
+The second form adds the columns of --specnb to the table a run already has (RANK/table.parquet) and writes it to OUT:
+nothing else of the table is made again, so the rankers of OUT against the ones of RANK say what the columns are worth.
+--lane4 (the folder the table's set D came from) says which parent a derivative has: without it, no d_pspec.
 Writes OUT/table.parquet (mol, world, set, lane, key14, smiles, y, role, fold, gid and the columns) and OUT/table.json.
 With --frag (the folder of casmi26.zero.frag) the table also holds mass_ppm, the structure's mass against the query's:
 it is not a ranker's column, because a library that files the computed precursor instead of the measured one makes it
@@ -67,11 +78,15 @@ SIM = ["s", "s_z"]                                        # casmi26.zero.sim's c
 # the mean weighted by their peaks, the distance from the best of the set and the log of the place in it
 SIM2 = ["s_max", "s_min", "s_w", "s_gap", "s_lr"]
 SDIS = ["s_dis"]                                          # with two simulators or more: how far apart their cosines are
+ANA = ["a_best", "a_mean", "a_z"]                         # casmi26.zero.specnb: the candidate against the query's neighbours by spectrum
+PSPEC = ["d_pspec"]                                       # ... and the spectra of a derivative's parent against the query's
+NB_TOP = 20                                               # the neighbours a candidate is compared with
 # columns a table has only when the bench ran their job
-OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN}
-ONLY = {"gen": ("P", "D")}                                # an optional group that only some sets have: the others' rankers do not read it
+OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN, "ana": ANA, "pspec": PSPEC}
+ONLY = {"gen": ("P", "D"), "pspec": ("D",)}               # an optional group that only some sets have: the others' rankers do not read it
 UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
-      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap", "g_score"}
+      "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap", "g_score",
+      "a_best", "a_mean", "a_z", "d_pspec"}
 # log of the rank, cleavages a peak needs, rules from the parent, rank of the parent, place among the writings: the lower, the better
 DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr"}
 LANE_OF = {"K": 2, "P": 3, "D": 4}
@@ -213,6 +228,121 @@ def sim_more(gid: np.ndarray, s) -> dict:
     return {"s_gap": (s - first).astype(np.float32), "s_lr": np.log(rank).astype(np.float32)}
 
 
+def analog_columns(fps: np.ndarray, nb_fps: np.ndarray, nb_sim, same=None) -> dict:
+    """a_best and a_mean of candidates (packed fingerprints [n, bytes]) against a query's neighbours by spectrum (their
+    packed fingerprints [m, bytes] and similarities [m]). same [n, m]: True where the neighbour is the candidate
+    itself, which says nothing of itself. NaN for a candidate no neighbour is left for."""
+    n, m = len(fps), len(nb_fps)
+    if not n or not m:
+        return {"a_best": np.full(n, np.nan, np.float32), "a_mean": np.full(n, np.nan, np.float32)}
+    a, b = np.unpackbits(fps, axis=1).astype(np.float32), np.unpackbits(nb_fps, axis=1).astype(np.float32)
+    inter = a @ b.T
+    tani = inter / np.maximum(a.sum(1)[:, None] + b.sum(1)[None, :] - inter, 1.0)
+    w = np.repeat(np.asarray(nb_sim, np.float64)[None, :], n, axis=0)
+    if same is not None:
+        w[np.asarray(same, bool)] = 0.0
+    has = (w > 0).any(1)
+    best = (w * tani).max(1)
+    mean = (w * w * tani).sum(1) / np.maximum((w * w).sum(1), 1e-12)
+    return {"a_best": np.where(has, best, np.nan).astype(np.float32), "a_mean": np.where(has, mean, np.nan).astype(np.float32)}
+
+
+def neighbour_columns(t: pd.DataFrame, nb: pd.DataFrame, smiles_of: dict, key_of: dict, procs: int = 1, top: int = NB_TOP) -> dict:
+    """ANA and PSPEC of every row of a table (mol, world, set, key14, smiles, gid; parent, the key of a derivative's
+    parent, where the table has the set D) from the neighbours by spectrum (casmi26.zero.specnb: mol, nb, own, sim).
+    smiles_of, key_of: the structure and the InChIKey first block of a molecule of the training file. The molecule's
+    own spectra are a neighbour in world A only."""
+    from casmi26.zero import fp as zfp
+
+    n = len(t)
+    out = {c: np.full(n, np.nan, np.float32) for c in (*ANA, *PSPEC)}
+    nb = nb[nb["mol"].isin(set(t["mol"]))]
+    if not n or not len(nb):
+        return out
+    nb = nb.sort_values(["mol", "sim"], ascending=[True, False], kind="stable")
+    own, near = nb[nb["own"].to_numpy(bool)], nb[~nb["own"].to_numpy(bool)]
+    near = near[near.groupby("mol", sort=False).cumcount() < top]
+    used = pd.concat([near, own], ignore_index=True)
+    names = sorted(set(used["nb"]))
+    nfp, nok = zfp.packed_many([smiles_of.get(x, "") or "" for x in names], procs)
+    place = {x: j for j, x in enumerate(names) if nok[j]}
+    code, uniq = pd.factorize(t["smiles"])
+    cfp, cok = zfp.packed_many([x if isinstance(x, str) else "" for x in uniq], procs)
+    world, key = t["world"].to_numpy(dtype=object), t["key14"].to_numpy(dtype=object)
+    rows_of = t.groupby("mol", sort=False).indices
+    for mol, g in used.groupby("mol", sort=False):
+        g = g[g["nb"].isin(place)]
+        rows = rows_of.get(mol)
+        if rows is None or not len(g):
+            continue
+        fps, sim, is_own = nfp[[place[x] for x in g["nb"]]], g["sim"].to_numpy(np.float64), g["own"].to_numpy(bool)
+        keys = np.array([key_of.get(x) for x in g["nb"]], dtype=object)
+        u, inv = np.unique(code[rows], return_inverse=True)
+        first = np.zeros(len(u), np.int64)
+        first[inv] = np.arange(len(rows))                                # a row of each structure: its key
+        same = key[rows][first][:, None] == keys[None, :]
+        for in_a in (False, True):                                       # world A reads the molecule's own spectra too
+            sel = rows[(world[rows] == "A") == in_a]
+            if not len(sel):
+                continue
+            got = analog_columns(cfp[u], fps, np.where(is_own & (not in_a), 0.0, sim), same)
+            at = inv[(world[rows] == "A") == in_a]
+            for c in ("a_best", "a_mean"):
+                out[c][sel] = np.where(cok[u][at], got[c][at], np.nan)
+    starts, sizes = groups(t["gid"].to_numpy())
+    out["a_z"] = (_spread(out["a_best"].astype(np.float64), starts, sizes) if n else out["a_best"]).astype(np.float32)
+    if "parent" in t.columns:                                            # the parent's spectra against the query's
+        mol_of = {k: m for m, k in key_of.items()}
+        d = pd.DataFrame({"mol": t["mol"].to_numpy(dtype=object), "nb": t["parent"].map(mol_of).to_numpy(dtype=object)})
+        seen = d.merge(nb.loc[~nb["own"].to_numpy(bool), ["mol", "nb", "sim"]].drop_duplicates(["mol", "nb"]), on=["mol", "nb"], how="left")["sim"]
+        mine = d.merge(own[["mol", "nb", "sim"]].drop_duplicates(["mol", "nb"]), on=["mol", "nb"], how="left")["sim"]
+        value = np.where((world == "A") & mine.notna().to_numpy(), mine.to_numpy(np.float64), seen.to_numpy(np.float64))
+        out["d_pspec"] = np.where((t["set"] == "D").to_numpy(), value, np.nan).astype(np.float32)
+    return out
+
+
+def _analog_info(t: pd.DataFrame, nb: pd.DataFrame, specnb, panel_size: int) -> dict:
+    return {"dir": str(specnb), "molecules": int(nb.loc[nb["mol"].isin(set(t["mol"])), "mol"].nunique()), "panel": int(panel_size),
+            "with_value": {kind: round(float(t.loc[t["set"] == kind, "a_best"].notna().mean()), 4) for kind in sorted(set(t["set"]))},
+            "parents_with_value": round(float(t.loc[t["set"] == "D", "d_pspec"].notna().mean()), 4) if (t["set"] == "D").any() else None,
+            "sets": {"a_best": first_place(t, "a_best")}}
+
+
+def add_neighbours(rank_dir, specnb, folds, out, lane4=None, procs: int = 1) -> pd.DataFrame:
+    """The table of a run (rank_dir/table.parquet) with the columns of the neighbours by spectrum added (ANA, and PSPEC
+    when lane4, the folder the table's derivatives came from, says which parent each has), written to `out` with the
+    table's note. The rows, their order and every other column are the run's."""
+    start = time.time()
+    rank_dir, folds = Path(rank_dir), Path(folds)
+    t = pd.read_parquet(rank_dir / "table.parquet")
+    info = json.loads((rank_dir / "table.json").read_text())
+    t = t.drop(columns=[c for c in (*ANA, *PSPEC) if c in t.columns])
+    nb = pd.read_parquet(Path(specnb) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
+    mols = pd.read_parquet(folds / "molecules.parquet", columns=["mol", "smiles", "parent", "inchikey14"])
+    smiles_of = {m: (b if isinstance(b, str) and b else a) for m, a, b in zip(mols["mol"], mols["smiles"], mols["parent"])}
+    if lane4 and (t["set"] == "D").any():
+        d = pd.read_parquet(Path(lane4) / "lane4_rows.parquet", columns=["mol", "world", "key14", "parent"]).drop_duplicates(["mol", "world", "key14"])
+        d = pd.concat([d, d[d["world"] == "B"].assign(world="A")], ignore_index=True)        # world A is B with the molecule's own spectra
+        n = len(t)
+        t = t.merge(d, on=["mol", "world", "key14"], how="left")
+        assert len(t) == n
+        t["parent"] = t["parent"].where(t["set"] == "D")
+    for name, v in neighbour_columns(t, nb, smiles_of, dict(zip(mols["mol"], mols["inchikey14"])), procs).items():
+        t[name] = v
+    t = t.drop(columns=[c for c in ("parent",) if c in t.columns])
+    info["analog"] = _analog_info(t, nb, specnb, int((pd.read_csv(folds / "panel.csv", usecols=["mol", "fold"])["fold"] != -1).sum()))
+    if not lane4:                                                        # nobody said which parent a derivative has: no column, not an empty one
+        t = t.drop(columns=PSPEC)
+    info["analog"]["from"] = str(rank_dir)
+    info["analog"]["seconds"] = round(time.time() - start, 1)
+    t.attrs["info"] = info
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    t.to_parquet(out / "table.parquet", index=False)
+    (out / "table.json").write_text(json.dumps(info, indent=1) + "\n")
+    return t
+
+
 def derived_columns(steps, votes, p_rank, p_score, score, path) -> dict:
     """The columns DER of derivatives, from what casmi26.zero.lane4 says of them (LANE4); NaN where it says nothing."""
     from casmi26.zero import derive
@@ -292,7 +422,8 @@ def query_facts(data, mols: list, max_spec: int = 8) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None, sims=None, judge=None, lane5=None) -> pd.DataFrame:
+def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane4=None, sims=None, judge=None, lane5=None, specnb=None,
+          procs: int = 1) -> pd.DataFrame:
     from casmi26.zero.encoder import Data
 
     start = time.time()
@@ -319,10 +450,10 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
         made = lane4_facts(lane4, panel, worlds)
         d = pd.read_parquet(Path(lane4) / "lane4_rows.parquet")
         d = d[d["mol"].isin(at) & d["world"].isin(worlds)] if len(d) else pd.DataFrame(columns=[*base, *LANE4])
-        d = derived_set(d, t, ["mol", "world", "key14"]).assign(set="D")[[*base, *LANE4]]
+        d = derived_set(d, t, ["mol", "world", "key14"]).assign(set="D")[[*base, *LANE4, *(["parent"] if specnb else [])]]
         for name, v in derived_columns(*(d[c].to_numpy() for c in LANE4)).items():
             d[name] = v
-        d = d[[*base, *DER]]
+        d = d[[*base, *DER, *(["parent"] if specnb else [])]]
         if lane5:                                                        # ... and what the generator wrote for the query, in every world
             g = pd.read_parquet(Path(lane5) / "lane5_rows.parquet")
             g = g[g["mol"].isin(at) & g["world"].isin(worlds)].assign(set="D")
@@ -391,6 +522,16 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     rel = relative(t["gid"].to_numpy(), t["s_fp"].to_numpy(), t["s_emb"].to_numpy(), scales, {c: t[c].to_numpy() for c in cols})
     for name, v in rel.items():
         t[name] = v
+    analog = None
+    if specnb:                                                           # the query's neighbours by spectrum
+        nb = pd.read_parquet(Path(specnb) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
+        mols = pd.read_parquet(folds / "molecules.parquet", columns=["mol", "smiles", "parent", "inchikey14"])
+        smiles_of = {m: (b if isinstance(b, str) and b else a) for m, a, b in zip(mols["mol"], mols["smiles"], mols["parent"])}
+        for name, v in neighbour_columns(t, nb, smiles_of, dict(zip(mols["mol"], mols["inchikey14"])), procs).items():
+            t[name] = v
+        analog = _analog_info(t, nb, specnb, len(panel))
+        t = t.drop(columns=[c for c in ("parent",) if c in t.columns])
+        del nb, mols
     judged = simulated = False
     if frag:                                                             # the same structure, the same values in every world
         fr = pd.read_parquet(Path(frag) / "frag_rows.parquet")
@@ -435,6 +576,8 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
                        "sets": {by: first_place(t, by) for by in ("s", "frag_pars", "logit")}}
         if sims:
             info["sim"]["simulators"] = list(sims)
+    if analog is not None:
+        info["analog"] = analog
     if made is not None:
         made["with_fragments"] = round(float(t.loc[t["set"] == "D", "frag_pars"].notna().mean()), 4) if frag and (t["set"] == "D").any() else None
         info["lane4"] = made
@@ -538,6 +681,13 @@ def lines(info: dict) -> list[str]:
                    + ("" if w.get("in_p") is None else f", and {w['in_p']:,} candidates of P it wrote too take its columns") + "; the answer is "
                    "among a molecule's writings in D for " + (", ".join(f"{n:,} molecules of world {k}" for k, n in w["answers"].items()) or "no molecule")
                    + ("" if w.get("with_fragments") is None else f"; {w['with_fragments']:.1%} of the writings have the pieces' evidence"))
+    if info.get("analog"):
+        a = info["analog"]
+        out.append(f"ZTABLE neighbours by spectrum ({a['dir']}): {a['molecules']:,} of {a['panel']:,} panel molecules have some; candidates with "
+                   "a value: " + ", ".join(f"{k} {v:.1%}" for k, v in a["with_value"].items())
+                   + ("" if a.get("parents_with_value") is None else f"; derivatives whose parent has one: {a['parents_with_value']:.1%}")
+                   + " | a_best alone puts the answer first (chance): "
+                   + ", ".join(f"{name} {d['first']:.3f} ({d['chance']:.3f})" for name, d in a["sets"]["a_best"].items()))
     out.append("ZTABLE world A: " + ", ".join(f"{r} {d['in_world_a']:,} of {d['molecules']:,}" for r, d in info["world_a"].items()))
     for r, d in info["query_mass_error_ppm"].items():
         out.append(f"ZTABLE query mass minus the structure's, ppm, {r} ({d['n']:,}): p05 {d['p05']:+.2f}, median {d['p50']:+.2f}, "
@@ -569,8 +719,10 @@ def lines(info: dict) -> list[str]:
 
 def cli(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--folds", required=True); ap.add_argument("--lanes", required=True); ap.add_argument("--lib", default=None)
-    ap.add_argument("--cache", required=True); ap.add_argument("--out", required=True); ap.add_argument("--frag", default=None)
+    ap.add_argument("--folds", required=True); ap.add_argument("--lanes", default=None); ap.add_argument("--lib", default=None)
+    ap.add_argument("--cache", default=None); ap.add_argument("--out", required=True); ap.add_argument("--frag", default=None)
+    ap.add_argument("--from", dest="start", default=None, metavar="RANK",
+                    help="a run's folder: its table.parquet gets the columns of --specnb and is written to --out; nothing else is made again")
     ap.add_argument("--lane4", default=None, help="the folder of casmi26.zero.lane4 run on the table's worlds: adds the set D")
     ap.add_argument("--lane5", default=None, help="the folder of casmi26.zero.lane5 rows (lane5_rows.parquet): the generator's writings "
                                                   "join the set D (needs --lane4)")
@@ -579,8 +731,19 @@ def cli(argv=None) -> None:
                          "say beyond it (s_max, s_min, s_w, s_gap, s_lr; s_dis with two or more)")
     ap.add_argument("--judge", default=None, metavar="NAME",
                     help="a judge of casmi26.zero.frag --judges: x is its score (without it, the score of the job's one judge)")
+    ap.add_argument("--specnb", default=None, help="the folder of casmi26.zero.specnb: the candidates against the query's neighbours by "
+                                                   "spectrum (a_best, a_mean, a_z) and a derivative's parent against the query (d_pspec)")
+    ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
-    t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4, sims=a.sims, judge=a.judge, lane5=a.lane5)
+    if a.start:
+        if not a.specnb:
+            ap.error("--from adds the columns of --specnb to a run's table: it needs --specnb")
+        t = add_neighbours(a.start, a.specnb, a.folds, a.out, a.lane4, a.procs)
+    else:
+        if not a.lanes or not a.cache:
+            ap.error("the table is built from --lanes and --cache (or, with --from, from a run's table)")
+        t = build(a.folds, a.lanes, a.lib, a.cache, a.out, frag=a.frag, lane4=a.lane4, sims=a.sims, judge=a.judge, lane5=a.lane5, specnb=a.specnb,
+                  procs=a.procs)
     for line in lines(t.attrs["info"]):
         print(line, flush=True)
 

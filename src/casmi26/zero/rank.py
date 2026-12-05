@@ -405,6 +405,11 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
                                                                                          {**priors, "D": prior_d["D_measured"]}))}
         with_d = got[f"lane 4 by {'its ranker' if d_by == 'ranker' else 'the encoder'}"]
         changes = {name: {role: change(r, main, role) for role in ("every", "gold")} for name, r in got.items()}
+        for name in ("ana", "pspec"):                         # what the neighbours by spectrum are worth to the derivatives' ranker
+            less_d = table.features("D", t.columns, without=(name,))
+            if less_d != feats_d:
+                s_d1, t_d1 = ranker(d, less_d, f"D_no_{name}")
+                measure(f"lane 4 by its ranker, without {name}", gated([(k, s_k, t_k), best_p, (d, s_d1, t_d1)], both))
 
     # ---- what a gate that read the sets could add: the same rankers, a gate that knows which set holds the answer
     head, presence = {}, {}
