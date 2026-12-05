@@ -247,6 +247,15 @@ def analog_columns(fps: np.ndarray, nb_fps: np.ndarray, nb_sim, same=None) -> di
     return {"a_best": np.where(has, best, np.nan).astype(np.float32), "a_mean": np.where(has, mean, np.nan).astype(np.float32)}
 
 
+def library_structures(molecules) -> tuple[dict, dict]:
+    """(smiles_of, key_of) of the training file's molecules, from the split's molecules.parquet (the pack holds the same
+    file): the structure a neighbour is compared by (its parent form, where the split has one) and its InChIKey first
+    block. The bench and a query file both read them here."""
+    m = pd.read_parquet(molecules, columns=["mol", "smiles", "parent", "inchikey14"])
+    smiles_of = {x: (b if isinstance(b, str) and b else a) for x, a, b in zip(m["mol"], m["smiles"], m["parent"])}
+    return smiles_of, dict(zip(m["mol"], m["inchikey14"]))
+
+
 def neighbour_columns(t: pd.DataFrame, nb: pd.DataFrame, smiles_of: dict, key_of: dict, procs: int = 1, top: int = NB_TOP) -> dict:
     """ANA and PSPEC of every row of a table (mol, world, set, key14, smiles, gid; parent, the key of a derivative's
     parent, where the table has the set D) from the neighbours by spectrum (casmi26.zero.specnb: mol, nb, own, sim).
@@ -318,8 +327,6 @@ def add_neighbours(rank_dir, specnb, folds, out, lane4=None, procs: int = 1) -> 
     info = json.loads((rank_dir / "table.json").read_text())
     t = t.drop(columns=[c for c in (*ANA, *PSPEC) if c in t.columns])
     nb = pd.read_parquet(Path(specnb) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
-    mols = pd.read_parquet(folds / "molecules.parquet", columns=["mol", "smiles", "parent", "inchikey14"])
-    smiles_of = {m: (b if isinstance(b, str) and b else a) for m, a, b in zip(mols["mol"], mols["smiles"], mols["parent"])}
     if lane4 and (t["set"] == "D").any():
         d = pd.read_parquet(Path(lane4) / "lane4_rows.parquet", columns=["mol", "world", "key14", "parent"]).drop_duplicates(["mol", "world", "key14"])
         d = pd.concat([d, d[d["world"] == "B"].assign(world="A")], ignore_index=True)        # world A is B with the molecule's own spectra
@@ -327,7 +334,7 @@ def add_neighbours(rank_dir, specnb, folds, out, lane4=None, procs: int = 1) -> 
         t = t.merge(d, on=["mol", "world", "key14"], how="left")
         assert len(t) == n
         t["parent"] = t["parent"].where(t["set"] == "D")
-    for name, v in neighbour_columns(t, nb, smiles_of, dict(zip(mols["mol"], mols["inchikey14"])), procs).items():
+    for name, v in neighbour_columns(t, nb, *library_structures(folds / "molecules.parquet"), procs).items():
         t[name] = v
     t = t.drop(columns=[c for c in ("parent",) if c in t.columns])
     info["analog"] = _analog_info(t, nb, specnb, int((pd.read_csv(folds / "panel.csv", usecols=["mol", "fold"])["fold"] != -1).sum()))
@@ -525,13 +532,11 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
     analog = None
     if specnb:                                                           # the query's neighbours by spectrum
         nb = pd.read_parquet(Path(specnb) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
-        mols = pd.read_parquet(folds / "molecules.parquet", columns=["mol", "smiles", "parent", "inchikey14"])
-        smiles_of = {m: (b if isinstance(b, str) and b else a) for m, a, b in zip(mols["mol"], mols["smiles"], mols["parent"])}
-        for name, v in neighbour_columns(t, nb, smiles_of, dict(zip(mols["mol"], mols["inchikey14"])), procs).items():
+        for name, v in neighbour_columns(t, nb, *library_structures(folds / "molecules.parquet"), procs).items():
             t[name] = v
         analog = _analog_info(t, nb, specnb, len(panel))
         t = t.drop(columns=[c for c in ("parent",) if c in t.columns])
-        del nb, mols
+        del nb
     judged = simulated = False
     if frag:                                                             # the same structure, the same values in every world
         fr = pd.read_parquet(Path(frag) / "frag_rows.parquet")

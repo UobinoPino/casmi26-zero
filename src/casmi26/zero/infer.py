@@ -452,13 +452,14 @@ def propose_derived(known: dict, emb, pack, z, e, qmass, todo, made: dict, order
 BASE = ["mol", "set", "lane", "key14", "smiles", "s_fp", "s_emb"]      # what sets() gives of a candidate
 
 
-def derived_part(t: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
+def derived_part(t: pd.DataFrame, rows: pd.DataFrame, parent: bool = False) -> pd.DataFrame:
     """The set D next to the sets K and P of t: lane 4's rows without what K and P hold, with the columns
-    casmi26.zero.table.DER (as casmi26.zero.table.build makes the set on the bench)."""
+    casmi26.zero.table.DER (as casmi26.zero.table.build makes the set on the bench). parent: the key of the parent a
+    derivative comes from stays with it, for the column that reads the parent's spectra (casmi26.zero.table.PSPEC)."""
     d = table.derived_set(rows, t, ["mol", "key14"]).assign(set="D")
     for name, v in table.derived_columns(*(d[c].to_numpy() for c in table.LANE4)).items():
         d[name] = v
-    return d[[*BASE, *table.DER]].reset_index(drop=True)
+    return d[[*BASE, *table.DER, *(["parent"] if parent else [])]].reset_index(drop=True)
 
 
 # ---- the library's evidence -------------------------------------------------------------------------
@@ -947,6 +948,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     # ---- the library's evidence
     t[LIB] = np.float32(np.nan)
     copies = 0
+    lib = None
     try:
         from casmi26.zero.encoder import Data
 
@@ -1083,7 +1085,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         try:
             rows4, info["lane4"] = propose_derived(whole, emb, pack, z, e, qmass, todo, kag.get("lane4") or {}, order, procs, failed,
                                                    clock.room, DEARER * row_seconds)
-            d = derived_part(t, rows4)
+            d = derived_part(t, rows4, bool(read & set(table.PSPEC)))
             del rows4
             kinds.append("D")
             l4 = info["lane4"]
@@ -1147,6 +1149,44 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         if read & set(table.SIM):
             info.setdefault("sim", {})["with_value"] = round(float(t["s"].notna().mean()), 4) if len(t) else 0.0
             _log(f"simulator: {info['sim']['with_value']:.1%} of {len(t):,} candidates have its score", start)
+
+    # ---- the query's neighbours by spectrum, when a ranker of the pack reads them (casmi26.zero.specnb): how alike a
+    # candidate and the library's molecules whose spectra look like the query's are, and the spectra of a derivative's parent
+    near_read = sorted(read & (set(table.ANA) | set(table.PSPEC)))
+    if near_read:
+        for name in near_read:
+            t[name] = np.float32(np.nan)
+        try:
+            from casmi26.zero import specnb
+            from casmi26.zero.encoder import Data
+
+            source = lib.data if lib is not None else Data(pack / "lib" if (pack / "lib" / "meta.json").exists() else pack)
+            nb, near = specnb.of_queries(source, store, [store.query_rows(i, specnb.MAX_SPEC) for i in range(n)], procs, seconds=clock.room())
+            for i, text in near.pop("failed"):
+                _guard(failed, i, "neighbours", RuntimeError(text))
+            left = near.pop("left")
+            if clock.limit is not None:
+                short["the neighbours by spectrum"] = (len(left), near["queries"])
+            if left:
+                _log(f"TIME SHORT, the neighbours by spectrum: {len(left):,} of {near['queries']:,} queries were not reached", start)
+            got = table.neighbour_columns(t.assign(world="-"), nb, *table.library_structures(pack / "molecules.parquet"), procs)
+            for name in near_read:
+                t[name] = got[name]
+            near.update(left=len(left), columns=near_read, with_value=round(float(t["a_best"].notna().mean()), 4) if "a_best" in t.columns and len(t) else None,
+                        parents_with_value=round(float(t.loc[t["set"] == "D", "d_pspec"].notna().mean()), 4)
+                        if "d_pspec" in t.columns and (t["set"] == "D").any() else None)
+            info["neighbours"] = near
+            _log(f"neighbours by spectrum: {near['with_a_neighbour']:,} of {near['queries']:,} queries have some among {near['references']:,} reference "
+                 f"spectra, in {near['seconds']:.0f} s", start)
+            del nb, got
+        except Exception as err:  # noqa: BLE001
+            for name in near_read:
+                t[name] = np.float32(np.nan)
+            info["neighbours"] = {"error": f"{type(err).__name__}: {err}"}
+            fallback("the neighbours by spectrum", err, "no candidate has their columns")
+        clock.mark("neighbours")
+    if "parent" in t.columns:
+        t = t.drop(columns="parent")
 
     # ---- the rankers and the gate
     base = kag.get("encoder_column", "logit")
@@ -1476,8 +1516,8 @@ def _members(note: dict) -> str:
 
 
 STEPS = {"queries": "the queries", "known": "known structures", "pubchem": "PubChem", "library": "library", "pieces": "pieces of K and P",
-         "lane4": "lane 4", "pieces_d": "pieces of D", "rankers": "rankers", "evidence": "mass and documentation", "keys": "metric keys", "after": "after the gate", "files": "files"}
-MANY = ("known", "pubchem", "pieces", "lane4", "pieces_d", "keys")     # the steps that use every core (for an estimate on other cores)
+         "lane4": "lane 4", "pieces_d": "pieces of D", "neighbours": "neighbours by spectrum", "rankers": "rankers", "evidence": "mass and documentation", "keys": "metric keys", "after": "after the gate", "files": "files"}
+MANY = ("known", "pubchem", "pieces", "lane4", "pieces_d", "neighbours", "keys")     # the steps that use every core (for an estimate on other cores)
 
 
 def on_cores(time_info: dict, cores: int) -> float:
@@ -1606,6 +1646,13 @@ def lines(info: dict) -> list[str]:
                       "a table of named simulators" if info["sim"].get("simulators")
                  else f"; the simulator ({info['sim']['copy']} copy, step {info['sim'].get('step')}) scored {info['sim'].get('with_value', 0.0):.1%}")]
              if info.get("fragments") else []),
+           *([f"ZINFER neighbours by spectrum: NONE ({nbs['error'][:200]}): no candidate has their columns" if "error" in nbs else
+              f"ZINFER neighbours by spectrum: {nbs['with_a_neighbour']:,} of {nbs['queries']:,} queries have some among {nbs['references']:,} "
+              f"reference spectra of {nbs['molecules']:,} molecules ({nbs['seconds']:.0f} s)"
+              + (f", {nbs['left']:,} queries were not reached" if nbs.get("left") else "")
+              + ("" if nbs.get("with_value") is None else f"; {nbs['with_value']:.1%} of the candidates have a value")
+              + ("" if nbs.get("parents_with_value") is None else f"; derivatives whose parent has one: {nbs['parents_with_value']:.1%}")]
+             if (nbs := info.get("neighbours")) else []),
            *([f"ZINFER lane 4: {l4['with_derivatives']:,} of {l4.get('asked', l4['queries']):,} queries have derivatives"
               + (f", {l4['left']:,} more were not asked" if l4.get("left") else "") + f" (median {l4['derivatives_median']:,.0f} "
               f"from {l4['parents_mean']} parents, chosen by {l4['choice']} among {l4['known']:,} known structures; {l4['core_seconds_per_query']} "

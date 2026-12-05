@@ -13,8 +13,10 @@ its own. A molecule's place among the neighbours is its best pair. A neighbour i
 library's evidence, casmi26.zero.libev): it says what the answer is like. Three things read the table:
   the parents of the derivatives (casmi26.zero.lane4, the choices spec and mix3): a known structure one or two rules
       away whose spectrum looks like the query's is a better parent than one the encoder guesses;
-  the candidates' columns (later): how alike a candidate and the query's neighbours are;
-  the derivatives' columns (later): the spectrum of the parent a derivative comes from.
+  the candidates' columns (casmi26.zero.table: a_best, a_mean, a_z): how alike a candidate and the query's neighbours are;
+  the derivatives' column (d_pspec): the spectrum of the parent a derivative comes from.
+A query file's neighbours (of_queries) are made by the same functions: the kernel's rows are the bench's, without the
+row of a molecule's own spectra, which only the bench can tell apart.
 
 On the bench the panel molecule itself is no neighbour of its own query: its spectra the library would still hold in
 world A (casmi26.zero.libev.Library.own) give one row marked own, which a reader drops in the other worlds. The
@@ -207,6 +209,67 @@ def neighbours(bank: Bank, q: Spectra, q_adduct, q_prec, exclude=None, top: int 
     keep = order[np.sort(first)][:top]
     return {"mol": mol[keep], "sim": sim[keep].astype(np.float32), "direct": direct[keep].astype(np.float32), "n": n[keep].astype(np.int32),
             "shift": shift[keep].astype(np.float32)}
+
+
+# ---- a file of queries --------------------------------------------------------------------------------------------
+def _query(i: int) -> tuple:
+    """One query of a file: its neighbours in the bank, or the error that stopped it."""
+    bank, store, asked = _STATE["bank"], _STATE["store"], _STATE["asked"]
+    try:
+        q_rows = pick_query(store, asked[i])
+        if not len(q_rows):
+            return i, None, None
+        q = ready(store, q_rows, bank.tol)
+        return i, neighbours(bank, q, store.row_adduct[q_rows], store.row_prec[q_rows], None, _STATE["top"], _STATE["far"]), None
+    except Exception as err:  # noqa: BLE001  (one query's failure is that query's alone)
+        return i, None, f"{type(err).__name__}: {err}"
+
+
+def of_queries(data, store, asked: list, procs: int = 1, top: int = TOP, far: float = FAR, per_mol: int = PER_MOL,
+               seconds: float | None = None) -> tuple[pd.DataFrame, dict]:
+    """The neighbours of every query of a file. data: the library (casmi26.zero.encoder.Data); store: the file's spectra,
+    held as the library's are (casmi26.zero.infer.Store); asked: per query, the rows of its spectra (as the bench asks
+    them: query_rows(i, MAX_SPEC)). seconds: the time the comparisons may take; the queries not reached by then have no
+    neighbours and are named. -> rows (mol: the query's number; nb: the neighbour, a molecule of the library by its
+    name; own: False; sim, direct, n, shift), and what was done (queries, with a neighbour, left, failed, seconds)."""
+    began = time.time()
+    bank = Bank(data, per_mol)
+    names = data.mols["mol"].to_numpy(dtype=object)
+    todo = [i for i, rows in enumerate(asked) if len(rows)]
+    _STATE.update(bank=bank, store=store, asked=asked, top=top, far=far)
+    got, failed = {}, []
+    try:
+        if procs > 1 and len(todo) > 1:
+            import multiprocessing as mp
+
+            with mp.get_context("fork").Pool(min(procs, len(todo))) as pool:
+                for i, g, err in pool.imap_unordered(_query, todo, chunksize=1):
+                    got[i] = g
+                    if err:
+                        failed.append((i, err))
+                    if seconds is not None and time.time() - began > seconds:
+                        pool.terminate()
+                        break
+        else:
+            for i in todo:
+                i, g, err = _query(i)
+                got[i] = g
+                if err:
+                    failed.append((i, err))
+                if seconds is not None and time.time() - began > seconds:
+                    break
+    finally:
+        for k in ("bank", "store", "asked"):
+            _STATE.pop(k, None)
+    left = sorted(set(todo) - set(got))
+    parts = [pd.DataFrame({"mol": np.full(len(g["mol"]), i, np.int64), "nb": names[g["mol"]], "own": False, "sim": g["sim"], "direct": g["direct"],
+                           "n": g["n"], "shift": g["shift"]}) for i, g in sorted(got.items()) if g is not None and len(g["mol"])]
+    rows = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(
+        {"mol": np.zeros(0, np.int64), "nb": np.zeros(0, object), "own": np.zeros(0, bool), "sim": np.zeros(0, np.float32),
+         "direct": np.zeros(0, np.float32), "n": np.zeros(0, np.int32), "shift": np.zeros(0, np.float32)})
+    return rows, {"references": int(len(bank)), "molecules": int(len(np.unique(bank.mol))), "queries": int(len(todo)),
+                  "with_a_neighbour": int(rows["mol"].nunique()), "rows": int(len(rows)), "left": left, "failed": failed,
+                  "top": int(top), "seconds": round(time.time() - began, 1)}
 
 
 # ---- the panel ----------------------------------------------------------------------------------------------------

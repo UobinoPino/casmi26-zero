@@ -14,7 +14,8 @@
 # ZNB_FROM: the run whose table is read (a run of cluster/zero_rank.sh or a choice of cluster/zero_pick.sh); ZNB_NAME:
 # the run it becomes (default FROM followed by nb; lowercase letters and digits); ZNB_LANE4: the run whose lane 4 gave
 # the table its derivatives (without it the derivatives get no d_pspec); ZRANK_ARGS: more options of the rankers.
-# The run FROM is never touched. A pack of NAME needs a kernel that makes the same columns for the test: not before.
+# The run FROM is never touched. The kernel makes the same columns for the test (casmi26.zero.infer, when the pack's
+# rankers read them): NAME goes through cluster/zero_gate.sh and cluster/zero_pack.sh as any run does (ZENC_RUN=NAME).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"

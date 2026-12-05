@@ -187,3 +187,35 @@ def test_a_candidate_against_the_neighbours():
     assert table.features("K", t.columns) == table.FEATURES["K"]            # a table without them: the rankers read what they read before
     none = table.analog_columns(np.zeros((2, zfp.NBYTES), np.uint8), np.zeros((0, zfp.NBYTES), np.uint8), np.zeros(0))
     assert np.isnan(none["a_best"]).all() and len(none["a_mean"]) == 2
+
+
+def test_the_neighbours_of_a_query_file():
+    import pandas as pd
+
+    # the library: molecule 0 with a spectrum a, molecule 1 with a's glycoside (half of the fragments moved), molecule 2 another
+    rng = np.random.default_rng(5)
+    a, other = spectrum(rng, 14), spectrum(rng, 14)
+    shift = 162.0528
+    lib = source([a, moved(a, shift, np.arange(0, 14, 2)), other], [0, 1, 2], [0, 0, 0], [400.0, 400.0 + shift, 410.0])
+    lib.mols = pd.DataFrame({"mol": ["m0", "m1", "m2"]})
+    # the file: query 0 is a measured again, query 1 has no spectrum, query 2 is something of its own, query 3 has the other adduct
+    again = (a[0] + 0.003, a[1] * rng.uniform(0.9, 1.1, 14))
+    file = source([again, spectrum(rng, 14), again], [0, 2, 3], [0, 0, 1], [400.0, 395.0, 400.0])
+    asked = [np.array([0]), np.zeros(0, np.int64), np.array([1]), np.array([2])]
+    rows, info = specnb.of_queries(lib, file, asked, procs=1)
+    assert list(rows.columns) == ["mol", "nb", "own", "sim", "direct", "n", "shift"] and not rows["own"].any()
+    mine = rows[rows["mol"] == 0]
+    assert mine["nb"].tolist()[:2] == ["m0", "m1"]                        # itself in the library first, then its glycoside
+    assert mine["sim"].iloc[0] > 0.9 and mine["sim"].iloc[1] > 0.6 and mine["shift"].iloc[1] == pytest.approx(-shift, abs=1e-3)
+    assert 3 not in set(rows["mol"])                                      # no reference has that adduct
+    assert info["queries"] == 3 and info["references"] == 3 and info["left"] == [] and info["failed"] == []
+    assert info["with_a_neighbour"] == rows["mol"].nunique()
+    # several processes give the same rows
+    again_rows, _ = specnb.of_queries(lib, file, asked, procs=2)
+    pd.testing.assert_frame_equal(rows, again_rows)
+    # no time at all: the first query asked is done, the others are named
+    _, short = specnb.of_queries(lib, file, asked, procs=1, seconds=0.0)
+    assert short["left"] == [2, 3]
+    # a file whose queries have no spectrum gives an empty table with the same columns
+    none, info0 = specnb.of_queries(lib, file, [np.zeros(0, np.int64)] * 2)
+    assert len(none) == 0 and list(none.columns) == list(rows.columns) and info0["queries"] == 0
