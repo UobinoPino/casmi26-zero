@@ -20,6 +20,12 @@ lab    What the two are worth on the bench, on the files of Phase 1 (out of fold
        read for the mass (their precursor is computed), and the documentation is worth more on the bench than on a test
        of molecules nobody published a spectrum of (the module text of casmi26.zero.docs): gold and silver are the roles
        to read, the board has the last word.
+       The lab also measures a promotion from the library, which no list for Kaggle applies yet: the candidate of a list
+       that the reference spectra match best, when that match is LIB_FROM or more, takes LIB_ODDS times its chance (at
+       1000 it is first unless the list was all but sure of another). The rankers read the same similarity as columns;
+       the question is what a rule on top of them is worth. In the world where the answer's spectra are public the rule
+       can only help; in the others the best match is by construction another structure, and the lines say what that
+       costs.
 
   python -m casmi26.zero.evid --rank RANK --folds FOLDS --lanes BENCH --out OUT [--docs docs.parquet] [--procs N]
 """
@@ -40,6 +46,8 @@ MU_RANGE, SIGMA_RANGE = (-4.0, 1.0), (0.8, 2.0)
 WINDOW = 10.0                        # an error beyond this is not this instrument's (the sets are cut at 10 ppm): the fit does not read it
 DOCS_PPM = 12.0                      # the documentation's rows are read this far around a query's mass
 DOCS_KINDS = ("K", "P")
+LIB_FROM = (0.9, 0.8, 0.7, 0.6)      # the lab's promotion from the library: the similarities from which the best match is promoted
+LIB_ODDS = (1000.0, 20.0)            # ... and by how much its chance grows (1000: to the first place; 20: a strong push)
 
 
 def _log(message: str, start: float) -> None:
@@ -128,6 +136,14 @@ def weigh(prob, mol, ll, weight: float) -> np.ndarray:
         return np.where(new_sum > 0, new * old_sum / new_sum, prob)
 
 
+def promoted(group, lib, start: float) -> np.ndarray:
+    """True for a list's candidate that the library matches best, when that match is `start` or more (ties: each of them)."""
+    lib = np.asarray(lib, np.float64)
+    known = np.where(np.isfinite(lib), lib, -np.inf)
+    top = pd.Series(known).groupby(np.asarray(group), sort=False).transform("max").to_numpy(np.float64)
+    return np.isfinite(lib) & (lib >= top) & (lib >= float(start))
+
+
 def mass_line(m: dict) -> str:
     if m.get("error"):
         return f"ZINFER mass: FAILED ({m['error']}): the lists are without it"
@@ -180,7 +196,7 @@ def line(name: str, r: dict, plain: dict | None = None) -> str:
     return text
 
 
-def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1) -> dict:
+def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1, lib_from=LIB_FROM) -> dict:
     from casmi26.zero import gate, rank
     from casmi26.zero import docs as zdocs
 
@@ -196,8 +212,9 @@ def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1) -> dict:
     base = {k: np.asarray(scores[k][kag[k]["by"]], np.float64) / temp[k] for k in kinds}
     sizes = [len(sets[k].t) for k in kinds]
     cut = np.r_[0, np.cumsum(sizes)]
-    whole = pd.concat([sets[k].t[["mol", "world"]].assign(kind=k, role=np.repeat(sets[k].role, sets[k].sizes), y=sets[k].y > 0,
-                                                           ppm=ppm_of(sets[k].t)) for k in kinds], ignore_index=True)
+    whole = pd.concat([sets[k].t[["mol", "world"]].assign(
+        kind=k, role=np.repeat(sets[k].role, sets[k].sizes), y=sets[k].y > 0, ppm=ppm_of(sets[k].t),
+        lib=sets[k].t["lib_best"].to_numpy(np.float64) if "lib_best" in sets[k].t.columns else np.nan) for k in kinds], ignore_index=True)
     group = whole["mol"].astype(str) + whole["world"].astype(str)                    # a list: a molecule in a world
     role = whole["role"].to_numpy(dtype=object)
     _log(f"table: {len(t):,} rows, sets " + ", ".join(f"{k} {len(sets[k].starts):,}" for k in kinds) + f", worlds {''.join(judge.worlds)}; "
@@ -212,7 +229,7 @@ def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1) -> dict:
             parts.append((s, lp if across is None else lp + across[cut[j]:cut[j + 1]]))
         return rank.shortlist(parts)
 
-    res: dict = {"rank": str(rank_dir), "kinds": kinds, "priors": prior, "temperatures": temp, "variants": {}, "mass": {}, "docs": {}}
+    res: dict = {"rank": str(rank_dir), "kinds": kinds, "priors": prior, "temperatures": temp, "variants": {}, "mass": {}, "docs": {}, "lib": {}}
     print("ZEVID MRR@25 out of fold by role and world, then (>) what the list would score on the board if the worlds' shares are right; "
           "at the end of a line, what it changes on that board against the list of Phase 1", flush=True)
     rows0 = listed()
@@ -290,7 +307,36 @@ def lab(rank_dir, folds, lanes, out, docs=None, procs: int = 1) -> dict:
             for w in (0.2, 0.3):
                 said(f"mass (the constants) and docs, K and P {w:g}", judge(listed(inside={k: w * v for k, v in pops.items()}, across=best_mass)))
     else:
+        pops = {}
         print("ZEVID no table of the documentation given (--docs): the mass alone", flush=True)
+
+    # ---- the library: how often a list's best match is the answer, then the lists with that candidate promoted
+    lib = whole["lib"].to_numpy(np.float64)
+    if np.isfinite(lib).any():
+        world, y = whole["world"].to_numpy(dtype=object), whole["y"].to_numpy(bool)
+        for at in lib_from:
+            flag = promoted(group, lib, at)
+            got = pd.DataFrame({"list": group.to_numpy()[flag], "world": world[flag], "role": role[flag], "y": y[flag]})
+            per_list = got.groupby(["role", "world", "list"], sort=False)["y"].max().reset_index()        # (a tie: right if one of them is)
+            res["lib"][f"{at:g}"] = {}
+            for r in ("gold", "silver", "bronze"):
+                parts = []
+                for w in judge.worlds:
+                    v = per_list.loc[(per_list["role"] == r) & (per_list["world"] == w), "y"].to_numpy(bool)
+                    res["lib"][f"{at:g}"].setdefault(r, {})[w] = {"lists": int(len(v)), "answer": round(float(v.mean()), 4) if len(v) else None}
+                    parts.append(f"{w} {len(v):,} lists" + (f", the answer in {v.mean():.1%}" if len(v) else ""))
+                if any(res["lib"][f"{at:g}"][r][w]["lists"] for w in judge.worlds):
+                    print(f"ZEVID lib {r}: a list's best match, when it is {at:g} or more, by world: " + " | ".join(parts), flush=True)
+        for at in lib_from:
+            flag = promoted(group, lib, at)
+            for odds in LIB_ODDS:
+                said(f"lib, the best match from {at:g}, x{odds:g}", judge(listed(across=np.log(odds) * flag)))
+        if best_mass is not None and pops:
+            for at in lib_from:
+                said(f"mass, docs 0.3 and lib from {at:g}, x{LIB_ODDS[0]:g}",
+                     judge(listed(inside={k: 0.3 * v for k, v in pops.items()}, across=best_mass + np.log(LIB_ODDS[0]) * promoted(group, lib, at))))
+    else:
+        print("ZEVID lib: no candidate of the table has a similarity with reference spectra (lib_best): nothing to promote", flush=True)
     res["seconds"] = round(time.time() - start, 1)
     (out / "evid.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
     print(f"ZEVID done: {out / 'evid.json'}", flush=True)
@@ -305,8 +351,10 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--docs", default=None)
     ap.add_argument("--procs", type=int, default=4)
+    ap.add_argument("--lib-from", default=",".join(f"{x:g}" for x in LIB_FROM),
+                    help="the lab's promotion from the library: the similarities from which a list's best match is promoted")
     a = ap.parse_args()
-    lab(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs)
+    lab(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, tuple(float(x) for x in a.lib_from.split(",") if x.strip()))
 
 
 if __name__ == "__main__":

@@ -249,3 +249,65 @@ def test_on_the_bench_a_molecule_is_never_its_own_parent(tmp_path):
     lane4.cli(["--folds", str(w["folds"]), "--pred", str(pred), "--out", str(tmp_path / "cli2"), "--coconut", str(w["coconut"]), "--limit", "5",
                "--worlds", "D", "--minutes", "600"])
     assert json.loads((tmp_path / "cli2" / "lane4.json").read_text())["params"]["minutes"] == 600
+
+
+def test_the_spectra_choose_parents_too(known):
+    names, P = known
+    i = int(np.flatnonzero(P.key14 == derive.key_of(MOLS["quercetin"]))[0])
+    s = P.scores(reads_off(P.fp[i]), None)
+    kinds = P.kinds(P.mass[i])
+    hide = lambda idx: P.key14[idx] == P.key14[i]                           # noqa: E731
+    one = np.flatnonzero((kinds == derive.ONE) & (P.key14 != P.key14[i]))
+    assert len(one) >= 4
+    last = one[np.argsort(s["fp"][one], kind="stable")[:2]]                 # the two the encoder likes least: the spectra name them
+    plain = dict(s)
+    assert len(lane4.parents_of(P, plain, kinds, "spec", {derive.ONE: 4}, hide, "fp")[0]) == 0     # no neighbours: nothing by them
+    mixed = lane4.parents_of(P, plain, kinds, "mix", {derive.ONE: 4}, hide, "fp")[0]
+    assert lane4.parents_of(P, plain, kinds, "mix3", {derive.ONE: 4}, hide, "fp")[0].tolist() == mixed.tolist()
+    s["spec"] = lane4.spec_scores(len(P), (np.r_[last, i, last[:1]], np.array([0.5, 0.9, 1.0, 0.3], np.float32)))
+    assert s["spec"][last].tolist() == pytest.approx([0.5, 0.9]) and (s["spec"] > 0).sum() == 3
+    assert not lane4.spec_scores(len(P), None).any()
+    by_spec, scores = lane4.parents_of(P, s, kinds, "spec", {derive.ONE: 4}, hide, "fp")
+    assert set(by_spec) == set(last) and np.allclose(scores, s["fp"][by_spec])                     # the ones that have a similarity; never itself
+    three, _ = lane4.parents_of(P, s, kinds, "mix3", {derive.ONE: 4}, hide, "fp")
+    assert len(three) == 4 and last[1] in three and len(set(P.key14[three])) == 4 and i not in three
+    assert last[1] not in lane4.parents_of(P, s, kinds, "mix", {derive.ONE: 2}, hide, "fp")[0]     # the two-way mix never asks the spectra
+    assert lane4.parents_of(P, s, kinds, "mix", {derive.ONE: 4}, hide, "fp")[0].tolist() == mixed.tolist()
+
+
+def test_the_bench_reads_the_neighbours_by_spectrum(tmp_path):
+    w = world(tmp_path, n=120, extra=40)
+    panel = bench.load_panel(w["folds"])
+    pred = tmp_path / "panel_pred_fold.npz"
+    np.savez(pred, mol=panel.frame["mol"].to_numpy(dtype=object).astype(str), z=reads_off(panel.fp).astype(np.float16),
+             e=np.zeros((len(panel), 8), np.float16), mass=panel.frame["mass"].to_numpy())
+    with pytest.raises(ValueError, match="specnb"):
+        lane4.run(w["folds"], pred, tmp_path / "no", coconut=w["coconut"], worlds=("D",), choices=("mix", "spec"), limit=3)
+    with pytest.raises(ValueError, match="no such way"):
+        lane4.run(w["folds"], pred, tmp_path / "no", coconut=w["coconut"], worlds=("D",), choices=("best",), limit=3)
+    # neighbours that are what a spectrum would show: the structures of the training file most alike the answer; and the answer itself
+    known = lanes.known_table(w["folds"], w["coconut"])
+    filed = np.flatnonzero([isinstance(m, str) for m in known["mol"]])
+    rows = []
+    for i, mol in enumerate(panel.frame["mol"]):
+        t = bench.tanimoto(known["fp"][filed], panel.fp[i])
+        for j in np.argsort(-t, kind="stable")[:30]:
+            rows.append((mol, known["mol"][filed[j]], known["mol"][filed[j]] == mol, float(t[j])))
+        rows.append((mol, mol, True, 1.0))
+        rows.append((mol, "nobody", False, 0.99))
+    nb = tmp_path / "specnb"
+    nb.mkdir()
+    pd.DataFrame(rows, columns=["mol", "nb", "own", "sim"]).to_parquet(nb / "specnb_rows.parquet", index=False)
+    r = lane4.run(w["folds"], pred, tmp_path / "out", coconut=w["coconut"], worlds=("D", "E"), oracle=10, procs=2, choices=("spec", "mix3", "mix"),
+                  specnb=nb)
+    assert set(r["worlds"]["D"]) == {"spec", "mix3", "mix", "oracle"} and r["params"]["specnb"] == str(nb)
+    d = r["worlds"]["D"]
+    assert 0.0 < d["spec"]["has"] <= d["oracle"]["has"] + 0.1 and d["mix3"]["has"] > 0.0
+    got = pd.read_parquet(tmp_path / "out" / "lane4_rows.parquet")           # the first choice's rows: the parents the spectra chose
+    at = panel.index()
+    assert not any(k in panel.file_keys[at[m]] for m, k in zip(got["mol"], got["parent"]))          # the answer is never its own parent
+    lines = lane4.report_lines(r)
+    assert any("parents by the similarity of their spectra" in x for x in lines) and any("their spectra's similarity, the encoder's order" in x for x in lines)
+    lane4.cli(["--folds", str(w["folds"]), "--pred", str(pred), "--out", str(tmp_path / "cli"), "--coconut", str(w["coconut"]), "--limit", "5",
+               "--worlds", "D", "--choices", "mix3,mix", "--specnb", str(nb)])
+    assert set(json.loads((tmp_path / "cli" / "lane4.json").read_text())["worlds"]["D"]) == {"mix3", "mix"}

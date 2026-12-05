@@ -14,9 +14,15 @@ the derivatives, where the encoder puts it, and which rules gave it, for every w
 `--oracle` adds the count with the parents chosen by the true fingerprint of the answer: what these rules would
 reach with a perfect choice.
 
+`--specnb` gives the query's neighbours by spectrum (casmi26.zero.specnb): the molecules of the training file whose
+spectra look like the query's when a group may have changed. With them two more ways of choosing the parents can be
+measured: spec, the known structures one or two rules away by that similarity alone (only the ones that have it: often
+fewer than the places); mix3, one from the spectra, one from the encoder's order, one from the Tanimoto, in turn. The
+encoder guesses what the answer is like; a spectrum that shares the query's fragments, moved by a group, shows it.
+
     python -m casmi26.zero.lane4 --folds SPLIT --pred ENC/panel_pred_fold.npz --out OUT [--ckpt ENC/enc_fold.pt]
         [--coconut coconut.parquet] [--worlds D,E] [--parents 14,6,10] [--top 300] [--oracle 30] [--choices mix,enc,tani]
-        [--limit N] [--procs 28]
+        [--specnb SPECNB] [--limit N] [--procs 28]
 Writes in OUT: lane4_rows.parquet (every proposal: mol, world, lane, smiles, key14, s_fp, s_emb, score, and where it
 comes from: parent, path, steps, votes, p_rank, p_score), lane4_reach.csv (per molecule, world and choice of parents),
 lane4.json. The log ends with the lines to read (ZLANE4).
@@ -233,6 +239,7 @@ def choose(P: Parents, score: np.ndarray, ok: np.ndarray, k: int, hide=None, poo
 
 
 CHOICES = ("mix", "enc", "tani")
+SOURCES = {"enc": ("enc",), "tani": ("tani",), "mix": ("enc", "tani"), "spec": ("spec",), "mix3": ("spec", "enc", "tani")}   # what a choice takes in turn
 SHARE = {derive.ONE: 14, derive.SAME: 6, derive.TWO: 10}    # parents per query by what they are to it (30 in all)
 KIND = {derive.ONE: "one rule away", derive.SAME: "isomers", derive.TWO: "two rules away"}
 
@@ -241,22 +248,49 @@ def parents_of(P: Parents, s: dict, kinds: np.ndarray, choice: str = "mix", shar
     """The parents of one query, best first by the encoder's score as candidates, and that score. Each kind of parent
     (derive.ONE, SAME, TWO) has its own places (share), or the isomers of the query, which the encoder is taught to
     put first, would take them all. choice: enc, the encoder's order for candidates; tani, the Tanimoto to the predicted
-    bits; mix, one from each in turn."""
+    bits; mix, one from each in turn. With s["spec"], the similarity of a known structure's reference spectra to the
+    query's (spec_scores; 0: none): spec, by that similarity, the structures that have one only; mix3, one from the
+    spectra, one from the encoder's order, one from the Tanimoto, in turn."""
     order = order if order in s else "fp"
     got = []
     for kind, k in (share or SHARE).items():
         ok = kinds == kind
-        if choice == "enc":
-            got.append(choose(P, s[order], ok, k, hide))
-        elif choice == "tani":
-            got.append(choose(P, s["tani"], ok, k, hide))
-        else:
-            a, b = choose(P, s[order], ok, k, hide), choose(P, s["tani"], ok, k, hide)
-            both = np.array([x for pair in zip(a, b) for x in pair] + list(a[len(b):]) + list(b[len(a):]), np.int64)
-            got.append(both[first_per_key(P.key14[both], k)] if len(both) else both)
+        picks = []
+        for name in SOURCES.get(choice, SOURCES["mix"]):
+            if name == "spec":
+                if "spec" in s:
+                    picks.append(choose(P, s["spec"], ok & (s["spec"] > 0), k, hide))
+            else:
+                picks.append(choose(P, s[order if name == "enc" else "tani"], ok, k, hide))
+        if len(picks) == 1:
+            got.append(picks[0])
+        elif picks:
+            turns = np.array([p[r] for r in range(max(len(p) for p in picks)) for p in picks if r < len(p)], np.int64)
+            got.append(turns[first_per_key(P.key14[turns], k)] if len(turns) else turns)
     got = np.concatenate(got) if got else np.zeros(0, np.int64)
     got = got[np.argsort(-s[order][got], kind="stable")]
     return got, s[order][got].astype(np.float32)
+
+
+def spec_scores(n: int, entry) -> np.ndarray:
+    """The neighbours by spectrum of one query as a score of every known structure: entry is (positions in the table,
+    similarities), None when the query has none."""
+    out = np.zeros(n, np.float32)
+    if entry is not None and len(entry[0]):
+        np.maximum.at(out, np.asarray(entry[0], np.int64), np.asarray(entry[1], np.float32))
+    return out
+
+
+def read_specnb(folder, P: Parents) -> dict:
+    """{panel molecule: (positions in the table, similarities)} from the neighbours by spectrum of casmi26.zero.specnb.
+    The molecule's own spectra are left out (the answer is no parent of itself); a neighbour that is no known
+    structure of the table has no place."""
+    f = pd.read_parquet(Path(folder) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
+    f = f[~f["own"].to_numpy(bool)]
+    where = {m: j for j, m in enumerate(P.mol) if isinstance(m, str)}
+    pos = f["nb"].map(where)
+    f = f[pos.notna().to_numpy()].assign(pos=pos.dropna().to_numpy(np.int64))
+    return {m: (g["pos"].to_numpy(np.int64), g["sim"].to_numpy(np.float32)) for m, g in f.groupby("mol", sort=False)}
 
 
 # ---- real queries -----------------------------------------------------------------------------------------------
@@ -400,6 +434,8 @@ def _one(i: int) -> tuple[list, list]:
     j = g["at"][mol]
     z, e, q = g["pz"][j].astype(np.float32), g["pe"][j].astype(np.float32), float(g["qmass"][i])
     s = P.scores(z, e)
+    if g.get("spec") is not None:
+        s["spec"] = spec_scores(len(P), g["spec"].get(mol))
     kinds = P.kinds(q, g["ppm"])
     ok = kinds > 0
     hide = {"nothing": None,
@@ -497,6 +533,8 @@ def summary(reach: pd.DataFrame) -> dict:
 
 
 NAMES = {"mix": "the encoder's order and the Tanimoto to the predicted bits, in turn", "enc": "the encoder's order", "tani": "the Tanimoto to the predicted bits",
+         "spec": "the similarity of their spectra to the query's, a group moved (the ones that have it only)",
+         "mix3": "their spectra's similarity, the encoder's order and the Tanimoto to the predicted bits, in turn",
          "oracle": "the answer's own fingerprint (what these rules reach with a perfect choice of parents)"}
 
 
@@ -541,11 +579,17 @@ def report_lines(report: dict) -> list[str]:
 
 def run(folds, pred, out, coconut=None, ckpt=None, worlds=("D", "E"), share=None, top: int = TOP, order: str = "logit", ppm: float = PPM,
         procs: int = 1, oracle: int = 0, limit: int = 0, sealed: bool = False, per_parent: int = PER_PARENT, seed: int = 0,
-        choices=CHOICES, only=None, minutes: float = 0.0) -> dict:
+        choices=CHOICES, only=None, minutes: float = 0.0, specnb=None) -> dict:
     """The lane on the panel (the module's text says what it writes). only: the panel molecules to run on, by name.
     minutes: the time the run may take; when it is over, the molecules done are written and reported and the others
-    are left out. With it the molecules are taken in a random order, so that a run cut short is still a fair draw."""
+    are left out. With it the molecules are taken in a random order, so that a run cut short is still a fair draw.
+    specnb: the folder of casmi26.zero.specnb, for the choices spec and mix3."""
     start = time.time()
+    unknown = [c for c in choices if c not in SOURCES]
+    if unknown:
+        raise ValueError(f"no such way of choosing the parents: {', '.join(unknown)} (there are {', '.join(SOURCES)})")
+    if specnb is None and any("spec" in SOURCES[c] for c in choices):
+        raise ValueError("the choices spec and mix3 read the query's neighbours by spectrum: give --specnb (cluster/zero_specnb.sh writes them)")
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     worlds = tuple(worlds)
@@ -571,11 +615,17 @@ def run(folds, pred, out, coconut=None, ckpt=None, worlds=("D", "E"), share=None
     known = lanes.known_table(folds, coconut, None, ppm, procs)
     P = Parents(known, tower, draw=parent_forms(folds, known))
     c = derive.combos()
+    spec = None
+    if specnb is not None and any("spec" in SOURCES[c_] for c_ in choices):
+        spec = read_specnb(specnb, P)
+        have = [len(spec[m][0]) for m in mols[todo] if m in spec]
+        _log(f"neighbours by spectrum ({specnb}): {len(have):,} of the {len(todo):,} molecules have some, "
+             f"{float(np.median(have)) if have else 0:,.0f} known structures each (median)", start)
     _log(f"panel: {len(todo):,} molecules of {len(panel):,}; {len(P):,} known structures ({int(pd.notna(P.mol).sum()):,} of the training file, "
          f"{int((P.draw != P.smiles).sum()):,} of them derived from a parent that is not the structure as filed); "
          f"{len(derive.rules())} rules, {len(c['mass']):,} changes in formula; worlds {','.join(worlds)}, order {order}", start)
     _G.update(P=P, panel=panel, at=at, pz=p["z"], pe=p["e"], qmass=qmass, worlds=worlds, order=order, ppm=ppm, share=share, top=top, oracle=oracle,
-              per_parent=per_parent, choices=tuple(choices))
+              per_parent=per_parent, choices=tuple(choices), spec=spec)
     jobs = [int(i) for i in (np.random.default_rng(seed).permutation(todo) if minutes else todo)]
     got: dict = {}
 
@@ -619,7 +669,8 @@ def run(folds, pred, out, coconut=None, ckpt=None, worlds=("D", "E"), share=None
               "params": {"share": {str(kind): int(n) for kind, n in share.items()}, "top": top, "ppm": ppm, "oracle": oracle, "limit": limit,
                          "per_parent": per_parent, "sealed": sealed, "choices": list(choices), "procs": procs, "worlds": list(worlds),
                          "minutes": minutes,
-                         "pred": str(pred), "ckpt": str(ckpt) if ckpt else None, "coconut": str(coconut) if coconut else None}}
+                         "pred": str(pred), "ckpt": str(ckpt) if ckpt else None, "coconut": str(coconut) if coconut else None,
+                         "specnb": str(specnb) if specnb else None}}
     (out / "lane4.json").write_text(json.dumps(report, indent=1))
     for line in report_lines(report):
         print(line, flush=True)
@@ -642,6 +693,7 @@ def cli(argv=None) -> None:
     ap.add_argument("--ppm", type=float, default=PPM)
     ap.add_argument("--oracle", type=int, default=0, help="also count the answers reached from this many parents chosen by the true fingerprint")
     ap.add_argument("--choices", default=",".join(CHOICES), help="how the parents are chosen: the first gives the proposals, all are measured")
+    ap.add_argument("--specnb", default=None, help="the folder of casmi26.zero.specnb: the choices spec and mix3 read it")
     ap.add_argument("--limit", type=int, default=0, help="only this many panel molecules, drawn at random")
     ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--sealed", action="store_true")
@@ -653,7 +705,7 @@ def cli(argv=None) -> None:
         ap.error("--parents takes three numbers: one rule away, isomers, two rules away")
     run(a.folds, a.pred, a.out, a.coconut, a.ckpt, tuple(w for w in a.worlds.split(",") if w), dict(zip((derive.ONE, derive.SAME, derive.TWO), n)),
         a.top, a.order, a.ppm, a.procs, a.oracle, a.limit, a.sealed, a.per_parent, choices=tuple(c for c in a.choices.split(",") if c),
-        minutes=a.minutes)
+        minutes=a.minutes, specnb=a.specnb)
 
 
 if __name__ == "__main__":

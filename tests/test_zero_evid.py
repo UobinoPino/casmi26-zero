@@ -126,3 +126,13 @@ def test_the_documentation_table(tmp_path):
     with pytest.raises(SystemExit, match="ZDOCS FAILED: the files do not say of caffeine or aspirin what everyone knows"):
         docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, out, check=True)
     assert out.read_bytes() == before and not out.with_name(out.name + ".part").exists()
+
+
+def test_the_library_promotes_the_best_match_of_a_list():
+    group = np.array(["a", "a", "a", "b", "b", "c", "c", "d"], dtype=object)
+    lib = np.array([0.95, 0.70, np.nan, 0.65, 0.65, np.nan, np.nan, 0.85])
+    assert evid.promoted(group, lib, 0.9).tolist() == [True, False, False, False, False, False, False, False]
+    assert evid.promoted(group, lib, 0.8).tolist() == [True, False, False, False, False, False, False, True]
+    assert evid.promoted(group, lib, 0.6).tolist() == [True, False, False, True, True, False, False, True]   # a tie: each of them
+    assert not evid.promoted(group, np.full(8, np.nan), 0.0).any()                                           # nobody measured: nobody promoted
+    assert evid.promoted(group[::-1].copy(), lib[::-1].copy(), 0.8).tolist() == [True, False, False, False, False, False, False, True]
