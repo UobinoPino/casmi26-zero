@@ -27,6 +27,10 @@ ranker reads; the list compared with the cluster's is then the one the gate left
 MASS and DOCS are evidence weighed into every candidate's chance before the list is cut (casmi26.zero.evid): the weight
 of the candidate's mass error against the instrument's, and the weight of its documentation in PubChem inside the sets
 K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then the one without them.
+NP is evidence of the same kind (casmi26.zero.nplike): how much a candidate looks like a natural product by RDKit's
+NP-likeness, weighed inside the sets ("0.5": every set, or "P:1,K:0.5"). The scorer is tried at the kernel's first
+lines, in the fast commit too: a kernel whose RDKit has none stops there, where its log can be read.
+NET_W is the weight of the step net of AFTER (0: the module's own, casmi26.zero.after.NET_W).
 FAST is the fast commit: outside Kaggle's scoring run the kernel checks what it attaches and writes as its submission
 the list the cluster rehearsed on the visible test with this pack (rehearsal_<list>.csv), in minutes; the scoring run
 makes the list itself. Its log cannot be read: nothing of that run is checked before the board's number.
@@ -68,6 +72,8 @@ RERANK = -1.0                                                               # 0 
 AFTER = ""                                                                  # steps after the gate (casmi26.zero.after), like "net,uniq"
 MASS = 0.0                                                                  # the weight of the mass evidence (casmi26.zero.evid; 0: not read)
 DOCS = ""                                                                   # the documentation's weight inside K and P: "0.3", "K:0.2,P:0.4" ("": not read)
+NP = ""                                                                     # the NP-likeness' weight inside the sets: "0.5", "P:1,K:0.5" ("": not read)
+NET_W = 0.0                                                                 # the weight of the step net of AFTER (0: casmi26.zero.after.NET_W)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
@@ -160,7 +166,24 @@ if DOCS:
     print(f"ZINFER documentation table: {md.num_rows:,} structures in {md.num_row_groups:,} row groups", flush=True)
 
 from casmi26.paths import data_dir  # noqa: E402
+from casmi26.zero import after as zafter  # noqa: E402
 from casmi26.zero import infer  # noqa: E402
+from casmi26.zero import nplike  # noqa: E402
+
+if NP:                                                        # the scorer, tried where the log can be read: this image's RDKit must have it
+    np_w = nplike.parse(NP)
+    there = pack / f"rehearsal_{BASE}.csv"
+    tried = (pd.read_csv(there)["smiles"].astype(str).str.split(";").str[0].tolist() if BASE and there.exists() else [])[:2000]
+    tried = tried or ["CC(=O)Oc1ccccc1C(=O)O", "COc1cc(C=CC(=O)O)ccc1O"]
+    t_np = time.time()
+    got = nplike.scores(tried, os.cpu_count() or 4)
+    if not numpy.isfinite(got).any():
+        raise RuntimeError("RDKit's NP-likeness gave no number: this image's RDKit has no scorer (rdkit.Contrib.NP_Score)")
+    print(f"ZINFER np scorer: {int(numpy.isfinite(got).sum()):,} of {len(tried):,} first structures of the cluster's list scored in "
+          f"{time.time() - t_np:.1f} s, {float((got[numpy.isfinite(got)] > 0).mean()):.1%} of them look like a natural product (above 0) | "
+          "weights " + ", ".join(f"{k} {w:g}" for k, w in np_w.items()), flush=True)
+if NET_W:
+    zafter.check_net_w(NET_W, AFTER)                          # (a weight without its step stops the kernel here)
 
 test = data_dir() / "test.parquet"
 cores = os.cpu_count() or 4
@@ -172,7 +195,8 @@ def left() -> float:
 
 
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" + (f" | mass {MASS:g}" if MASS else "")
-      + (f" | docs {DOCS}" if DOCS else "") + (f" | after the gate: {AFTER}" if AFTER else ""), flush=True)
+      + (f" | docs {DOCS}" if DOCS else "") + (f" | np {NP}" if NP else "") + (f" | after the gate: {AFTER}" if AFTER else "")
+      + (f" | net weight {NET_W:g}" if NET_W else ""), flush=True)
 info = None
 writings, broke5 = None, 0
 fast = False
@@ -208,12 +232,13 @@ if BASE is not None and not fast:
     info = infer.run(test, pack, OUT, pubchem=pubchem[0] if pubchem else None, which=BASE, procs=cores, errors="molecule",
                      hours=max(left() - (GEN_HOURS if LANE5 and not INSIDE else 0.0), 0.001), device="cpu" if LANE5 else None,
                      **({"writings": writings} if writings is not None else {}), **({"after": AFTER} if AFTER else {}),
-                     **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}))
+                     **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}),
+                     **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"
-        gate_s = OUT.with_name(infer.BEFORE)                   # with AFTER, MASS or DOCS: the list without them is the one the cluster made
-        ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
+        gate_s = OUT.with_name(infer.BEFORE)                   # with AFTER, MASS, DOCS or NP: the list without them is the one the cluster made
+        ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS or NP) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
         theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
         if theirs is None:
             print(f"ZINFER rehearsal: the pack holds no list {BASE} of the cluster's", flush=True)

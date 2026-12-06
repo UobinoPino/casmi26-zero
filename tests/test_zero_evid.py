@@ -153,3 +153,16 @@ def test_how_natural_a_candidate_looks():
     assert np.allclose(e, [3.0, -3.0, 0.0, 0.0, 0.0, 1.0])
     e = nplike.evidence([2.0, np.nan, 0.0], ["a", "a", "a"])
     assert np.allclose(e, [2.0, 1.0, 0.0])
+    # the weights a list for Kaggle is asked with: one for every set, or each set's own
+    assert nplike.parse("0.5") == {"K": 0.5, "P": 0.5, "D": 0.5} and list(nplike.parse("d:2,P:1")) == ["P", "D"]
+    assert nplike.parse("P:1,K:0.5") == {"K": 0.5, "P": 1.0} and nplike.parse({"P": 0.25}) == {"P": 0.25}
+    assert nplike.parse("") == {} and nplike.parse(None) == {} and nplike.parse("0") == {} and nplike.parse("P:0") == {}
+    for bad in ("much", "X:1", "P:-1", "P:", "K:nan"):
+        with pytest.raises(ValueError, match="--np "):
+            nplike.parse(bad)
+    said = nplike.line({"weights": {"K": 0.5, "P": 1.0}, "structures": 12345, "seconds": 7.4, "firsts": {"other": 9, "of": 400},
+                        "sets": {"K": {"candidates": 5000, "scored": 0.999, "natural": 0.66}, "P": {"candidates": 9000, "scored": 1.0, "natural": 0.37}}})
+    assert said == ("ZINFER np: K weight 0.5, P weight 1; 12,345 structures scored in 7 s; 66.0% of K's 5,000 candidates look like a natural product "
+                    "(99.9% have a number), 37.0% of P's 9,000 candidates look like a natural product (100.0% have a number) | another first "
+                    "structure for 9 of 400 molecules")
+    assert nplike.line({"error": "ValueError: x"}) == "ZINFER np: FAILED (ValueError: x): the lists are without it"

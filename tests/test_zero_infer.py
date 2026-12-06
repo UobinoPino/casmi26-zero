@@ -763,6 +763,10 @@ def test_the_steps_after_the_gate(kaggle, monkeypatch):
         infer.run(test, pack, tmp / "a_bad" / "submission.csv", after="net,sink", errors="raise", **how)
     with pytest.raises(ValueError, match="--after is for a list that goes through the gate"):
         infer.run(test, pack, tmp / "a_bad" / "submission.csv", which="known", after="net", errors="raise", **how)
+    with pytest.raises(ValueError, match="--net-w is the weight of the step net: --after does not name it"):
+        infer.run(test, pack, tmp / "a_bad" / "submission.csv", after="uniq", net_w=0.6, errors="raise", **how)
+    with pytest.raises(ValueError, match="--net-w is the weight of the step net, above 0"):
+        infer.run(test, pack, tmp / "a_bad" / "submission.csv", after="net", net_w=-0.6, errors="raise", **how)
     assert not (tmp / "a_bad").exists()
     plain = infer.run(test, pack, tmp / "a_plain" / "submission.csv", errors="raise", **how)
     assert "after" not in plain and not (tmp / "a_plain" / infer.BEFORE).exists()
@@ -792,6 +796,14 @@ def test_the_steps_after_the_gate(kaggle, monkeypatch):
                       **{**how, "procs": 1})
     assert (tmp / "a_again" / "submission.csv").read_bytes() == (tmp / "a_all" / "submission.csv").read_bytes()   # the same list on one core
     assert again["after"]["lists_changed"] == moved
+    # the network at a weight of its own: said in the log; the step alone at the module's weight is the step without one
+    net0 = infer.run(test, pack, tmp / "a_net0" / "submission.csv", after="net", errors="raise", **how)
+    net3 = infer.run(test, pack, tmp / "a_net3" / "submission.csv", after="net", net_w=zafter.NET_W, errors="raise", **how)
+    net9 = infer.run(test, pack, tmp / "a_net9" / "submission.csv", after="net", net_w=3.0, errors="raise", **how)
+    assert net0["after"]["net"]["weight"] == net3["after"]["net"]["weight"] == zafter.NET_W and net9["after"]["net"]["weight"] == 3.0
+    assert (tmp / "a_net3" / "submission.csv").read_bytes() == (tmp / "a_net0" / "submission.csv").read_bytes()
+    assert net9["after"]["lists_changed"] >= net0["after"]["lists_changed"]
+    assert "; weight 3: " in [x for x in infer.lines(net9) if x.startswith("ZINFER after net")][0]
 
     # a step that breaks: the lists are as they were before it, and the log says FALLBACK (the ship refuses such a kernel)
     def breaks(state, *args, **kwargs):
@@ -830,7 +842,9 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
                              "sids": rng.integers(2, 60, len(half)).astype(np.int32), "pmids": rng.integers(0, 40, len(half)).astype(np.int32)},
                             schema=zdocs.SCHEMA), table_d, row_group_size=64)
     for bad, text in ((dict(mass=-1.0), "--mass is the weight of the mass evidence"), (dict(docs_weight="0.3"), "--docs-weight needs the table"),
-                      (dict(mass=1.0, which="known"), "--mass and --docs are for a list that goes through the gate"),
+                      (dict(mass=1.0, which="known"), "--mass, --docs and --np are for a list that goes through the gate"),
+                      (dict(np_weight="1", which="known"), "--mass, --docs and --np are for a list that goes through the gate"),
+                      (dict(np_weight="X:1"), "--np names the sets K, P, D"),
                       (dict(docs=table_d, docs_weight="D:1"), "--docs-weight names the sets K, P")):
         with pytest.raises(ValueError, match=text):                         # said before anything is read or written
             infer.run(test, pack, tmp / "e_bad" / "submission.csv", errors="raise", **how, **bad)
@@ -881,6 +895,62 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     for _, g in one:
         g = g.sort_values("pop")
         assert g["gain"].iloc[-1] - g["gain"].iloc[0] == pytest.approx(2.0 * (g["pop"].iloc[-1] - g["pop"].iloc[0]), abs=1e-6)
+
+    # how much a candidate looks like a natural product, inside the sets: every set keeps its own chance, and a candidate
+    # gains on another of its set by the weight times the difference of their NP-likeness (cut at the ends)
+    from casmi26.zero import nplike
+
+    nat = infer.run(test, pack, tmp / "e_np" / "submission.csv", np_weight="P:2,K:0.5", errors="raise", **how)
+    assert nat["fallbacks"] == [] and "mass" not in nat and "docs" not in nat
+    assert (tmp / "e_np" / infer.BEFORE).read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
+    n = nat["np"]
+    assert n["weights"] == {"K": 0.5, "P": 2.0} and set(n["sets"]) == {"K", "P"} and n["structures"] > 0 and n["firsts"]["of"] == len(kaggle["asked"])
+    assert n["sets"]["P"]["scored"] > 0.9 and 0 <= n["sets"]["P"]["natural"] <= 1 and n["firsts"]["other"] > 0
+    c3 = pd.read_parquet(tmp / "e_np" / "zinfer_candidates.parquet")
+    assert c3.groupby(["mol", "set"])["prob"].sum().to_numpy() == pytest.approx(c0.groupby(["mol", "set"])["prob"].sum().to_numpy())
+    j = c0.merge(c3, on=["mol", "set", "smiles"], suffixes=("0", "3"))
+    j = j.assign(gain=np.log(j["prob3"] / j["prob0"]))
+    seen = 0
+    for (_, kind), g in j[j["set"].isin(["K", "P", "D"])].groupby(["mol", "set"]):
+        score = np.clip(nplike.scores(g["smiles"].to_numpy(dtype=object)), -nplike.CLIP, nplike.CLIP)
+        if kind == "D":
+            assert g["gain"].to_numpy() == pytest.approx(0.0, abs=1e-9)        # a set that was not named is not touched
+        elif np.isfinite(score).all() and len(g) == int(((c0["mol"] == g["mol"].iloc[0]) & (c0["set"] == kind)).sum()):
+            w = {"K": 0.5, "P": 2.0}[kind]
+            assert (g["gain"] - g["gain"].iloc[0]).to_numpy() == pytest.approx(w * (score - score[0]), abs=1e-6)
+            seen += 1
+    assert seen > 0
+    assert [x.split(",")[0] for x in infer.lines(nat) if x.startswith("ZINFER np:")] == ["ZINFER np: K weight 0.5"]
+    assert json.loads((tmp / "e_np" / "zinfer.json").read_text())["np"]["weights"] == {"K": 0.5, "P": 2.0}
+    # with the documentation: the two add up inside a set
+    both = infer.run(test, pack, tmp / "e_np_docs" / "submission.csv", docs=table_d, docs_weight="2", np_weight="P:2,K:0.5", errors="raise", **how)
+    c4 = pd.read_parquet(tmp / "e_np_docs" / "zinfer_candidates.parquet")
+    j = c0.merge(c2, on=["mol", "set", "smiles"], suffixes=("0", "2")).merge(c3[["mol", "set", "smiles", "prob"]].rename(columns={"prob": "prob3"}),
+                                                                             on=["mol", "set", "smiles"]).merge(
+        c4[["mol", "set", "smiles", "prob"]].rename(columns={"prob": "prob4"}), on=["mol", "set", "smiles"])
+    for _, g in j.groupby(["mol", "set"]):
+        gain = lambda col: (np.log(g[col] / g["prob0"]) - np.log(g[col].iloc[0] / g["prob0"].iloc[0])).to_numpy()   # noqa: E731
+        assert gain("prob4") == pytest.approx(gain("prob2") + gain("prob3"), abs=1e-6)
+    assert both["fallbacks"] == [] and set(both) >= {"docs", "np"}
+    said = [x.split(":")[0] for x in infer.lines(both) if x.startswith(("ZINFER docs:", "ZINFER np:"))]
+    assert said == ["ZINFER docs", "ZINFER np"]
+    # the scorer breaking: the chances are as the documentation left them, and the log says FALLBACK
+    def no_scorer(*args, **kwargs):
+        raise ImportError("no NP_Score here")
+
+    monkeypatch.setattr(nplike, "scores", no_scorer)
+    with pytest.raises(ImportError, match="no NP_Score here"):
+        infer.run(test, pack, tmp / "e_np_raise" / "submission.csv", np_weight="1", errors="raise", **how)
+    soft = infer.run(test, pack, tmp / "e_np_soft" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", **how)
+    assert soft["fallbacks"] == ["the NP-likeness"] and soft["np"] == {"error": "ImportError: no NP_Score here"}
+    assert (tmp / "e_np_soft" / "submission.csv").read_bytes() == (tmp / "e_docs" / "submission.csv").read_bytes()
+    assert [x for x in infer.lines(soft) if x.startswith("ZINFER np:")] == ["ZINFER np: FAILED (ImportError: no NP_Score here): the lists are without it"]
+    monkeypatch.setattr(nplike, "scores", lambda smiles, procs=1: np.full(len(smiles), np.nan))     # a scorer that reads nothing is one that broke
+    soft = infer.run(test, pack, tmp / "e_np_soft2" / "submission.csv", np_weight="1", **how)
+    assert soft["fallbacks"] == ["the NP-likeness"] and "no candidate has an NP-likeness" in soft["np"]["error"]
+    assert (tmp / "e_np_soft2" / "submission.csv").read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
+    monkeypatch.undo()
+    monkeypatch.setattr(evid, "ppm_of", lambda t: np.array([zlib.crc32(str(x).encode()) % 2001 / 100.0 - 10.0 for x in t["smiles"]]))
 
     # the mass, with an instrument far from the candidates' own centre, moves first places; with a step after the gate,
     # the list kept next to the submission is still the one without any of it

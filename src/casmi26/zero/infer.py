@@ -89,6 +89,7 @@ from casmi26.spectra import Spectra, _offsets, _ranges
 from casmi26.zero import after as zafter
 from casmi26.zero import docs as zdocs
 from casmi26.zero import evid as zevid
+from casmi26.zero import nplike as znp
 from casmi26.zero import bench, lanes, libev, table
 from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
@@ -811,7 +812,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
-        docs=None, docs_weight=None) -> dict:
+        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -822,6 +823,9 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     weight of a candidate's documentation inside the sets K and P ('0.3', or 'K:0.2,P:0.4'). With either, the list without
     them is the one written next to the submission (submission_before.csv), and one that breaks as a whole leaves the
     chances as they were and says so (FALLBACK), as a step after the gate does.
+    np_weight: how much a candidate looks like a natural product (casmi26.zero.nplike), weighed in the same way and at the
+    same place: '0.5' inside every set, or 'P:1,K:0.5'; inside a set it adds to the documentation.
+    net_w: the weight of the step net after the gate (0: the module's own, casmi26.zero.after.NET_W).
     writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
     join the set D of a list with lane 4, as on the bench (casmi26.zero.table --lane5)."""
     if which not in LISTS:
@@ -832,15 +836,17 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     if after and which not in GATED:
         raise ValueError(f"--after is for a list that goes through the gate ({', '.join(GATED)}), not {which}: its steps add to the gate's "
                          "probabilities")
+    net_w = zafter.check_net_w(net_w, after) or 0.0           # (a weight without its step stops the run here too)
     mass = float(mass or 0.0)
     docs_w = zevid.parse_docs(docs_weight)
+    np_w = znp.parse(np_weight)
     if mass < 0 or not np.isfinite(mass):
         raise ValueError(f"--mass is the weight of the mass evidence, 0 or more, not {mass}")
     if docs_w and docs is None:
         raise ValueError("--docs-weight needs the table of the documentation (--docs docs.parquet, cluster/zero_docs.sh)")
-    if (mass or docs_w) and which not in GATED:
-        raise ValueError(f"--mass and --docs are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh the "
-                         "gate's chances")
+    if (mass or docs_w or np_w) and which not in GATED:
+        raise ValueError(f"--mass, --docs and --np are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
+                         "the gate's chances")
     if docs_w and not Path(docs).is_file():                    # said before any lane runs: on Kaggle that is hours
         raise FileNotFoundError(f"{docs}: no table of the documentation there (the dataset casmi26-zero-docs of cluster/zero_docs.sh)")
     start = time.time()
@@ -1336,12 +1342,14 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         return rows, lists
 
     # ---- evidence no ranker reads, weighed in before the lists are cut (casmi26.zero.evid): how documented a candidate
-    # of K or P is, inside its set; then every candidate's mass against the query's. The list without them is made first:
-    # it is the one the cluster rehearsed, and it is written next to the submission
+    # of K or P is and how much a candidate looks like a natural product, inside its set; then every candidate's mass
+    # against the query's. The list without them is made first: it is the one the cluster rehearsed, and it is written
+    # next to the submission
     bare = None
-    if which in GATED and (mass or docs_w):
+    if which in GATED and (mass or docs_w or np_w):
         _, bare = cut()
         mol = t["mol"].to_numpy()
+        added: dict = {}                                      # what the evidence adds inside a set, before its softmax
 
         def firsts(before: np.ndarray, now: np.ndarray) -> dict:
             a = pd.Series(before).groupby(mol).idxmax().to_numpy()
@@ -1356,35 +1364,83 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             print(f"ZINFER FALLBACK: {what} failed ({type(err).__name__}: {err}): the chances are as they were before it", flush=True)
             return {"error": f"{type(err).__name__}: {err}"}
 
+        def keep() -> tuple:
+            return (dict(within), dict(added), t["prob"].to_numpy(np.float64).copy(),
+                    t["belief"].to_numpy(np.float64).copy() if "belief" in t.columns else None)
+
+        def back(kept: tuple) -> None:
+            within.clear()
+            within.update(kept[0])
+            added.clear()
+            added.update(kept[1])
+            t["prob"] = kept[2]
+            if kept[3] is not None:
+                t["belief"] = kept[3]
+
+        def into_sets(more: dict) -> None:
+            """The sets' insides with `more` ({set: what each of its candidates takes}) on top of what was added before."""
+            for kind, add in more.items():
+                sel, sizes, _ = within[kind]
+                starts = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int64)
+                added[kind] = added.get(kind, 0.0) + add
+                p = _softmax(inside[kind] + added[kind], starts, sizes)
+                within[kind] = (sel, sizes, p)
+                if rechain is None:
+                    t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
+            if rechain is not None:                           # the chain's chances of the sets, with the sets' new insides
+                through, told, post = rechain
+                t["prob"], t["belief"] = through(told), through(post)
+
         if docs_w:
-            kept = (dict(within), t["prob"].to_numpy(np.float64).copy(), t["belief"].to_numpy(np.float64).copy() if "belief" in t.columns else None)
+            kept = keep()
             try:
                 q = t["q_mass"].to_numpy(np.float64)
                 found = zdocs.read(docs, np.unique(q[np.isfinite(q)]), zevid.DOCS_PPM)
                 pop = zdocs.of(found, t["key14"].to_numpy(dtype=object))
-                sets_said = {}
+                more, sets_said = {}, {}
                 for kind, w in docs_w.items():
                     if kind not in within:
                         continue
-                    sel, sizes, _ = within[kind]
-                    starts = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int64)
-                    p = _softmax(inside[kind] + w * pop[sel], starts, sizes)
-                    within[kind] = (sel, sizes, p)
+                    sel = within[kind][0]
+                    more[kind] = w * pop[sel]
                     sets_said[kind] = {"candidates": int(sel.sum()), "documented": round(float((pop[sel] > 0).mean()), 4)}
-                    if rechain is None:
-                        t.loc[sel, "prob"] = float(kag["priors"][kind]) * p
-                if rechain is not None:                       # the chain's chances of the sets, with the sets' new insides
-                    through, told, post = rechain
-                    t["prob"], t["belief"] = through(told), through(post)
+                into_sets(more)
                 info["docs"] = {"weights": docs_w, "rows": int(len(found)), "sets": sets_said, "table": Path(docs).name,
-                                "firsts": firsts(kept[1], t["prob"].to_numpy(np.float64))}
+                                "firsts": firsts(kept[2], t["prob"].to_numpy(np.float64))}
             except Exception as err:  # noqa: BLE001
-                within.clear()
-                within.update(kept[0])
-                t["prob"] = kept[1]
-                if kept[2] is not None:
-                    t["belief"] = kept[2]
+                back(kept)
                 info["docs"] = lost("the documentation", err)
+        if np_w:
+            kept = keep()
+            try:
+                began = time.time()
+                rows = np.zeros(len(t), bool)
+                for kind in np_w:
+                    if kind in within:
+                        rows |= within[kind][0]
+                if not rows.any():
+                    raise ValueError(f"the list {which} has none of the sets --np names ({', '.join(np_w)})")
+                raw = np.full(len(t), np.nan)
+                smiles = t.loc[rows, "smiles"].to_numpy(dtype=object)
+                raw[rows] = znp.scores(smiles, procs)
+                more, sets_said = {}, {}
+                for kind, w in np_w.items():
+                    if kind not in within:
+                        continue
+                    sel, sizes, _ = within[kind]
+                    more[kind] = w * znp.evidence(raw[sel], np.repeat(np.arange(len(sizes)), sizes))
+                    known = np.isfinite(raw[sel])
+                    sets_said[kind] = {"candidates": int(sel.sum()), "scored": round(float(known.mean()), 4) if sel.any() else 0.0,
+                                       "natural": round(float((raw[sel][known] > 0).mean()), 4) if known.any() else 0.0}
+                if not np.isfinite(raw[rows]).any():
+                    raise ValueError("no candidate has an NP-likeness: RDKit's scorer gave none")
+                into_sets(more)
+                info["np"] = {"weights": {k: w for k, w in np_w.items() if k in sets_said}, "structures": int(len(set(smiles.tolist()))),
+                              "seconds": round(time.time() - began, 1), "clip": znp.CLIP, "sets": sets_said,
+                              "firsts": firsts(kept[2], t["prob"].to_numpy(np.float64))}
+            except Exception as err:  # noqa: BLE001
+                back(kept)
+                info["np"] = lost("the NP-likeness", err)
         if mass:
             try:
                 m = zevid.fit(t)
@@ -1429,7 +1485,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 print(f"ZINFER FALLBACK: the step {step} after the gate failed ({type(err).__name__}: {err}): the lists are as they "
                       "were before it", flush=True)
 
-            final, info["after"] = zafter.apply(after, lists, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke)
+            final, info["after"] = zafter.apply(after, lists, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
+                                                net_w=net_w or None)
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise
@@ -1678,6 +1735,7 @@ def lines(info: dict) -> list[str]:
            *(gate_lines(info["gate"], info["list"]) if info.get("gate") else []),
            *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
            *([zevid.docs_line(info["docs"])] if info.get("docs") else []),
+           *([znp.line(info["np"])] if info.get("np") else []),
            *([zevid.mass_line(info["mass"])] if info.get("mass") else []),
            *(zafter.lines(info["after"]) if info.get("after") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "
@@ -1698,9 +1756,11 @@ def cli(argv=None) -> None:
     ap.add_argument("--mass", type=float, default=0.0, help="the weight of the mass evidence (casmi26.zero.evid; 0: not read)")
     ap.add_argument("--docs", default=None, help="docs.parquet of casmi26.zero.docs (cluster/zero_docs.sh)")
     ap.add_argument("--docs-weight", default="", help="the weight of the documentation inside the sets K and P: 0.3, or K:0.2,P:0.4")
+    ap.add_argument("--np", dest="np_weight", default="", help="the weight of the NP-likeness inside the sets (casmi26.zero.nplike): 0.5, or P:1,K:0.5")
+    ap.add_argument("--net-w", type=float, default=0.0, help="the weight of the step net of --after (0: casmi26.zero.after.NET_W)")
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
-        docs_weight=a.docs_weight)
+        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w)
 
 
 if __name__ == "__main__":

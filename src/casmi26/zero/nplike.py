@@ -16,6 +16,10 @@ What it is worth is measured on the bench by the evidence lab (cluster/zero_evid
 read is gold, the molecules Enveda measured as natural products. Among the bronze molecules of the public libraries
 many answers are synthetic, and there the evidence can only cost; the silver molecules were chosen by this very number
 (NP-likeness above 0: casmi26.zero.folds), and there it gains by construction.
+
+A list for Kaggle takes it with the weights of --np (casmi26.zero.infer; scripts/ship_zero.sh --np): '0.5' is that
+weight inside every set, 'P:1,K:0.5' each set's own. It is weighed in where the documentation is, before the lists are
+cut, and the two add up inside a set.
 """
 
 from __future__ import annotations
@@ -28,7 +32,38 @@ import pandas as pd
 
 CLIP = 3.0          # no structure is believed more or less natural than this
 CHUNK = 5_000       # structures a process takes at a time
+KINDS = ("K", "P", "D")
 _MODEL: list = []
+
+
+def parse(text) -> dict:
+    """'0.5' -> that weight inside every set; 'P:1,K:0.5' -> each set's; '' or 0 -> {} (not read)."""
+    if isinstance(text, dict):
+        got = {str(k): float(v) for k, v in text.items()}
+    elif text is None or str(text).strip() == "":
+        return {}
+    else:
+        text = str(text).strip()
+        try:
+            got = {k: float(text) for k in KINDS} if ":" not in text else {
+                part.split(":")[0].strip().upper(): float(part.split(":")[1]) for part in text.split(",") if part.strip()}
+        except (ValueError, IndexError):
+            raise ValueError(f"--np is a number (0.5) or P:1,K:0.5, not {text!r}") from None
+    bad = [k for k in got if k not in KINDS]
+    if bad or any(not np.isfinite(v) or v < 0 for v in got.values()):
+        raise ValueError(f"--np names the sets {', '.join(KINDS)} with weights of 0 or more, not {text!r}")
+    return {k: got[k] for k in KINDS if got.get(k, 0) > 0}
+
+
+def line(d: dict) -> str:
+    """What the evidence did to a file's lists, for the log."""
+    if d.get("error"):
+        return f"ZINFER np: FAILED ({d['error']}): the lists are without it"
+    f = d["firsts"]
+    return ("ZINFER np: " + ", ".join(f"{k} weight {w:g}" for k, w in d["weights"].items()) + f"; {d['structures']:,} structures scored in "
+            f"{d['seconds']:.0f} s; " + ", ".join(f"{v['natural']:.1%} of {k}'s {v['candidates']:,} candidates look like a natural product "
+                                                  f"({v['scored']:.1%} have a number)" for k, v in d["sets"].items())
+            + f" | another first structure for {f['other']:,} of {f['of']:,} molecules")
 
 
 def _model():

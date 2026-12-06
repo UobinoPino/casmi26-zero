@@ -235,8 +235,11 @@ def _fingerprints(smiles: list) -> list:
     return out
 
 
-def net(state: State, store, n_adducts: int, failed: list | None = None, seconds: float = NET_SECONDS) -> dict:
+def net(state: State, store, n_adducts: int, failed: list | None = None, seconds: float = NET_SECONDS, weight: float | None = None) -> dict:
+    """weight: what one standard deviation of N inside a list is worth (None: NET_W)."""
     from rdkit import DataStructs
+
+    worth = NET_W if weight is None else float(weight)
 
     found, info = edges(store, state.ids, n_adducts, seconds)
     near: dict = {}
@@ -263,7 +266,7 @@ def net(state: State, store, n_adducts: int, failed: list | None = None, seconds
                     total += (w ** 4) * float(probs[j][c]) * sim
             sd = float(total.std())
             if sd > 1e-9:
-                gain[i] = NET_W * (total - total.mean()) / sd
+                gain[i] = worth * (total - total.mean()) / sd
         except Exception as err:  # noqa: BLE001
             if failed is None:
                 raise
@@ -274,7 +277,7 @@ def net(state: State, store, n_adducts: int, failed: list | None = None, seconds
     moved = state.sort_all()
     degree = np.array([len(v) for v in near.values()]) if near else np.zeros(0)
     return {**info, "edges": int(len(found)), "molecules_with_a_neighbour": int(len(near)), "molecules_moved_by_it": int(spoke),
-            "neighbours_median": float(np.median(degree)) if len(degree) else 0.0, "weight": NET_W, **moved}
+            "neighbours_median": float(np.median(degree)) if len(degree) else 0.0, "weight": worth, **moved}
 
 
 # ---- adducts -----------------------------------------------------------------------------------------------------------
@@ -544,12 +547,27 @@ def parse(text) -> tuple:
     return tuple(s for s in STEPS if s in names)
 
 
+def check_net_w(net_w, steps) -> float | None:
+    """The weight asked for the step net: None when none was (the step then takes NET_W). An error when it is not a
+    weight, or when the steps do not hold net."""
+    if net_w is None or float(net_w) == 0.0:
+        return None
+    net_w = float(net_w)
+    if not np.isfinite(net_w) or net_w < 0:
+        raise ValueError(f"--net-w is the weight of the step net, above 0, not {net_w}")
+    if "net" not in parse(steps):
+        raise ValueError("--net-w is the weight of the step net: --after does not name it")
+    return net_w
+
+
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
-          failed: list | None = None, start: float | None = None, on_error=None) -> tuple[dict, dict]:
+          failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None) -> tuple[dict, dict]:
     """The lists ({molecule: frame in the gate's order}) through the steps named: the same frames with their rows in the new
     order, and what each step did. A step that breaks as a whole leaves the lists as they were before it and is named in
-    the second value (on_error(step, err) is called; with none, the error is raised)."""
+    the second value (on_error(step, err) is called; with none, the error is raised). net_w: the weight of the step net
+    (None or 0: NET_W)."""
     steps = parse(steps)
+    net_w = check_net_w(net_w, steps)
     state = State(lists, final)
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
@@ -557,7 +575,7 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
             if step == "net":
-                info[step] = net(state, store, n_adducts, failed)
+                info[step] = net(state, store, n_adducts, failed, weight=net_w)
             elif step == "adducts":
                 info[step] = adducts(state, store, Path(pack), adduct_names, procs, failed, start)
             elif step == "uniq":
@@ -590,7 +608,7 @@ def lines(info: dict) -> list[str]:
             out.append(f"ZINFER after net: {d['spectra']:,} spectra, {d['pairs']:,} pairs compared in {d['seconds']:.0f} s"
                        + (f" ({d['pairs_left']:,} left for lack of time)" if d.get("pairs_left") else "")
                        + f"; {d['edges']:,} edges (modified cosine of {EDGE} or more on {MATCHES} peaks or more), {d['molecules_with_a_neighbour']:,} "
-                       f"molecules have a neighbour (median {d['neighbours_median']:.0f}); weight {d['weight']}: {d['lists_changed']:,} lists changed, "
+                       f"molecules have a neighbour (median {d['neighbours_median']:.0f}); weight {d['weight']:g}: {d['lists_changed']:,} lists changed, "
                        f"{d['firsts_changed']:,} first places")
         elif step == "adducts":
             told = ", ".join(f"{name} {v.get('share', 0):.0%}" + (f" AUC {v['auc']:.2f}" if "auc" in v else " LEFT OUT" if "left_out" in v else "")

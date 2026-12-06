@@ -117,6 +117,19 @@ def test_the_network_pulls_a_candidate_towards_what_the_neighbour_is_believed_to
     assert len(said) == 2 and said[0].startswith("ZINFER after net: 4 spectra, 3 pairs compared in ") and "; 1 edges (" in said[0]
     assert said[0].endswith("weight 0.3: 1 lists changed, 1 first places")
     assert said[1] == "ZINFER after (net): 1 of 4 lists changed, 1 first structures are other than the gate's"
+    # the weight asked for: a light one leaves the gate's order, a heavy one is said in the log; none is the module's own
+    assert d["weight"] == after.NET_W
+    light, told = after.apply("net", lists, store, None, ADDUCTS, N_TEST, net_w=0.01)
+    assert order(light) == order(lists) and told["net"]["weight"] == 0.01 and told["lists_changed"] == 0
+    heavy, told = after.apply("net", lists, store, None, ADDUCTS, N_TEST, net_w=0.6)
+    assert order(heavy)[0] == [HYDROXY, ALKANE, PEPTIDE] and told["net"]["weight"] == 0.6
+    assert after.lines(told)[0].endswith("weight 0.6: 1 lists changed, 1 first places")
+    assert after.apply("net", lists, store, None, ADDUCTS, N_TEST, net_w=0.0)[1]["net"]["weight"] == after.NET_W
+    assert after.check_net_w(None, "net") is None and after.check_net_w(0, "uniq") is None and after.check_net_w("0.6", "uniq,net") == 0.6
+    with pytest.raises(ValueError, match="--net-w is the weight of the step net: --after does not name it"):
+        after.apply("uniq", lists, store, None, ADDUCTS, N_TEST, net_w=0.6)
+    with pytest.raises(ValueError, match="--net-w is the weight of the step net, above 0"):
+        after.check_net_w(-1.0, "net")
 
     # the neighbour's very structure says nothing for itself: two molecules of a file are two molecules
     same = {0: a_list([(ALKANE, 0.40), (METHOXY, 0.35), (PEPTIDE, 0.10)]), 1: a_list([(METHOXY, 0.90)])}

@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--fast] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--np W] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -43,6 +43,13 @@
 #               steps of --after; the kernel's name takes -m, -d or -md before the steps' letters, its output a
 #               folder of its own (kout-...-eXX). Not with gen or chain4g. The list compared with the cluster's is
 #               the one without them.
+#   --np W      the weight of a candidate's NP-likeness inside the sets (casmi26.zero.nplike: how much it looks like a
+#               natural product by RDKit's scorer), like --np 0.5 (every set) or --np P:1,K:0.5; weighed in where the
+#               documentation is, and the two add up. It needs no dataset. The kernel's name takes p and the weights
+#               among those letters (-mdp1, -mdpp1k05), so that two weights run side by side. The kernel tries the
+#               scorer at its first lines, in a fast commit too.
+#   --net-w W   the weight of the step net of --after (casmi26.zero.after.NET_W, 0.3, when left out), like --net-w 0.6;
+#               the kernel's name takes w and the weight after the steps' letters (-nw06)
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
 #   --fast      the fast commit: outside Kaggle's scoring run the kernel only checks what it attaches and writes as its
 #               submission the list the cluster rehearsed with the pack, in minutes; the scoring run makes the list
@@ -65,8 +72,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--fast] [--after STEPS] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW=""
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--np W] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -85,6 +92,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --after) AFTER="${2:-}"; shift 2 ;;
     --mass) MASS="${2:-}"; shift 2 ;;
     --docs) DOCS="${2:-}"; shift 2 ;;
+    --np) NP="${2:-}"; shift 2 ;;
+    --net-w) NETW="${2:-}"; shift 2 ;;
     *) echo "unknown option $1"; echo "$usage"; exit 2 ;;
   esac
 done
@@ -123,6 +132,14 @@ if [[ -n "$AFTER" ]]; then
   done
   [[ -n "$AFTER" ]] || { echo "--after names steps among net, adducts, uniq, synth (like net,uniq)"; exit 2; }
 fi
+NETW_PY=0.0
+if [[ -n "$NETW" ]]; then
+  [[ "$NETW" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] && awk -v x="$NETW" 'BEGIN { exit !(x + 0 > 0) }' || { echo "--net-w is the weight of the step net, above 0, like 0.6"; exit 2; }
+  [[ ",$AFTER," == *,net,* ]] || { echo "--net-w is the weight of the step net: --after does not name it (like --after net --net-w 0.6)"; exit 2; }
+  NETW=$(awk -v x="$NETW" 'BEGIN { printf "%g", x }')        # as the kernel's log writes it
+  NETW_PY=$(awk -v x="$NETW" 'BEGIN { printf "%.6f", x }')
+  ATAG="${ATAG}w${NETW//./}"                                 # (the weight is in the name: two of them run side by side)
+fi
 # the evidence weighed in before the list is cut: the mass, the documentation; their letters for the kernel's name
 ETAG="" MASS_PY=0.0
 if [[ -n "$MASS" ]]; then
@@ -135,9 +152,13 @@ if [[ -n "$DOCS" ]]; then
   [[ "$DOCS" =~ ^(([0-9]+|[0-9]*\.[0-9]+)|[KP]:([0-9]+|[0-9]*\.[0-9]+)(,[KP]:([0-9]+|[0-9]*\.[0-9]+))?)$ ]] || { echo "--docs is the weight of the documentation inside K and P: 0.3, or K:0.2,P:0.4"; exit 2; }
   ETAG="${ETAG}d"
 fi
+if [[ -n "$NP" ]]; then
+  [[ "$NP" =~ ^(([0-9]+|[0-9]*\.[0-9]+)|[KPD]:([0-9]+|[0-9]*\.[0-9]+)(,[KPD]:([0-9]+|[0-9]*\.[0-9]+)){0,2})$ ]] || { echo "--np is the weight of the NP-likeness inside the sets: 0.5, or P:1,K:0.5"; exit 2; }
+  ETAG="${ETAG}p$(tr -cd 'a-z0-9' <<<"${NP,,}")"          # (the weights are in the name: two of them run side by side)
+fi
 if [[ -n "$ETAG" ]]; then
-  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass and --docs are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
-  case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--mass and --docs weigh the gate's chances: not for the list $LIST"; exit 2 ;; esac
+  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass, --docs and --np are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
+  case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--mass, --docs and --np weigh the gate's chances: not for the list $LIST"; exit 2 ;; esac
 fi
 
 COMP=enveda-CASMI26-molecule-id-mass-spectra
@@ -178,7 +199,7 @@ from pathlib import Path
 wheel = zipfile.ZipFile(sys.argv[1])
 names = sorted(n for n in wheel.namelist() if n.startswith("casmi26/") and n.endswith(".py"))
 need = [f"casmi26/zero/{n}.py" for n in ("infer", "lanes", "libev", "table", "rank", "encoder", "encdata", "bench", "fp", "lane4", "derive", "ensemble",
-                                         "gen", "lane5", "after", "evid", "docs")]
+                                         "gen", "lane5", "after", "evid", "docs", "nplike")]
 need += [f"casmi26/{n}.py" for n in ("data", "spectra", "databases", "metric", "submission", "paths")]
 missing = [n for n in need if n not in names]
 if missing:
@@ -228,9 +249,10 @@ if [[ -z "$RESUME" ]]; then
     -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
     -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
     -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
+    -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" \
     kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?)$" "$K/zero.py") != 13 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS and FAST lines to set"; exit 1
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?)$" "$K/zero.py") != 15 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP and NET_W lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
@@ -272,7 +294,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -341,7 +363,12 @@ if (( FAST )); then   # the fast commit: what the kernel attaches, and the clust
     expect "the documentation was asked" "| docs $DOCS"
     expect "the documentation's table is attached" "ZINFER documentation table: "
   fi
+  if [[ -n "$NP" ]]; then
+    expect "the NP-likeness was asked" "| np $NP"
+    expect "this image's RDKit has the scorer" "ZINFER np scorer: "
+  fi
   if [[ -n "$AFTER" ]]; then expect "the steps after the gate were asked" "| after the gate: $AFTER"; fi
+  if [[ -n "$NETW" ]]; then expect "the weight of the step net was asked" "| net weight $NETW"; fi
   if (( G5 )); then
     expect "the generator as the cluster wrote it" "gen.pt of the size the cluster wrote"
     refuse "the kernel had a GPU" "GPU: NONE"
@@ -378,6 +405,15 @@ if [[ -n "$DOCS" ]]; then
   expect "the documentation was asked" "| docs $DOCS"
   expect "the documentation's table is attached" "ZINFER documentation table: "
   expect "the documentation was weighed in" "ZINFER docs: "
+fi
+if [[ -n "$NP" ]]; then
+  expect "the NP-likeness was asked" "| np $NP"
+  expect "this image's RDKit has the scorer" "ZINFER np scorer: "
+  expect "the NP-likeness was weighed in" "ZINFER np: "
+fi
+if [[ -n "$NETW" ]]; then
+  expect "the weight of the step net was asked" "| net weight $NETW"
+  expect "the step net ran at that weight" "; weight $NETW: "
 fi
 if [[ -n "$AFTER" ]]; then
   expect "the steps after the gate were asked" "| after the gate: $AFTER"

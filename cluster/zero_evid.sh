@@ -12,6 +12,8 @@
 # ZENC_RUN=name reads zero/rank-name and zero/bench-name and writes zero/evid-name. ZEVID_DOCS=FILE names the
 # documentation's table; left out, the one cluster/zero_docs.sh wrote ($CASMI_RESULTS/zero/docs, or this node's
 # /scratch_local/$USER/zero-docs); when there is none the mass alone is measured, and the log says so.
+# ZEVID_NP=1,2,3 measures the NP-likeness at these weights instead of the module's (casmi26.zero.evid.NP_WEIGHTS), and
+# ZEVID_LIB=0.9 the promotion from the library from these similarities only (no spaces in either).
 # The lines to read: grep -hE "^ZEVID|FAILED" $(ls -t $CASMI_RESULTS/logs/zevid.*.log | head -1)
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -30,7 +32,7 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the measurement is queued there"; }
-  for v in ZENC_RUN ZEVID_DOCS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZEVID_DOCS ZEVID_NP ZEVID_LIB; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zevid --cpus 28 --mem 48 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_evid.sh
 fi
@@ -54,6 +56,7 @@ echo "[$(date -Is)] zero_evid on $(hostname): $P cores, Phase 1 in $R, the docum
 [ -s "$B/reach.csv" ] || { echo "ZEVID FAILED: no bench in $B (grep -h 'ZBENCH' $CASMI_RESULTS/logs/zbench.*.log)"; exit 2; }
 zero_env || { echo "ZEVID FAILED: the environment could not be built on $(hostname)"; exit 1; }
 mkdir -p "$O"
-"$ZPY" -m casmi26.zero.evid --rank "$R" --folds "$F" --lanes "$B" --out "$O" --procs "$P" ${docs:+--docs "$docs"} || { echo "ZEVID FAILED: the measurement"; exit 1; }
+"$ZPY" -m casmi26.zero.evid --rank "$R" --folds "$F" --lanes "$B" --out "$O" --procs "$P" ${docs:+--docs "$docs"} \
+  ${ZEVID_NP:+--np "$ZEVID_NP"} ${ZEVID_LIB:+--lib-from "$ZEVID_LIB"} || { echo "ZEVID FAILED: the measurement"; exit 1; }
 echo "ZEVID results: $O"
 echo "[$(date -Is)] zero_evid done"

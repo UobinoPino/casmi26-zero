@@ -106,6 +106,32 @@ def test_metric_key_catches_what_the_cheap_hiding_misses():
     assert [r["worlds"][w]["gold"]["mrr"] for w in "BCD"] == [1.0, 1.0, 0.0]
 
 
+def test_a_line_says_which_lanes_proposed_it():
+    # a structure three lanes proposed is one line, at its best score, and says the three, lowest first
+    rows = pd.DataFrame({"mol": ["m0"] * 6 + ["m1"] * 2, "world": ["B"] * 4 + ["C"] * 2 + ["B"] * 2, "lane": np.array([4, 2, 3, 3, 3, 3, 5, 5], np.int8),
+                         "metric_key": ["X", "X", "X", "Y", "X", None, "X", "X"], "smiles": "C", "score": [0.1, 0.9, 0.5, 0.7, 0.3, 9.0, 0.2, 0.4]})
+    lists = bench.merge(rows)
+    got = {(m, w, k): (lanes, rank, score) for m, w, k, lanes, rank, score in lists[["mol", "world", "metric_key", "lanes", "rank", "score"]].itertuples(index=False)}
+    assert got == {("m0", "B", "X"): ("234", 1, 0.9), ("m0", "B", "Y"): ("3", 2, 0.7), ("m0", "C", "X"): ("3", 1, 0.3), ("m1", "B", "X"): ("5", 1, 0.4)}
+    assert "lane" not in lists.columns
+    # the same lines as the plain way, one group at a time, on many rows and whatever the lanes' type
+    rng = np.random.default_rng(0)
+    n = 4000
+    many = pd.DataFrame({"mol": rng.integers(0, 40, n).astype(str), "world": np.array(list("BCD"), dtype=object)[rng.integers(0, 3, n)],
+                         "lane": rng.integers(1, 6, n), "metric_key": rng.integers(0, 30, n).astype(str), "smiles": "C",
+                         "score": np.round(rng.normal(size=n), 1)})
+    plain = many.sort_values(["mol", "world", "score"], ascending=[True, True, False], kind="stable")
+    want = plain.groupby(["mol", "world", "metric_key"], sort=False)["lane"].agg(lambda x: "".join(str(v) for v in sorted(set(x))))
+    for kind in (np.int64, np.int8, float):
+        lists = bench.merge(many.astype({"lane": kind}))
+        want_k = want if kind is not float else plain.astype({"lane": float}).groupby(["mol", "world", "metric_key"], sort=False)["lane"].agg(
+            lambda x: "".join(str(v) for v in sorted(set(x))))
+        assert lists["lanes"].tolist() == want_k.tolist() and len(lists) == len(want_k)
+        assert lists[["mol", "world", "metric_key"]].to_numpy().tolist() == [list(k) for k in want_k.index]
+        assert (lists.groupby(["mol", "world"], sort=False)["rank"].max() == lists.groupby(["mol", "world"], sort=False).size()).all()
+    assert len(bench.merge(many.iloc[:0])) == 0
+
+
 def test_score_is_mrr_at_25_on_the_metric_key(tmp_path):
     panel = panel_of([KETO, CHOLESTEROL, "CCO"])
     fill = [f"{'C' * n}O" for n in range(3, 40)]                                                     # 37 other structures

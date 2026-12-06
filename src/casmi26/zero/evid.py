@@ -21,7 +21,7 @@ lab    What the two are worth on the bench, on the files of Phase 1 (out of fold
        of molecules nobody published a spectrum of (the module text of casmi26.zero.docs): gold and silver are the roles
        to read, the board has the last word.
        The lab also measures how much a candidate looks like a natural product (casmi26.zero.nplike: RDKit's
-       NP-likeness, cut at -3 and +3, added inside every set at NP_WEIGHTS), which no list for Kaggle applies yet either:
+       NP-likeness, cut at -3 and +3, added inside every set at NP_WEIGHTS; a list for Kaggle takes it with --np):
        the test is natural products and no column of the rankers says what kind of molecule a candidate is. Gold is the
        role to read (the molecules Enveda measured as natural products). Silver says nothing here: the split chose its
        molecules by this very number (NP-likeness above 0), so there the evidence gains by construction.

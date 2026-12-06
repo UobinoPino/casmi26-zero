@@ -165,14 +165,27 @@ def enforce(rows: pd.DataFrame, panel: Panel) -> tuple[pd.DataFrame, dict]:
     return rows[~bad].reset_index(drop=True), {f"{w}{lane}": int(n) for (w, lane), n in slipped.items()}
 
 
+def _lanes(by) -> np.ndarray:
+    """For every group of proposals, in the order the groups first appear, the lanes that made them as one string,
+    lowest first ("23": lanes 2 and 3). The lanes are small whole numbers, so a group's are kept as the bits of one
+    number and no function is called group by group: on the real lists that was minutes of every call."""
+    lane = by.obj["lane"].to_numpy()
+    if not len(lane) or not np.issubdtype(lane.dtype, np.integer) or lane.min() < 0 or lane.max() > 60:
+        return by["lane"].agg(lambda x: "".join(str(v) for v in sorted(set(x)))).to_numpy()
+    pairs = np.unique(by.ngroup().to_numpy().astype(np.int64) * 64 + lane)             # every (group, lane) once
+    bits = np.zeros(by.ngroups, np.int64)
+    np.add.at(bits, pairs // 64, np.int64(1) << (pairs % 64))
+    seen, at = np.unique(bits, return_inverse=True)
+    return np.array(["".join(str(b) for b in range(61) if m >> b & 1) for m in seen.tolist()], dtype=object)[at]
+
+
 def merge(rows: pd.DataFrame, score: str = "score") -> pd.DataFrame:
     """One line per (mol, world, metric key): the best score any lane gave it, the lanes that proposed it, its rank in
     the molecule's list (1 = first). Proposals RDKit cannot read are dropped."""
     rows = rows[rows["metric_key"].notna()]
     rows = rows.sort_values(["mol", "world", score], ascending=[True, True, False], kind="stable")
-    lanes = rows.groupby(["mol", "world", "metric_key"], sort=False)["lane"].agg(lambda x: "".join(str(v) for v in sorted(set(x))))
     best = rows.drop_duplicates(["mol", "world", "metric_key"]).drop(columns=["lane"]).copy()
-    best["lanes"] = lanes.to_numpy()
+    best["lanes"] = _lanes(rows.groupby(["mol", "world", "metric_key"], sort=False))
     best["rank"] = best.groupby(["mol", "world"], sort=False).cumcount() + 1
     return best.reset_index(drop=True)
 
