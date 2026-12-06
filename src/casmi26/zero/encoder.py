@@ -48,11 +48,16 @@ Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the traini
         for its offline query and for --hold-draws - 1 random queries of the training kind). The parts follow the
         generic Murcko scaffold, so that the molecules of one skeleton are left out together, and are of one size: what the copy says of
         a held molecule is then what an encoder says of a molecule it never met, mistakes included.
+        `held` writes the same file for several encoders read as one (the mean of casmi26.zero.ensemble, which is what
+        Kaggle's list reads): --members names the folders of copies trained with the same --hold P/N, each of its own
+        recipe; every member reads the same queries, and the conditions are those of z' = sum a_i z_i / sum a_i.
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
         [--sim-share 0.25 --sim DIR [--sim-extra 0.1]]
         [--hold 0/2 --folds SPLIT [--hold-draws 4]]
+    python -m casmi26.zero.encoder held --cache CACHE --folds SPLIT --hold 0/2 --members DIR DIR ... --out OUT
+        [--draws 4] [--panel-pred ENS/panel_pred_fold.npz]   # OUT/held_cond_0.npz: the members as one encoder
     python -m casmi26.zero.encoder pick --out OUT          # enc_all.pt = the `all` checkpoint at the fold copy's step
     python -m casmi26.zero.encoder table --out OUT         # the panel table again
 """
@@ -731,6 +736,123 @@ def write_held(model, data: Data, held: np.ndarray, known_fp, cfg: Config, dev, 
     return {"n": n, "draws": draws, "filled": med(stats["filled"]), "true": med(stats["true"]), "share": med(stats["share"])}
 
 
+def held_whole(cache, folds, hold: str, members: list, out, draws: int = 4, seed: int = 0, device: str | None = None, panel_pred=None,
+               chunk: int = 2048) -> dict:
+    """OUT/held_cond_P.npz for part P of a cross-fit, by several encoders read as one. members: folders that hold the
+    enc_fold.pt and enc_fold.json of a copy trained with this very --hold (a copy that saw the part is refused). Every
+    member reads the same queries (the offline one, then draws - 1 random ones, the same for all), and the conditions
+    are those of the whole's logits, z' = sum a_i z_i / sum a_i with a_i each member's scale (casmi26.zero.ensemble).
+    panel_pred: the panel predictions of the whole that Kaggle reads (its panel_pred_fold.npz): what a condition holds
+    there is said next to what it holds for the held molecules. The file has the names and the layout of write_held's."""
+    import torch
+
+    from casmi26.zero import gen
+
+    try:
+        part, parts = (int(x) for x in str(hold).split("/"))
+    except ValueError:
+        raise ValueError(f"--hold is PART/PARTS (0/2: the first of two halves), not {hold!r}") from None
+    if not (parts >= 2 and 0 <= part < parts):
+        raise ValueError(f"--hold is PART/PARTS with PART from 0 to PARTS-1, not {hold!r}")
+    if len(members) < 2:
+        raise ValueError("--members names two folders or more: one encoder's conditions are written by its own training (--hold)")
+    dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    amp = dev.type == "cuda"
+    data = Data(cache)
+    known_fp = torch.from_numpy(np.load(Path(cache) / "known_fp.npy")).to(dev)
+    held = np.flatnonzero(data.read_parts(folds, parts) == part)
+    if not len(held):
+        raise ValueError(f"part {part} of {parts} holds no training molecule")
+    models, names = [], []
+    for folder in members:
+        folder = Path(folder)
+        note = json.loads((folder / "enc_fold.json").read_text()).get("held") or {}
+        if (note.get("part"), note.get("parts")) != (part, parts):
+            raise ValueError(f"{folder}: its copy was not trained without part {part} of {parts} (enc_fold.json says "
+                             f"{note.get('part')} of {note.get('parts')}): it saw the molecules it would be asked about")
+        if note.get("n") not in (None, len(held)):
+            raise ValueError(f"{folder}: its copy held {note.get('n'):,} molecules out and this cache's part {part} has {len(held):,}: "
+                             "the cache is not the one it was trained with")
+        state = torch.load(folder / "enc_fold.pt", map_location="cpu", weights_only=False)
+        cfg = Config(**state["cfg"])
+        if cfg.nbits != zfp.NBITS:
+            raise ValueError(f"{folder}: an encoder of {cfg.nbits} bits")
+        model = build_model(cfg).to(dev)
+        model.load_state_dict(state["model"])
+        model.requires_grad_(False)
+        models.append((model, cfg, float(state["model"]["log_scale_fp"].detach().exp())))
+        names.append(folder.parent.name + "/" + folder.name)
+    spec = {cfg.max_spec for _, cfg, _ in models}
+    if len(spec) > 1:
+        raise ValueError(f"the members read queries of different sizes (max_spec {sorted(spec)}): they cannot be asked the same queries")
+    a = np.array([x for _, _, x in models], np.float64)
+    share = a / a.sum()
+    log(f"part {part} of {parts}: {len(held):,} held molecules, {len(models)} members read as one (shares of the logit "
+        + ", ".join(f"{n} {w:.3f}" for n, w in zip(names, share)) + f"), {draws} conditions each, on {dev}")
+
+    n = len(held)
+    bits = np.full((n, draws, gen.MAX_BITS), -1, np.int16)
+    buckets = np.zeros((n, draws, gen.MAX_BITS), np.uint8)
+    mass = np.zeros((n, draws), np.float64)
+    stats = {k: {"filled": [], "true": [], "share": []} for k in ["whole", *names]}
+
+    def count(key: str, z: np.ndarray, truth: np.ndarray) -> None:
+        for zz, t in zip(z, truth):
+            b, _ = gen.condition_from_logits(zz)
+            hit = int(np.isin(b, np.flatnonzero(t)).sum())
+            stats[key]["filled"].append(len(b)); stats[key]["true"].append(hit); stats[key]["share"].append(hit / max(int(t.sum()), 1))
+
+    for start in range(0, n, chunk):
+        idx = held[start : start + chunk]
+        truth = zfp.unpack(known_fp[data.mol_known[idx]].cpu().numpy())
+        for d in range(draws):
+            z = np.zeros((len(idx), zfp.NBITS), np.float64)
+            for (model, cfg, _), w, name in zip(models, share, names):
+                rng = None if d == 0 else np.random.default_rng([seed + 77, start, d])       # the same queries for every member
+                zi, _, qm = embed(model, data, idx, cfg, dev, amp, rng=rng)
+                z += w * zi
+                if d == 0:
+                    count(name, zi, truth)
+            mass[start : start + len(idx), d] = qm
+            for j, zz in enumerate(z):
+                b, k = gen.condition_from_logits(zz)
+                bits[start + j, d, : len(b)], buckets[start + j, d, : len(b)] = b, k
+            if d == 0:
+                count("whole", z, truth)
+        log(f"held molecules: {min(start + chunk, n):,} of {n:,} written")
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    tmp = out / f"held_cond_{part}.tmp.npz"
+    np.savez_compressed(tmp, mol=data.mols["mol"].to_numpy(dtype=object)[held].astype(str), bits=bits, buckets=buckets, mass=mass,
+                        part=part, parts=parts, members=np.array(names), shares=share)
+    tmp.replace(out / f"held_cond_{part}.npz")
+    med = lambda v: float(np.median(v)) if len(v) else 0.0  # noqa: E731
+    res = {"part": part, "parts": parts, "n": n, "draws": draws, "members": names, "shares": [round(float(x), 4) for x in share],
+           "whole": {k: med(v) for k, v in stats["whole"].items()}, "alone": {m: {k: med(v) for k, v in stats[m].items()} for m in names}}
+    if panel_pred is not None:                                 # what a condition of the whole Kaggle reads holds for the panel
+        pred = np.load(panel_pred, allow_pickle=False)
+        row = {str(m): j for j, m in enumerate(pred["mol"])}
+        mol_names = data.mols["mol"].to_numpy(dtype=object).astype(str)
+        has = (data.mol_known >= 0) & np.isin(data.mol_role, PANEL)
+        use = [(i, row[mol_names[i]]) for i in np.flatnonzero(has) if mol_names[i] in row]
+        if use:
+            truth = zfp.unpack(known_fp[data.mol_known[[i for i, _ in use]]].cpu().numpy())
+            res["panel"] = places(pred["z"][[j for _, j in use]].astype(np.float32), truth)
+    (out / f"held_whole_{part}.json").write_text(json.dumps(res, indent=1) + "\n")
+    for line in held_lines(res):
+        print(line, flush=True)
+    return res
+
+
+def held_lines(res: dict) -> list[str]:
+    cell = lambda d: f"{d['true']:.0f} true bits of {d['filled']:.0f} places filled ({d['share']:.0%} of the molecule's)"  # noqa: E731
+    out = [f"ZENC held whole, part {res['part']} of {res['parts']}: {res['n']:,} training molecules no member saw, {res['draws']} conditions "
+           f"each, {len(res['members'])} members read as one | what a condition holds (medians): the held molecules {cell(res['whole'])}"
+           + (f" | the panel by the whole Kaggle reads ({res['panel']['n']:,}) {cell(res['panel'])}" if res.get("panel") else "")]
+    out.append("ZENC held whole, each member alone: " + "; ".join(f"{m} {cell(d)}" for m, d in res["alone"].items()))
+    return out
+
+
 def _rank(score, true_pos: int, competitor) -> float:
     s = score[true_pos]
     return 1.0 + float((score[competitor] > s).sum()) + 0.5 * float((score[competitor] == s).sum())
@@ -1103,6 +1225,12 @@ def cli(argv=None) -> None:
     t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
     t.add_argument("--hold-draws", type=int, default=4, help="conditions written for every held molecule (the first: its offline query)")
     t.add_argument("--log-every", type=int, default=200, help="a line of the log every so many steps")
+    h = sub.add_parser("held")
+    h.add_argument("--cache", required=True); h.add_argument("--folds", required=True); h.add_argument("--out", required=True)
+    h.add_argument("--hold", required=True, help="PART/PARTS: the part every member was trained without")
+    h.add_argument("--members", nargs="+", required=True, help="folders with the enc_fold.pt and enc_fold.json of copies trained with that --hold")
+    h.add_argument("--draws", type=int, default=4); h.add_argument("--seed", type=int, default=0); h.add_argument("--device", default=None)
+    h.add_argument("--panel-pred", default=None, help="panel_pred_fold.npz of the whole Kaggle reads: what its conditions hold for the panel")
     p = sub.add_parser("pick"); p.add_argument("--out", required=True)
     s = sub.add_parser("table"); s.add_argument("--out", required=True)
     a = ap.parse_args(argv)
@@ -1115,6 +1243,8 @@ def cli(argv=None) -> None:
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
               sim_extra=a.sim_extra)
+    elif a.cmd == "held":
+        held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":
         pick(a.out)
     else:

@@ -19,6 +19,11 @@
 # ZGEN_RUNS: the runs, kind:name, the first on GPU 0 and the second on GPU 1 (default "g:g1 f:f1"); ZGEN_MINUTES: the
 # minutes of training (default 740: with the margin test the job fits in 15 hours); ZGEN_HOURS, ZGEN_HOST (gpu01);
 # ZGEN_N: PubChem structures to draw (default 10000000); ZGEN_ARGS: more options for every training (trials);
+# ZGEN_REAL: a folder of $CASMI_RESULTS/zero with held_cond_0.npz and held_cond_1.npz, the conditions an encoder gave
+# for training molecules it never saw (cluster/zero_encx.sh for one encoder, cluster/zero_encxw.sh for several read
+# as one: ZGEN_REAL=encx-whole): the training shows them from its first step, and the rehearsal reads them too;
+# ZGEN_SHARES: the share of the examples that carry one, a number per run (ZGEN_SHARES="0.75 0.5"; default 0.75);
+# ZGEN_DEVICES: the GPU of each run, when others fill some of the node's (ZGEN_DEVICES="1 1": both runs on the second);
 # ZGEN_PUBCHEM, ZGEN_COCONUT: the tables, when they are not where cluster/zero_db.sh puts them; ZGEN_REBUILD=1: the
 # data again; ZGEN_CPU=1: no GPU (rehearsals away from the cluster).
 set -uo pipefail
@@ -28,7 +33,8 @@ DBW="/work/$USER/casmi-data/zero-db"; DBS="/scratch_local/$USER/zero-db"
 run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; E="$CASMI_RESULTS/zero/enc${run:+-$run}"; D="${ZGEN_DATA:-$CASMI_RESULTS/zero/gen-data}"
 runs=(${ZGEN_RUNS:-g:g1 f:f1})
-keep=(); for v in ZENC_RUN ZGEN_RUNS ZGEN_MINUTES ZGEN_N ZGEN_ARGS ZGEN_PUBCHEM ZGEN_COCONUT ZGEN_REBUILD ZGEN_CPU ZGEN_DATA; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+devs=(${ZGEN_DEVICES:-0 1}); shares=(${ZGEN_SHARES:-}); RD="${ZGEN_REAL:+$CASMI_RESULTS/zero/$ZGEN_REAL}"
+keep=(); for v in ZENC_RUN ZGEN_RUNS ZGEN_MINUTES ZGEN_N ZGEN_ARGS ZGEN_REAL ZGEN_SHARES ZGEN_DEVICES ZGEN_PUBCHEM ZGEN_COCONUT ZGEN_REBUILD ZGEN_CPU ZGEN_DATA; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
 
 check_runs() {
   local item seen=" "
@@ -38,6 +44,14 @@ check_runs() {
     case "$seen" in *" ${item#*:} "*) echo "ZGEN FAILED: the name ${item#*:} comes twice"; return 2 ;; esac
     seen="$seen${item#*:} "
   done
+  [ "${#shares[@]}" = 0 ] || [ -n "$RD" ] || { echo "ZGEN FAILED: ZGEN_SHARES is for the encoder's conditions: name their folder (ZGEN_REAL=encx-whole)"; return 2; }
+  [ "${#shares[@]}" = 0 ] || [ "${#shares[@]}" = "${#runs[@]}" ] || { echo "ZGEN FAILED: ZGEN_SHARES has ${#shares[@]} numbers and there are ${#runs[@]} runs: one share per run"; return 2; }
+  for item in ${shares[@]+"${shares[@]}"}; do
+    [[ "$item" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]] || { echo "ZGEN FAILED: '$item' in ZGEN_SHARES is not a share from 0 to 1"; return 2; }
+  done
+  [ "${#devs[@]}" -ge "${#runs[@]}" ] || { echo "ZGEN FAILED: ZGEN_DEVICES names ${#devs[@]} GPU and there are ${#runs[@]} runs: one per run (ZGEN_DEVICES=\"1 1\")"; return 2; }
+  for item in "${devs[@]}"; do case "$item" in ''|*[!0-9]*) echo "ZGEN FAILED: ZGEN_DEVICES names GPUs by number, not '$item'"; return 2 ;; esac; done
+  case "${ZGEN_REAL:-}" in */*|.*) echo "ZGEN FAILED: ZGEN_REAL is the name of a folder of $CASMI_RESULTS/zero (encx-whole), not a path"; return 2 ;; esac
 }
 
 if [ "${1:-}" = "--submit-data" ]; then
@@ -70,6 +84,10 @@ if [ "${1:-}" = "--submit" ]; then
   hours="${ZGEN_HOURS:-15}"; m="${ZGEN_MINUTES:-740}"; m="${m%.*}"
   [ $(( m + 150 )) -le $(( hours * 60 )) ] || { echo "ZGEN FAILED: $m minutes of training and up to 150 of rehearsal and margin test do not fit in $hours hours: lower ZGEN_MINUTES or raise ZGEN_HOURS (16 at most)"; exit 2; }
   echo "the generators ${runs[*]}: $m minutes of training each, encoder $E, structures $D"
+  if [ -n "$RD" ]; then
+    [ -s "$RD/held_cond_0.npz" ] && [ -s "$RD/held_cond_1.npz" ] && echo "the encoder's conditions for training molecules: $RD (shares: ${shares[*]:-0.75})" \
+      || echo "the encoder's conditions for training molecules are not in $RD yet: the job needs them there when it starts (shares: ${shares[*]:-0.75})"
+  fi
   exec bash "$here/submit.sh" --name zgen --host "${ZGEN_HOST:-gpu01}" --gpus "${#runs[@]}" --cpus 30 --mem 128 --hours "$hours" --no-stage "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_gen.sh
 fi
@@ -116,23 +134,35 @@ check_runs || exit $?
 echo "[$(date -Is)] zero_gen on $(hostname): $P cores | ${runs[*]} | encoder $E | structures $D"
 [ -s "$D/mols.parquet" ] && [ -s "$D/data.json" ] || { echo "ZGEN FAILED: no structures in $D: launch  bash cluster/zero_gen.sh --submit-data  first"; exit 2; }
 pred=(); [ -s "$E/panel_pred_fold.npz" ] && pred=(--pred "$E/panel_pred_fold.npz" --folds "$F") || echo "ZGEN warning: no panel_pred_fold.npz in $E: the default noise, and no margin test"
+real=()
+if [ -n "$RD" ]; then
+  [ -s "$RD/held_cond_0.npz" ] && [ -s "$RD/held_cond_1.npz" ] || { echo "ZGEN FAILED: no held_cond_0.npz and held_cond_1.npz in $RD: the job that writes them (cluster/zero_encxw.sh, cluster/zero_encx.sh) has not ended well; nothing was trained"; exit 2; }
+  real=(--real "$RD/held_cond_0.npz" "$RD/held_cond_1.npz"); [ "${#pred[@]}" = 0 ] && real+=(--folds "$F")
+  echo "the encoder's conditions for training molecules: $RD, from the first step (shares: ${shares[*]:-0.75})"
+fi
 zero_env || { echo "ZGEN FAILED: the environment with torch could not be built on $(hostname)"; exit 1; }
 dev=cuda
 if [ "${ZGEN_CPU:-0}" = 1 ]; then dev=cpu
 else
   gpus="$("$ZPY" -c 'import torch; print(torch.cuda.device_count())')"
-  [ "${gpus:-0}" -ge "${#runs[@]}" ] || { echo "ZGEN FAILED: torch sees ${gpus:-0} GPU on $(hostname), and ${#runs[@]} runs were asked for"; exit 1; }
+  if [ -z "${ZGEN_DEVICES:-}" ]; then
+    [ "${gpus:-0}" -ge "${#runs[@]}" ] || { echo "ZGEN FAILED: torch sees ${gpus:-0} GPU on $(hostname), and ${#runs[@]} runs were asked for"; exit 1; }
+  fi
+  for d in "${devs[@]:0:${#runs[@]}}"; do
+    "$ZPY" -c 'import sys, torch; f, t = torch.cuda.mem_get_info(int(sys.argv[1])); print(f"GPU {sys.argv[1]}: {f / 2**30:.1f} GB free of {t / 2**30:.1f}")' "$d" || { echo "ZGEN FAILED: GPU $d cannot be read on $(hostname) (torch sees ${gpus:-0})"; exit 1; }
+  done
 fi
 WK=$(( (P - 4) / ${#runs[@]} )); [ "$WK" -gt 12 ] && WK=12; [ "$WK" -lt 2 ] && WK=2
 KP=$(( P / ${#runs[@]} )); [ "$KP" -gt 12 ] && KP=12; [ "$KP" -lt 1 ] && KP=1
 export OMP_NUM_THREADS=2
 [ "$dev" = cpu ] && export OMP_NUM_THREADS=$(( P / ${#runs[@]} > 0 ? P / ${#runs[@]} : 1 ))
-vis() { [ "$dev" = cpu ] && echo "" || echo "$1"; }
+vis() { [ "$dev" = cpu ] && echo "" || echo "${devs[$1]}"; }
 minutes="${ZGEN_MINUTES:-740}"
 test_args() { [ "$1" = g ] && echo "--test-n 300 --test-true 150" || echo "--test-n 150 --test-true 100"; }   # F is slower to sample
 
 one() {   # g kind name: rehearsal, then the run; what is there is left alone
   local g="$1" kind="$2" name="$3" out="$CASMI_RESULTS/zero/gen-$3" rc
+  local cond=(${real[@]+"${real[@]}"}); [ "${#real[@]}" -gt 0 ] && [ -n "${shares[$g]:-}" ] && cond+=(--real-share "${shares[$g]}")
   mkdir -p "$out" || { echo "ZGEN FAILED $name: $out cannot be written"; return 1; }
   if [ -s "$out/gen.pt" ] && [ -s "$out/gen.json" ]; then
     if [ -s "$out/margin.json" ] || [ "${#pred[@]}" = 0 ]; then echo "ZGEN $name: trained already, left alone ($out)"; return 0; fi
@@ -146,21 +176,21 @@ one() {   # g kind name: rehearsal, then the run; what is there is left alone
   if [ -s "$out/gen.pt" ]; then   # weights and no gen.json: a training that was cut
     resume=(--resume); again="; it goes on from the weights saved $(date -r "$out/gen.pt" '+%m-%d %H:%M')"
   fi
-  echo "[$(date -Is)] $name on GPU $g: rehearsal"
+  echo "[$(date -Is)] $name on GPU ${devs[$g]}: rehearsal"
   rm -rf "$out/rehearsal"
   CUDA_VISIBLE_DEVICES="$(vis "$g")" "$ZPY" -m casmi26.zero.gen train --data "$D" --out "$out/rehearsal" --kind "$kind" --name "$name" --steps 40 \
     --dim 64 --layers 2 --heads 4 --ff 128 --batch 32 --workers 2 --device "$dev" "${pred[@]}" --test-n 3 --test-true 3 --test-gold 3 --width 8 --samples 8 \
-    --flow-steps 8 --procs 2 > "$out/rehearsal.log" 2>&1
+    --flow-steps 8 --procs 2 ${cond[@]+"${cond[@]}"} > "$out/rehearsal.log" 2>&1
   rc=$?
   if [ "$rc" != 0 ] || [ ! -s "$out/rehearsal/gen.pt" ]; then
     echo "ZGEN FAILED $name: its rehearsal (exit $rc), the run does not start. The end of $out/rehearsal.log:"; tail -15 "$out/rehearsal.log"; return 1
   fi
   rm -rf "$out/rehearsal"
-  echo "[$(date -Is)] $name on GPU $g: rehearsal passed; $minutes minutes of training$again, then the margin test (tail -2 $out/train.log)"
+  echo "[$(date -Is)] $name on GPU ${devs[$g]}: rehearsal passed; $minutes minutes of training$again, then the margin test (tail -2 $out/train.log)"
   [ "${#resume[@]}" -gt 0 ] && echo "---- [$(date -Is)] the training goes on" >> "$out/train.log" || : > "$out/train.log"
   # shellcheck disable=SC2046,SC2086
   CUDA_VISIBLE_DEVICES="$(vis "$g")" "$ZPY" -m casmi26.zero.gen train --data "$D" --out "$out" --kind "$kind" --name "$name" --minutes "$minutes" \
-    --workers "$WK" --device "$dev" "${pred[@]}" --procs "$KP" $(test_args "$kind") ${resume[@]+"${resume[@]}"} ${ZGEN_ARGS:-} >> "$out/train.log" 2>&1
+    --workers "$WK" --device "$dev" "${pred[@]}" --procs "$KP" $(test_args "$kind") ${resume[@]+"${resume[@]}"} ${cond[@]+"${cond[@]}"} ${ZGEN_ARGS:-} >> "$out/train.log" 2>&1
   rc=$?
   [ "$rc" = 0 ] && [ -s "$out/gen.pt" ] || { echo "ZGEN FAILED $name: the training (exit $rc). The end of $out/train.log:"; tail -15 "$out/train.log"; return 1; }
   echo "[$(date -Is)] $name: done"

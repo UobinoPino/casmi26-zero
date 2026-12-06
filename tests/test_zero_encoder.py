@@ -263,3 +263,72 @@ def test_a_part_of_a_cross_fit_leaves_its_molecules_out_and_writes_what_it_says_
     assert res["held"]["n"] == len(held) and res["held"]["draws"] == 3 and 0 <= res["held"]["share"] <= 1 and res["panel_places"]["n"] > 10
     assert any(x.startswith("ZENC held, part 1 of 2") and "the panel (" in x for x in encoder.report(res))
     assert (out / "panel_pred_fold.npz").exists()
+
+
+def test_several_halves_are_read_as_one_encoder_for_the_molecules_none_of_them_saw(tmp_path):
+    pytest.importorskip("torch")
+    import torch
+
+    from casmi26.zero import encoder, gen
+
+    w = world(tmp_path, n=300, extra=80)
+    cache = tmp_path / "cache"
+    encdata.build(w["data"], w["folds"], cache, coconut=w["coconut"], pubchem=w["pubchem"], bank_share=1.0)
+    base = dict(d=32, layers=1, heads=2, ff=64, n_freq=8, emb=16, fp_hidden=32, mol_hidden=32, max_spec=3, k_known=12, k_bank=6, batch=16, warmup=5)
+    kw = dict(minutes=0, steps=20, workers=0, device="cpu", eval_minutes=1e9, select=40, log_every=10, folds=w["folds"], hold_draws=2)
+    a, b, other = tmp_path / "a" / "h1", tmp_path / "b" / "h1", tmp_path / "a" / "h0"
+    encoder.train(cache, a, "fold", cfg=encoder.Config(max_tokens=48, **base), hold="1/2", **kw)
+    encoder.train(cache, b, "fold", cfg=encoder.Config(max_tokens=64, **base), hold="1/2", seed=1, **kw)       # another recipe
+    encoder.train(cache, other, "fold", cfg=encoder.Config(max_tokens=48, **base), hold="0/2", **kw)
+    data = encoder.Data(cache)
+    held = np.flatnonzero(data.read_parts(w["folds"], 2) == 1)
+
+    with pytest.raises(ValueError, match="two folders or more"):
+        encoder.held_whole(cache, w["folds"], "1/2", [a], tmp_path / "no", device="cpu")
+    with pytest.raises(ValueError, match="it saw the molecules"):                                    # a copy of the other half
+        encoder.held_whole(cache, w["folds"], "1/2", [a, other], tmp_path / "no", device="cpu")
+    with pytest.raises(ValueError, match="PART/PARTS"):
+        encoder.held_whole(cache, w["folds"], "2/2", [a, b], tmp_path / "no", device="cpu")
+
+    out = tmp_path / "whole"
+    res = encoder.held_whole(cache, w["folds"], "1/2", [a, b], out, draws=3, device="cpu", panel_pred=a / "panel_pred_fold.npz", chunk=64)
+    h = np.load(out / "held_cond_1.npz")
+    assert h["mol"].tolist() == data.mols["mol"].to_numpy(dtype=object)[held].astype(str).tolist()
+    assert h["bits"].shape == (len(held), 3, gen.MAX_BITS) and h["buckets"].shape == h["bits"].shape and h["mass"].shape == (len(held), 3)
+    assert int(h["part"]) == 1 and int(h["parts"]) == 2 and h["members"].tolist() == ["a/h1", "b/h1"] and abs(h["shares"].sum() - 1) < 1e-9
+    assert np.allclose(h["mass"][:, 0], data.mol_mass[held], rtol=2e-5)
+    filled = (h["bits"] >= 0).sum(2)
+    assert (filled > 0).any() and ((h["bits"] >= 0) == (np.arange(gen.MAX_BITS) < filled[..., None])).all()
+    # the first condition is the one of the mean of the members' logits for the offline query, each by its scale
+    zs, scales = [], []
+    for folder in (a, b):
+        state = torch.load(folder / "enc_fold.pt", map_location="cpu", weights_only=False)
+        cfg = encoder.Config(**state["cfg"])
+        model = encoder.build_model(cfg)
+        model.load_state_dict(state["model"])
+        zs.append(encoder.embed(model, data, held, cfg, torch.device("cpu"), False)[0].astype(np.float64))
+        scales.append(float(state["model"]["log_scale_fp"].exp()))
+    z = (scales[0] * zs[0] + scales[1] * zs[1]) / sum(scales)
+    assert np.allclose(h["shares"], np.array(scales) / sum(scales))
+    same = 0
+    for j in range(len(held)):
+        bits, buckets = gen.condition_from_logits(z[j])
+        got = h["bits"][j, 0][: len(bits)]
+        same += int(len(bits) == filled[j, 0] and sorted(got.tolist()) == sorted(np.asarray(bits).tolist()))
+    assert same >= 0.95 * len(held)                                  # (a logit on the edge of a tenth may fall on either side)
+    assert res["n"] == len(held) and res["draws"] == 3 and set(res["alone"]) == {"a/h1", "b/h1"} and res["panel"]["n"] > 10
+    lines = encoder.held_lines(res)
+    assert lines[0].startswith("ZENC held whole, part 1 of 2") and "the panel by the whole Kaggle reads" in lines[0] and "a/h1" in lines[1]
+    assert json.loads((out / "held_whole_1.json").read_text())["members"] == ["a/h1", "b/h1"]
+    # the other conditions are of random queries, the same at every call and for every member
+    again = encoder.held_whole(cache, w["folds"], "1/2", [a, b], tmp_path / "again", draws=3, device="cpu", chunk=64)
+    g = np.load(tmp_path / "again" / "held_cond_1.npz")
+    assert (g["bits"] == h["bits"]).all() and (g["buckets"] == h["buckets"]).all() and np.array_equal(g["mass"], h["mass"]) and "panel" not in again
+    # one copy named twice is that copy: its own file says the same of the offline query
+    encoder.held_whole(cache, w["folds"], "1/2", [a, a], tmp_path / "twice", draws=1, device="cpu")
+    own, twice = np.load(a / "held_cond.npz"), np.load(tmp_path / "twice" / "held_cond_1.npz")
+    assert (own["bits"][:, 0] == twice["bits"][:, 0]).mean() > 0.99
+    # members that read queries of different sizes cannot be asked the same queries
+    encoder.train(cache, tmp_path / "c" / "h1", "fold", cfg=encoder.Config(max_tokens=48, **{**base, "max_spec": 2}), hold="1/2", **kw)
+    with pytest.raises(ValueError, match="different sizes"):
+        encoder.held_whole(cache, w["folds"], "1/2", [a, tmp_path / "c" / "h1"], tmp_path / "no", device="cpu")
