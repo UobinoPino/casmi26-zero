@@ -275,6 +275,42 @@ def test_the_spectra_choose_parents_too(known):
     assert lane4.parents_of(P, s, kinds, "mix", {derive.ONE: 4}, hide, "fp")[0].tolist() == mixed.tolist()
 
 
+def test_real_queries_choose_their_parents_with_the_spectra_as_the_bench(known):
+    names, P = known
+    idx = [int(np.flatnonzero(P.key14 == derive.key_of(MOLS[c]))[0]) for c in sorted({b for _, b, _ in PAIRS})[:6]]
+    z, e, mass, todo = np.stack([reads_off(P.fp[i]) for i in idx]), [None] * len(idx), P.mass[idx], np.arange(len(idx))
+    mix, info, _ = lane4.propose_queries(P, z, e, mass, todo, "mix", order="fp", top=50)
+    alone, info3, _ = lane4.propose_queries(P, z, e, mass, todo, "mix3", order="fp", top=50)          # no neighbours: as mix
+    pd.testing.assert_frame_equal(alone, mix)
+    assert info3["by_spectrum"] is None and "by_spectrum" not in info
+    # the neighbours: for each query the two known structures of its kinds the encoder likes least
+    spec = {}
+    for k, i in enumerate(idx):
+        s = P.scores(z[k], None)
+        one = np.flatnonzero((P.kinds(mass[k]) == derive.ONE) & (P.key14 != P.key14[i]))
+        if len(one) >= 2:
+            spec[k] = (one[np.argsort(s["fp"][one], kind="stable")[:2]], np.array([0.9, 0.8], np.float32))
+    assert len(spec) >= 2
+    rows, done, _ = lane4.propose_queries(P, z, e, mass, todo, "mix3", order="fp", top=50, spec=spec)
+    assert done["by_spectrum"] == len(spec) and done["choice"] == "mix3"
+    for procs in (2,):
+        same, _, _ = lane4.propose_queries(P, z, e, mass, todo, "mix3", order="fp", top=50, spec=spec, procs=procs, seconds=1e9)
+        pd.testing.assert_frame_equal(same, rows)
+    unseen = [k for k in spec if set(P.key14[spec[k][0]]) & set(rows.loc[rows["mol"] == k, "parent"])]
+    assert unseen, "the parents the spectra name give derivatives"
+    plain, _, _ = lane4.propose_queries(P, z, e, mass, todo, "mix", order="fp", top=50, spec=spec)          # mix never reads them
+    pd.testing.assert_frame_equal(plain, mix)
+    # the rows of casmi26.zero.specnb, as the kernel and the bench read them
+    Q = lane4.Parents({**table_of(names[:8]), "mol": np.array(names[:8], dtype=object)})
+    at = {m: j for j, m in enumerate(Q.mol)}
+    f = pd.DataFrame({"mol": [0, 0, 1, 1], "nb": [names[3], names[5], names[1], "nobody"], "own": [False, True, False, False],
+                      "sim": np.array([0.7, 0.9, 0.6, 0.99], np.float32)})
+    got = lane4.spec_of(f, Q)
+    assert got[0][0].tolist() == [at[names[3]]] and got[1][0].tolist() == [at[names[1]]] and got[1][1].tolist() == pytest.approx([0.6])
+    assert lane4.spec_of(f.drop(columns="own"), Q)[0][0].tolist() == [at[names[3]], at[names[5]]]       # the kernel's rows have no own
+    assert lane4.uses_spec("mix3") and lane4.uses_spec("spec") and not lane4.uses_spec("mix") and not lane4.uses_spec("best")
+
+
 def test_the_bench_reads_the_neighbours_by_spectrum(tmp_path):
     w = world(tmp_path, n=120, extra=40)
     panel = bench.load_panel(w["folds"])

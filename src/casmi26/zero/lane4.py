@@ -281,16 +281,26 @@ def spec_scores(n: int, entry) -> np.ndarray:
     return out
 
 
-def read_specnb(folder, P: Parents) -> dict:
-    """{panel molecule: (positions in the table, similarities)} from the neighbours by spectrum of casmi26.zero.specnb.
-    The molecule's own spectra are left out (the answer is no parent of itself); a neighbour that is no known
-    structure of the table has no place."""
-    f = pd.read_parquet(Path(folder) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
-    f = f[~f["own"].to_numpy(bool)]
+def uses_spec(choice: str) -> bool:
+    """Whether a way of choosing the parents reads the query's neighbours by spectrum (spec, mix3)."""
+    return "spec" in SOURCES.get(choice, ())
+
+
+def spec_of(rows: pd.DataFrame, P: Parents) -> dict:
+    """{query: (positions in the table, similarities)} from rows of casmi26.zero.specnb (mol: the query, nb: the
+    neighbour, a molecule of the library by its name, sim; own when there: the query's own spectra, left out, for the
+    answer is no parent of itself). A neighbour that is no known structure of the table has no place."""
+    f = rows[~rows["own"].to_numpy(bool)] if "own" in rows.columns else rows
     where = {m: j for j, m in enumerate(P.mol) if isinstance(m, str)}
     pos = f["nb"].map(where)
     f = f[pos.notna().to_numpy()].assign(pos=pos.dropna().to_numpy(np.int64))
     return {m: (g["pos"].to_numpy(np.int64), g["sim"].to_numpy(np.float32)) for m, g in f.groupby("mol", sort=False)}
+
+
+def read_specnb(folder, P: Parents) -> dict:
+    """{panel molecule: (positions in the table, similarities)} from the bench's neighbours by spectrum
+    (casmi26.zero.specnb), as spec_of reads them."""
+    return spec_of(pd.read_parquet(Path(folder) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"]), P)
 
 
 # ---- real queries -----------------------------------------------------------------------------------------------
@@ -305,6 +315,8 @@ def _query(i: int) -> tuple:
     try:
         z, e, q = g["z"][i], g["e"][i], float(g["qmass"][i])
         s = P.scores(z, e)
+        if g.get("spec") is not None:                                 # the query's neighbours by spectrum, as on the bench
+            s["spec"] = spec_scores(len(P), g["spec"].get(i))
         parents, p_scores = parents_of(P, s, P.kinds(q, g["ppm"]), g["choice"], g["share"], None, g["order"])
         skip = frozenset(P.key14[P.window(q, g["ppm"])])              # as on the bench: the window's known structures are lane 2's
         got = propose(P, z, e, q, parents, p_scores, {}, {}, {}, g["order"], g["top"], skip, g["ppm"], g["per_parent"])
@@ -315,10 +327,12 @@ def _query(i: int) -> tuple:
 
 def propose_queries(P: Parents, z, e, qmass, todo, choice: str = "mix", share=None, order: str = "logit", top: int = TOP,
                     ppm: float = PPM, per_parent: int = PER_PARENT, procs: int = 1, seconds: float | None = None,
-                    row_seconds: float = 0.0, seed: int = 0) -> tuple[pd.DataFrame, dict, list]:
+                    row_seconds: float = 0.0, seed: int = 0, spec: dict | None = None) -> tuple[pd.DataFrame, dict, list]:
     """The lane on real queries (z, e, qmass by position; todo: the positions to ask), as the bench runs it on a panel
     molecule in a world that hides nothing. Returns (the rows: mol, lane, the columns of ROW; what was done; [(position,
     error)] of the queries that broke).
+    spec: {position: (positions in the table, similarities)}, the queries' neighbours by spectrum (spec_of), which the
+    choices spec and mix3 read; without it they choose as mix does (mix3) or find no parent (spec).
     seconds: the time the lane may take (None: all it needs). The queries are then asked in a random order and the
     lane stops asking when the time it took, plus row_seconds for every proposal it gave (what the steps after it
     will spend on one), reaches it: the queries not asked get nothing from this lane and are counted (left). No query
@@ -327,7 +341,8 @@ def propose_queries(P: Parents, z, e, qmass, todo, choice: str = "mix", share=No
     asked."""
     share = {int(kind): int(n) for kind, n in (share or SHARE).items()}
     _G.clear()
-    _G.update(P=P, z=z, e=e, qmass=qmass, choice=choice, share=share, order=order, top=top, ppm=ppm, per_parent=per_parent)
+    _G.update(P=P, z=z, e=e, qmass=qmass, choice=choice, share=share, order=order, top=top, ppm=ppm, per_parent=per_parent,
+              spec=spec if uses_spec(choice) else None)
     place = {int(i): k for k, i in enumerate(todo)}
     jobs = list(place)
     start = time.time()
@@ -392,6 +407,8 @@ def propose_queries(P: Parents, z, e, qmass, todo, choice: str = "mix", share=No
             "core_seconds_per_query": round(sum(st["seconds"] for _, _, st, _ in got) / n, 2), "known": int(len(P)),
             "seconds": round(time.time() - start, 1),
             "choice": choice, "share": {str(k): int(v) for k, v in share.items()}, "top": top, "per_parent": per_parent, "order": order}
+    if uses_spec(choice):                                             # the queries asked that had neighbours by spectrum among the parents
+        info["by_spectrum"] = None if spec is None else int(sum(1 for i, *_ in got if i in spec and len(spec[i][0])))
     return frame, info, [(i, err) for i, _, _, err in got if err is not None]
 
 

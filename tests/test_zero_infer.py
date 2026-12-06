@@ -585,6 +585,60 @@ def test_the_list_with_the_derivatives_is_the_main_list_plus_lane_4(kaggle):
     assert any("NO derivatives" in line for line in infer.lines(stage4))
 
 
+def test_lane_4_chooses_its_parents_with_the_spectra_when_the_bench_did(kaggle):
+    """A Phase 1 whose lane 4 chose the parents with the spectra (mix3): the kernel finds the queries' neighbours by
+    spectrum once, before lane 4, and its parents read them; when that search breaks, lane 4 chooses as mix does."""
+    from casmi26.zero import specnb
+
+    tmp, pubchem = kaggle["tmp"], kaggle["w"]["pubchem"]
+    if not (tmp / "pack4" / "rank_D.txt").exists():
+        pytest.skip("the pack with lane 4 is made by test_the_list_with_the_derivatives_is_the_main_list_plus_lane_4")
+    pack4s = _linked(tmp / "pack4", tmp / "pack4s", without=("rank.json",))
+    note = json.loads((tmp / "pack4" / "rank.json").read_text())
+    assert note["kaggle"]["lane4"]["choice"] == "mix"
+    note["kaggle"]["lane4"]["choice"] = "mix3"
+    (pack4s / "rank.json").write_text(json.dumps(note))
+    few = dict(pubchem=pubchem, which="derived", procs=2, limit=12, device="cpu")
+    real_nb, real_parents = specnb.of_queries, lane4.parents_of
+    seen = {"nb": 0, "with": 0, "named": 0, "calls": 0}
+
+    def counted(*args, **kwargs):
+        seen["nb"] += 1
+        return real_nb(*args, **kwargs)
+
+    def watched(P, s, *args, **kwargs):
+        seen["calls"] += 1
+        seen["with"] += "spec" in s
+        seen["named"] += bool("spec" in s and (s["spec"] > 0).any())
+        return real_parents(P, s, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(specnb, "of_queries", counted)
+        patch.setattr(lane4, "parents_of", watched)
+        info = infer.run(kaggle["test"], pack4s, tmp / "mix3" / "submission.csv", errors="raise", **{**few, "procs": 1})
+    assert seen["nb"] == 1 and seen["calls"] == seen["with"] == info["lane4"]["asked"] > 0 and seen["named"] > 0
+    assert info["lane4"]["choice"] == "mix3" and 0 < info["lane4"]["by_spectrum"] <= info["lane4"]["asked"]
+    assert info["neighbours"]["queries"] > 0 and "neighbours" in info["time"]["steps"] and info["fallbacks"] == []
+    assert any(x.startswith("ZINFER lane 4:") for x in infer.lines(info))
+    two = infer.run(kaggle["test"], pack4s, tmp / "mix3b" / "submission.csv", errors="raise", **few)      # on two cores: the same list
+    assert (tmp / "mix3b" / "submission.csv").read_bytes() == (tmp / "mix3" / "submission.csv").read_bytes() and two["lane4"]["by_spectrum"] == info["lane4"]["by_spectrum"]
+    # the search breaks: by stages lane 4 takes its parents as mix does, which is the list of the pack whose bench chose mix
+    plain = infer.run(kaggle["test"], tmp / "pack4", tmp / "mix" / "submission.csv", errors="raise", **few)
+    assert "by_spectrum" not in plain["lane4"] and "neighbours" not in plain
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no reference spectrum can be read")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(specnb, "of_queries", broken)
+        odd = infer.run(kaggle["test"], pack4s, tmp / "mix3x" / "submission.csv", errors="stage", **few)
+        with pytest.raises(RuntimeError, match="no reference spectrum"):
+            infer.run(kaggle["test"], pack4s, tmp / "mix3y" / "submission.csv", errors="raise", **few)
+    assert odd["fallbacks"] == ["the neighbours by spectrum (lane 4's parents)"] and odd["lane4"]["by_spectrum"] is None
+    assert "error" in odd["neighbours"] and odd["lane4"]["asked"] == plain["lane4"]["asked"]
+    assert (tmp / "mix3x" / "submission.csv").read_bytes() == (tmp / "mix" / "submission.csv").read_bytes()
+
+
 def test_the_list_with_the_public_column(kaggle):
     from rdkit import Chem
     from rdkit.Chem.Descriptors import ExactMolWt

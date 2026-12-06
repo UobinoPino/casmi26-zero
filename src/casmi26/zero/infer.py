@@ -433,18 +433,22 @@ def sets(parts: list) -> pd.DataFrame:
 
 
 def propose_derived(known: dict, emb, pack, z, e, qmass, todo, made: dict, order: str, procs: int, failed: list | None = None,
-                    room=None, row_seconds: float = 0.0) -> tuple[pd.DataFrame, dict]:
+                    room=None, row_seconds: float = 0.0, near=None) -> tuple[pd.DataFrame, dict]:
     """Lane 4 on real queries (casmi26.zero.lane4.propose_queries): (its rows, what was done). known, emb: the whole
     table of known structures and its embeddings; made: how the bench ran the lane (rank.json: kaggle.lane4). room: a
     function that gives the seconds the lane may take, asked once the parents stand (Clock.room); row_seconds: what a
-    proposal will cost after the lane, counted in that time."""
+    proposal will cost after the lane, counted in that time. near: the queries' neighbours by spectrum (the rows of
+    casmi26.zero.specnb.of_queries), which the choices spec and mix3 read (casmi26.zero.lane4.uses_spec); without them
+    such a choice takes the parents as mix does."""
     from casmi26.zero import lane4
 
     parents = lane4.Parents(known, lanes.Tower(pack / "enc_all.pt", "cpu"), emb, lane4.parent_forms(pack, known))   # the workers score on their core
+    choice = made.get("choice") or lane4.CHOICES[0]
+    spec = lane4.spec_of(near, parents) if near is not None and lane4.uses_spec(choice) else None
     rows, done, broke = lane4.propose_queries(
-        parents, z, e, qmass, todo, made.get("choice") or lane4.CHOICES[0], made.get("share"), made.get("order") or order,
+        parents, z, e, qmass, todo, choice, made.get("share"), made.get("order") or order,
         int(made.get("top") or lane4.TOP), float(made.get("ppm") or lane4.PPM), int(made.get("per_parent") or lane4.PER_PARENT), procs,
-        seconds=room() if room is not None else None, row_seconds=row_seconds)
+        seconds=room() if room is not None else None, row_seconds=row_seconds, spec=spec)
     for i, err in broke:
         _guard(failed, i, "derivatives", err)
     return rows, done
@@ -1085,12 +1089,56 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         t, row_seconds = pieces(t, "the pieces of K and P")
     clock.mark("pieces")
 
+    # ---- the query's neighbours by spectrum (casmi26.zero.specnb), found once for whatever reads them: lane 4's parents
+    # when the bench chose them with the spectra, the columns of the analogues and of a derivative's parent
+    found: dict = {}
+
+    def by_spectrum() -> tuple[pd.DataFrame, dict]:
+        """(the rows, what was done); a search that broke breaks again without being asked twice."""
+        if "error" in found:
+            raise found["error"]
+        if "rows" not in found:
+            try:
+                from casmi26.zero import specnb
+                from casmi26.zero.encoder import Data
+
+                source = lib.data if lib is not None else Data(pack / "lib" if (pack / "lib" / "meta.json").exists() else pack)
+                nb, near = specnb.of_queries(source, store, [store.query_rows(i, specnb.MAX_SPEC) for i in range(n)], procs, seconds=clock.room())
+            except Exception as err:  # noqa: BLE001
+                found["error"] = err
+                raise
+            for i, text in near.pop("failed"):
+                _guard(failed, i, "neighbours", RuntimeError(text))
+            left = near.pop("left")
+            if clock.limit is not None:
+                short["the neighbours by spectrum"] = (len(left), near["queries"])
+            if left:
+                _log(f"TIME SHORT, the neighbours by spectrum: {len(left):,} of {near['queries']:,} queries were not reached", start)
+            near["left"] = len(left)
+            _log(f"neighbours by spectrum: {near['with_a_neighbour']:,} of {near['queries']:,} queries have some among {near['references']:,} reference "
+                 f"spectra, in {near['seconds']:.0f} s", start)
+            info["neighbours"] = near
+            found.update(rows=nb, near=near)
+            clock.mark("neighbours")
+        return found["rows"], found["near"]
+
     # ---- lane 4 and its set, when the main list's candidates are whole: what time is left goes to the derivatives
     kinds = ["K", "P"]
     if whole is not None:
+        near4 = None
+        made4 = kag.get("lane4") or {}
         try:
-            rows4, info["lane4"] = propose_derived(whole, emb, pack, z, e, qmass, todo, kag.get("lane4") or {}, order, procs, failed,
-                                                   clock.room, DEARER * row_seconds)
+            from casmi26.zero import lane4 as _l4
+
+            if _l4.uses_spec(made4.get("choice") or _l4.CHOICES[0]):     # the bench chose the parents with the spectra too
+                near4 = by_spectrum()[0]
+        except Exception as err:  # noqa: BLE001
+            info["neighbours"] = {"error": f"{type(err).__name__}: {err}"}
+            fallback("the neighbours by spectrum (lane 4's parents)", err, "lane 4 takes its parents as mix does, without the spectra")
+        try:
+            rows4, info["lane4"] = propose_derived(whole, emb, pack, z, e, qmass, todo, made4, order, procs, failed,
+                                                   clock.room, DEARER * row_seconds, near4)
+            del near4
             d = derived_part(t, rows4, bool(read & set(table.PSPEC)))
             del rows4
             kinds.append("D")
@@ -1163,27 +1211,14 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         for name in near_read:
             t[name] = np.float32(np.nan)
         try:
-            from casmi26.zero import specnb
-            from casmi26.zero.encoder import Data
-
-            source = lib.data if lib is not None else Data(pack / "lib" if (pack / "lib" / "meta.json").exists() else pack)
-            nb, near = specnb.of_queries(source, store, [store.query_rows(i, specnb.MAX_SPEC) for i in range(n)], procs, seconds=clock.room())
-            for i, text in near.pop("failed"):
-                _guard(failed, i, "neighbours", RuntimeError(text))
-            left = near.pop("left")
-            if clock.limit is not None:
-                short["the neighbours by spectrum"] = (len(left), near["queries"])
-            if left:
-                _log(f"TIME SHORT, the neighbours by spectrum: {len(left):,} of {near['queries']:,} queries were not reached", start)
+            nb, near = by_spectrum()
             got = table.neighbour_columns(t.assign(world="-"), nb, *table.library_structures(pack / "molecules.parquet"), procs)
             for name in near_read:
                 t[name] = got[name]
-            near.update(left=len(left), columns=near_read, with_value=round(float(t["a_best"].notna().mean()), 4) if "a_best" in t.columns and len(t) else None,
+            near.update(columns=near_read, with_value=round(float(t["a_best"].notna().mean()), 4) if "a_best" in t.columns and len(t) else None,
                         parents_with_value=round(float(t.loc[t["set"] == "D", "d_pspec"].notna().mean()), 4)
                         if "d_pspec" in t.columns and (t["set"] == "D").any() else None)
             info["neighbours"] = near
-            _log(f"neighbours by spectrum: {near['with_a_neighbour']:,} of {near['queries']:,} queries have some among {near['references']:,} reference "
-                 f"spectra, in {near['seconds']:.0f} s", start)
             del nb, got
         except Exception as err:  # noqa: BLE001
             for name in near_read:
