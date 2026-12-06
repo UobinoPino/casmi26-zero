@@ -74,10 +74,17 @@ def cuts(fr) -> tuple[np.ndarray, np.ndarray]:
 
 def codes(frs: list, mz: np.ndarray, adduct: int) -> np.ndarray:
     """[candidates, peaks] uint16: how each candidate explains each peak of one spectrum (the module's text)."""
+    return explain(frs, mz, adduct)[0]
+
+
+def explain(frs: list, mz: np.ndarray, adduct: int) -> tuple[np.ndarray, np.ndarray]:
+    """(codes, rows): `codes` and, for every (candidate, peak), the row of the candidate's Fragments whose piece
+    explains the peak (int32, -1 where none does): casmi26.zero.xform reads that piece's formula."""
     mz = np.asarray(mz, np.float64)
     out = np.zeros((len(frs), len(mz)), np.uint16)
+    rows = np.full((len(frs), len(mz)), -1, np.int32)
     if not len(frs) or not len(mz):
-        return out
+        return out, rows
     offsets = fragtree.ion_offsets(frag.polarity_of(adduct), ADDUCTS[int(adduct)])
     shifts = np.asarray(frag.SHIFTS)
     n_off, tol = len(offsets), frag.TOL_DA
@@ -122,7 +129,8 @@ def codes(frs: list, mz: np.ndarray, adduct: int) -> np.ndarray:
             pair = seen.any(1) & (other >= fragtree.MIN_FRAGMENT_MASS)
             word[one] |= pair.astype(np.int64) << 15
         out[i, j] = word.astype(np.uint16)
-    return out
+        rows[i, j] = row
+    return out, rows
 
 
 def spectrum_codes(frs: list, spectra: list[tuple]) -> list:
