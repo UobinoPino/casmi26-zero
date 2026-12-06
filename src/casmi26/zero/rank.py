@@ -29,8 +29,15 @@ Headroom the gate's priors are constants: they do not read whether a set looks a
          holds the answer (the most any reading can give, by world), and how well the best score of a set alone
          tells whether the set holds the answer (ZRANK headroom, ZRANK presence). They are no variant: no list of
          theirs can be written.
+Settings by default every ranker trains with PARAMS, chosen by hand, and each fold chooses its rounds. --tune reads the
+         settings a nested search chose (casmi26.zero.tune: tune.json, the search on all five folds, by the MRR or by
+         the loss) for the sets it names: their main rankers then train with those settings and those rounds, and
+         --seeds of them with as many seeds, their scores averaged, out of fold and for Kaggle (the seeds' trees are
+         merged into one model file whose score is their mean: the kernel reads it as any other). The rankers that
+         only measure a group of columns keep PARAMS.
 
     python -m casmi26.zero.rank --table TABLE --folds SPLIT --lanes BENCH --out OUT [--procs 28]
+        [--tune TUNE/tune.json [--tune-pick mrr] [--tune-sets K,P,D] [--seeds 5]]
 Writes OUT/rank.json (every variant by world and role, rounds, temperatures, priors, columns by gain), rank_K.txt and
 rank_P.txt (the models for Kaggle; rank_D.txt with lane 4), lists_rank.parquet (the lists of the main variant;
 lists_rank4.parquet the ones with lane 4), oof.parquet (every candidate's out-of-fold score). The log ends with the
@@ -117,6 +124,52 @@ def fit(x, y, starts, sizes, weight, features, rounds: int, valid=None, procs: i
     return booster, int(booster.best_iteration or rounds)
 
 
+def merged(models: list):
+    """One booster whose score is the mean of the models' scores: their trees side by side, every leaf divided by their
+    number. The models must read the same columns."""
+    import re
+
+    import lightgbm as lgb
+
+    if len(models) == 1:
+        return models[0]
+    n, head, blocks, tail = len(models), None, [], ""
+    for m in models:
+        text = m.model_to_string()
+        first, end = text.find("\nTree=0\n"), text.find("\nend of trees")
+        if first < 0 or end < 0:
+            raise ValueError("a model without trees cannot be merged")
+        top = "\n".join(line for line in text[:first].split("\n") if not line.startswith("tree_sizes="))
+        if head is None:
+            head, tail = top, "\nend of trees\n\n" + text[text.index("\nparameters:") + 1:]
+        elif [x for x in top.split("\n") if x.startswith("feature_names=")] != [x for x in head.split("\n") if x.startswith("feature_names=")]:
+            raise ValueError("the models do not read the same columns")
+        for block in re.split(r"(?m)^Tree=\d+\n", text[first + 1:end])[1:]:
+            blocks.append(re.sub(r"(?m)^leaf_value=(.*)$",
+                                 lambda g: "leaf_value=" + " ".join("%.17g" % (float(v) / n) for v in g.group(1).split()), block))
+    return lgb.Booster(model_str=head + "\n\n" + "".join(f"Tree={i}\n{b}" for i, b in enumerate(blocks)) + tail)
+
+
+def tuned_from(path, pick: str = "mrr", kinds=("K", "P", "D")) -> dict:
+    """{set: {"params", "rounds", "inner_mrr", "inner_loss"}} of a tune.json (casmi26.zero.tune): the search on all five
+    folds, its trial best by the MRR (pick mrr) or by the loss (pick loss), for the sets named that it searched."""
+    if pick not in ("mrr", "loss"):
+        raise ValueError(f"--tune-pick is mrr or loss, not {pick!r}")
+    res = json.loads(Path(path).read_text())
+    out = {}
+    for k in kinds:
+        final = (res.get("final") or {}).get(k, {}).get(pick)
+        study = ((res.get("sets") or {}).get(k, {}).get("studies") or {}).get("all", {}).get(pick)
+        if not final or not study:
+            raise ValueError(f"{path} holds no search of the set {k} on all the folds: name the sets it searched (--tune-sets)")
+        params = {name: (int(round(v)) if name in ("num_leaves", "min_data_in_leaf") else float(v)) for name, v in final["params"].items()}
+        unknown = sorted(set(params) - set(PARAMS))
+        if unknown:
+            raise ValueError(f"{path}: the set {k}'s settings name {unknown}, which the rankers do not have")
+        out[k] = {"params": params, "rounds": int(study["rounds"]), "inner_mrr": final.get("inner_mrr"), "inner_loss": final.get("inner_loss")}
+    return out
+
+
 # ---- one set of the table -----------------------------------------------------------------------------
 class Sets:
     """The rows of one kind of set (K or P), in the table's order, with what training needs."""
@@ -152,8 +205,9 @@ class Sets:
         """(x, y, starts, sizes, weight) of the sets flagged, as `fit` takes them."""
         return (x[self.rows(sets)], *self.targets(sets))
 
-    def cross_fit(self, features, x=None, rounds: int = 0, procs: int = 1) -> tuple[np.ndarray, list]:
-        """Every row's score from a model that did not see its fold; the rounds each fold chose."""
+    def cross_fit(self, features, x=None, rounds: int = 0, procs: int = 1, params=None, seeds: int = 1) -> tuple[np.ndarray, list]:
+        """Every row's score from a model that did not see its fold; the rounds each fold chose. params: settings over
+        PARAMS; seeds: that many models with seeds 0, 1, ..., their scores averaged (with rounds fixed)."""
         x = self.t[list(features)].to_numpy(np.float32) if x is None else x
         out, chosen = np.zeros(len(self.t)), []
         for f in sorted(set(self.fold[self.fold >= 0])):
@@ -166,13 +220,16 @@ class Sets:
                 rest = self.use & ~test & ~inner
                 n = fit(*self.part(x, rest), features, ROUNDS, self.part(x, inner), procs)[1] if inner.any() and rest.any() else 100
             chosen.append(n)
-            model, _ = fit(*self.part(x, self.use & ~test), features, n, procs=procs)
-            out[self.rows(test)] = model.predict(x[self.rows(test)])
+            rows = self.rows(test)
+            for seed in range(max(1, seeds)):
+                model, _ = fit(*self.part(x, self.use & ~test), features, n, procs=procs, params={**(params or {}), "seed": seed})
+                out[rows] += model.predict(x[rows]) / max(1, seeds)
         return out, chosen
 
-    def final(self, features, rounds: int, procs: int = 1):
+    def final(self, features, rounds: int, procs: int = 1, params=None, seeds: int = 1):
         x = self.t[list(features)].to_numpy(np.float32)
-        return fit(*self.part(x, self.use), features, rounds, procs=procs)[0]
+        return merged([fit(*self.part(x, self.use), features, rounds, procs=procs, params={**(params or {}), "seed": seed})[0]
+                       for seed in range(max(1, seeds))])
 
 
 # ---- from scores to lists and to the bench ------------------------------------------------------------
@@ -308,8 +365,11 @@ def line(name: str, r: dict) -> str:
     return f"ZRANK {name:24} | " + " | ".join(cells)
 
 
-def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int = 0) -> dict:
+def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int = 0, tuned: dict | None = None, seeds: int = 1) -> dict:
+    """tuned: {set: {"params", "rounds"}} (tuned_from) for the sets whose main ranker trains with searched settings and
+    `seeds` seeds; the others, and every ranker that measures a group of columns, train with PARAMS."""
     start = time.time()
+    tuned = tuned or {}
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     t = pd.read_parquet(Path(table_dir) / "table.parquet")
@@ -331,7 +391,11 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
                                                                        prior_d["derivatives_hold_the_answer"].items())
              + f" ({ran:,} molecules); gate prior D {prior_d['D']:.4f} ({DISCOUNT} of the {prior_d['D_measured']:.4f} measured)", start)
     rng = np.random.default_rng(seed)
-    res = {"variants": {}, "priors": priors, "rounds": {}, "temperature": {}, "nll": {}}
+    res = {"variants": {}, "priors": priors, "rounds": {}, "temperature": {}, "nll": {},
+           "tuned": {k: {**v, "seeds": seeds} for k, v in tuned.items()}}
+    for k_, v in tuned.items():
+        _log(f"the {k_} ranker trains with searched settings: {', '.join(f'{n} {x:g}' for n, x in v['params'].items())}; {v['rounds']} rounds; "
+             f"{seeds} seed{'s' if seeds > 1 else ''}", start)
     scores: dict = {}
 
     def measure(name: str, rows: pd.DataFrame) -> dict:
@@ -358,7 +422,8 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
 
     # ---- the rankers, out of fold
     def ranker(sets: Sets, features, name: str, x=None):
-        s, chosen = sets.cross_fit(features, x, rounds, procs)
+        mine = tuned.get(name) if name == sets.kind else None          # the set's own ranker, not one that measures columns
+        s, chosen = (sets.cross_fit(features, x, mine["rounds"], procs, mine["params"], seeds) if mine else sets.cross_fit(features, x, rounds, procs))
         res["rounds"][name] = chosen
         scores[name] = s
         return s, tempered(sets, s, name)
@@ -450,7 +515,8 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         if sets is None or not sets.use.any():
             continue
         final_rounds[name] = int(np.median(res["rounds"][name])) if res["rounds"][name] else 100
-        model = sets.final(feats, final_rounds[name], procs)
+        mine = tuned.get(name)
+        model = sets.final(feats, mine["rounds"], procs, mine["params"], seeds) if mine else sets.final(feats, final_rounds[name], procs)
         model.save_model(str(out / f"rank_{name}.txt"))
         g = model.feature_importance("gain")
         gain[name] = {f: round(float(v / max(g.sum(), 1e-12)), 4) for f, v in sorted(zip(feats, g), key=lambda fv: -fv[1])}
@@ -476,6 +542,7 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         res.update(lane4={"prior": prior_d, "by": d_by, "changes": changes, "run": made, "discount": DISCOUNT, "cost": COST})
     res.update(final_rounds=final_rounds, gain=gain, leaks=judge.leaks, features=features, optional=optional, kaggle=kaggle,
                role_weight=ROLE_WEIGHT, quota=bench.QUOTA, params={k_: v for k_, v in PARAMS.items()}, table=str(table_dir),
+               params_by_set={k_: ({**PARAMS, **tuned[k_]["params"]} if k_ in tuned else dict(PARAMS)) for k_ in final_rounds},
                seconds=round(time.time() - start, 1))
     (out / "rank.json").write_text(json.dumps(res, indent=1) + "\n")
     for name in ("K", "P", "D"):
@@ -512,7 +579,11 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         print("ZRANK presence, how well a set's best score alone tells that the set holds the answer (0.5: nothing, 1: always): "
               + " | ".join(f"{kind} " + ", ".join(f"by its {by} {v:.3f}" if by == "ranker" else f"by the {by} {v:.3f}"
                                                     for by, v in d_.items() if v is not None) for kind, d_ in presence.items()), flush=True)
+    if tuned:
+        print("ZRANK settings searched (casmi26.zero.tune): " + "; ".join(f"{k_} {v['rounds']} rounds, {seeds} seed{'s' if seeds > 1 else ''}, "
+              + ", ".join(f"{n} {x:g}" for n, x in v["params"].items()) for k_, v in tuned.items()) + "; the other sets PARAMS", flush=True)
     print("ZRANK json", json.dumps({"board": main["board"], "priors": priors, "leaks": worst, "P_by": p_by,
+                                    **({"tuned": {k_: v["rounds"] for k_, v in tuned.items()}, "seeds": seeds} if tuned else {}),
                                     **({"lane4": {"board": with_d["board"], "prior": prior_d["D"], "by": d_by}} if d is not None else {})}),
           flush=True)
     return res
@@ -523,8 +594,24 @@ def cli(argv=None) -> None:
     ap.add_argument("--table", required=True); ap.add_argument("--folds", required=True); ap.add_argument("--lanes", required=True)
     ap.add_argument("--out", required=True); ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--rounds", type=int, default=0, help="a fixed number of rounds (default: each fold chooses on the next one)")
+    ap.add_argument("--tune", default=None, help="tune.json of casmi26.zero.tune: the searched settings for the sets of --tune-sets")
+    ap.add_argument("--tune-pick", default="mrr", choices=("mrr", "loss"), help="the trial best by the MRR or by the loss")
+    ap.add_argument("--tune-sets", default="K,P,D", help="the sets whose main ranker takes the searched settings (a set the table lacks is skipped)")
+    ap.add_argument("--seeds", type=int, default=1, help="models with as many seeds for every tuned set, their scores averaged")
     a = ap.parse_args(argv)
-    run(a.table, a.folds, a.lanes, a.out, a.procs, a.rounds)
+    if a.seeds < 1:
+        ap.error("--seeds is 1 or more")
+    if a.seeds > 1 and not a.tune:
+        ap.error("--seeds is for the sets of --tune: the measurement found no gain for several seeds of today's settings")
+    tuned = None
+    if a.tune:
+        sets = [x.strip() for x in a.tune_sets.split(",") if x.strip()]
+        bad = [x for x in sets if x not in ("K", "P", "D")]
+        if bad or not sets:
+            ap.error(f"--tune-sets names sets among K, P and D, not {a.tune_sets!r}")
+        has = set(pd.read_parquet(Path(a.table) / "table.parquet", columns=["set"])["set"].unique())
+        tuned = tuned_from(a.tune, a.tune_pick, [x for x in sets if x in has])
+    run(a.table, a.folds, a.lanes, a.out, a.procs, a.rounds, tuned=tuned, seeds=a.seeds)
 
 
 if __name__ == "__main__":

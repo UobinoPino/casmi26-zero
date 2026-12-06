@@ -283,3 +283,65 @@ def test_the_derivatives_are_a_third_set_with_a_ranker_of_their_own(chain):
     assert set(head) == {"K and P", "K, P and D"} and set(pres) == {"K", "P", "D"}
     c = head["K, P and D"]["every"]
     assert c["worlds"]["D"] > 0 and all(x >= -1e-9 for x in c["worlds"].values()) and all(0 <= x <= 1 for x in pres["D"].values())
+
+
+def test_several_seeds_are_one_model_file_and_the_searched_settings_reach_phase_1(chain, tmp_path):
+    import lightgbm as lgb
+
+    # the merged file scores what the mean of its models scores, and reads back the same from disk
+    k = rank.Sets(chain["table"], "K")
+    feats = table.FEATURES["K"]
+    x = k.t[feats].to_numpy(np.float32)
+    models = [rank.fit(*k.part(x, k.use), feats, r, params={"seed": s, "feature_fraction": 0.6}, procs=1)[0] for s, r in ((0, 15), (1, 15), (2, 9))]
+    one = rank.merged(models)
+    want = np.mean([m.predict(x) for m in models], 0)
+    assert one.num_trees() == 39 and one.feature_name() == feats and np.abs(one.predict(x) - want).max() < 1e-9
+    one.save_model(str(tmp_path / "m.txt"))
+    assert np.abs(lgb.Booster(model_file=str(tmp_path / "m.txt")).predict(x) - want).max() < 1e-9
+    assert rank.merged(models[:1]) is models[0]
+    other = rank.fit(*k.part(x[:, :3], k.use), feats[:3], 5, procs=1)[0]
+    with pytest.raises(ValueError, match="same columns"):
+        rank.merged([models[0], other])
+
+    # the settings of a search: the trial on all the folds, by the MRR or by the loss, with its rounds
+    def study(lr, n):
+        return {"params": {"learning_rate": lr, "num_leaves": 9.0, "min_data_in_leaf": 7, "feature_fraction": 0.7, "lambda_l2": 3.0,
+                           "min_sum_hessian_in_leaf": 0.01}, "loss": 1.0, "mrr": 0.4, "rounds": n}
+    tune = {"final": {k_: {"mrr": {"params": study(0.1, 0)["params"], "inner_mrr": 0.5}, "loss": {"params": study(0.2, 0)["params"]}} for k_ in "KP"},
+            "sets": {k_: {"studies": {"all": {"mrr": study(0.1, 25), "loss": study(0.2, 12)}}} for k_ in "KP"}}
+    (tmp_path / "tune.json").write_text(json.dumps(tune))
+    got = rank.tuned_from(tmp_path / "tune.json", "mrr", ("K", "P"))
+    assert got["K"]["rounds"] == 25 and got["K"]["params"]["num_leaves"] == 9 and isinstance(got["K"]["params"]["num_leaves"], int)
+    assert rank.tuned_from(tmp_path / "tune.json", "loss", ("P",))["P"]["params"]["learning_rate"] == 0.2
+    with pytest.raises(ValueError, match="no search of the set D"):
+        rank.tuned_from(tmp_path / "tune.json", "mrr", ("K", "D"))
+    with pytest.raises(ValueError, match="mrr or loss"):
+        rank.tuned_from(tmp_path / "tune.json", "best", ("K",))
+    tune["final"]["K"]["mrr"]["params"]["bagging_freq"] = 1
+    (tmp_path / "bad.json").write_text(json.dumps(tune))
+    with pytest.raises(ValueError, match="bagging_freq"):
+        rank.tuned_from(tmp_path / "bad.json", "mrr", ("K",))
+
+    # Phase 1 with them: K's own ranker takes the settings, its rounds and 3 seeds; the rankers that measure columns do not
+    out = tmp_path / "rank"
+    res = rank.run(chain["tmp"] / "rank", chain["w"]["folds"], chain["tmp"] / "bench", out, procs=2, rounds=40, tuned={"K": got["K"]}, seeds=3)
+    assert set(res["rounds"]["K"]) == {25} and set(res["rounds"]["K_no_library"]) == {40} and set(res["rounds"]["P"]) == {40}
+    assert res["final_rounds"] == {"K": 25, "P": 40} and res["tuned"]["K"]["seeds"] == 3
+    model = lgb.Booster(model_file=str(out / "rank_K.txt"))
+    assert model.num_trees() == 75 and model.feature_name() == feats and lgb.Booster(model_file=str(out / "rank_P.txt")).num_trees() == 40
+    saved = json.loads((out / "rank.json").read_text())
+    assert saved["params_by_set"]["K"]["num_leaves"] == 9 and saved["params_by_set"]["P"]["num_leaves"] == rank.PARAMS["num_leaves"]
+    # the out-of-fold scores are the mean of three seeds' models, each trained without the fold
+    f0 = (k.fold == 0)
+    rest = k.use & ~f0
+    by_hand = np.mean([rank.fit(*k.part(x, rest), feats, 25, procs=1, params={**got["K"]["params"], "seed": s})[0].predict(x[k.rows(f0)])
+                       for s in range(3)], 0)
+    oof = pd.read_parquet(out / "oof.parquet")
+    mine = oof[oof["set"] == "K"]["score"].to_numpy()[k.rows(f0)]
+    assert np.abs(mine - by_hand).max() < 1e-9
+    assert "ranker K and P" in res["variants"]
+
+    # the command line: seeds without settings are refused, and a set the table lacks is skipped
+    with pytest.raises(SystemExit):
+        rank.cli(["--table", str(chain["tmp"] / "rank"), "--folds", str(chain["w"]["folds"]), "--lanes", str(chain["tmp"] / "bench"),
+                  "--out", str(tmp_path / "no"), "--seeds", "3"])
