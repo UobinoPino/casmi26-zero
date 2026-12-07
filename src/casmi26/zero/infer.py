@@ -1029,7 +1029,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
     # ---- the fragments' evidence and the judge's score, when a ranker of the pack reads them
     read = {c for kind in ("K", "P", *(["D"] if whole is not None else [])) for c in cfgp["features"].get(kind, [])}
-    pieces_read = bool(read & (set(table.FRAG) | set(table.JUDGE) | set(table.SIM)))
+    pieces_read = bool(read & (set(table.FRAG) | set(table.FEAS) | set(table.JUDGE) | set(table.SIM)))
     values, reads = None, None
     if read & set(table.JUDGE):                               # the judge speaks once per query, before any candidate
         try:

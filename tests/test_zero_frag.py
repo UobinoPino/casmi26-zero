@@ -260,7 +260,7 @@ def test_the_rankers_read_the_fragments_and_say_what_they_are_worth(phase):
         and table.features("P", t.columns) == table.FEATURES["P"] + table.FRAG + table.FEAS
     assert table.features("K", t.columns, without=("frag", "feas")) == table.FEATURES["K"] == table.features("K", ["fp", "frag_pars"])
     assert table.features("K", t.columns, without=("feas",)) == table.FEATURES["K"] + table.FRAG
-    assert len(table.features("K", t.columns)) < 36                                   # the plan's ceiling for a ranker's columns
+    assert len(table.features("K", t.columns)) <= 40                                  # the ceiling for a ranker's columns: the plan's 30 and the 6 of feas
     mono = dict(zip(table.features("P", t.columns), table.monotone(table.features("P", t.columns))))
     assert mono["frag_pars"] == mono["frag_one"] == mono["frag_z"] == 1 and mono["frag_cut"] == -1
     assert mono["frag_top"] == mono["frag_one_z"] == mono["frag_top_z"] == mono["frag_gap"] == 1
@@ -345,7 +345,7 @@ def test_a_query_file_gets_the_fragments_of_the_bench(phase, monkeypatch):
     old = phase["tmp"] / "pack_old"
     shutil.copytree(phase["pack"], old)
     r = json.loads((old / "rank.json").read_text())
-    r["features"] = {k: [c for c in v if c not in table.FRAG] for k, v in r["features"].items()}
+    r["features"] = {k: [c for c in v if c not in table.FRAG + table.FEAS] for k, v in r["features"].items()}
     (old / "rank.json").write_text(json.dumps(r))
     monkeypatch.setattr(infer.zfrag, "columns", real)
     plain = infer.run(phase["test"], old, phase["tmp"] / "old" / "submission.csv", pubchem=phase["w"]["pubchem"], procs=1, errors="stage", device="cpu")

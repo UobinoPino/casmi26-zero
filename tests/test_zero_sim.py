@@ -412,10 +412,10 @@ def test_the_bench_gets_the_simulators_score(simulated, chain):
     assert a["molecules"] > 20 and a["answer_percentile"] < 0.4
 
     # ---- the table and the rankers
-    assert set(table.SIM) <= set(t.columns) and table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG + table.JUDGE + table.SIM
-    assert table.features("P", t.columns, without=("sim",)) == table.FEATURES["P"] + table.FRAG + table.JUDGE
-    assert table.features("P", t.columns, without=("judge", "sim")) == table.FEATURES["P"] + table.FRAG
-    assert table.features("K", ph["table"].columns) == table.FEATURES["K"] + table.FRAG                 # a table without either
+    assert set(table.SIM) <= set(t.columns) and table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG + table.FEAS + table.JUDGE + table.SIM
+    assert table.features("P", t.columns, without=("sim",)) == table.FEATURES["P"] + table.FRAG + table.FEAS + table.JUDGE
+    assert table.features("P", t.columns, without=("judge", "sim")) == table.FEATURES["P"] + table.FRAG + table.FEAS
+    assert table.features("K", ph["table"].columns) == table.FEATURES["K"] + table.FRAG + table.FEAS                 # a table without either
     assert dict(zip(table.SIM, table.monotone(table.SIM))) == {"s": 1, "s_z": 1}
     per = t.dropna(subset=["s"]).groupby(["mol", "smiles"])["s"].nunique()
     assert per.max() == 1 and t["s"].notna().mean() > 0.95
@@ -427,7 +427,7 @@ def test_the_bench_gets_the_simulators_score(simulated, chain):
     assert all(d["first"] > d["chance"] + 0.1 for d in j["sets"]["s"].values())
     assert j["sets"]["frag_pars"] == t.attrs["info"]["frag"]["sets"] and "judge" in t.attrs["info"]
     assert any(line.startswith("ZTABLE simulator") for line in table.lines(t.attrs["info"]))
-    assert res["optional"] == ["frag", "judge", "sim"] and res["features"]["K"] == table.features("K", t.columns)
+    assert res["optional"] == ["frag", "feas", "judge", "sim"] and res["features"]["K"] == table.features("K", t.columns)
     assert {"ranker K and P", "ranker without frag", "ranker without judge", "ranker without sim"} <= set(res["variants"])
 
 

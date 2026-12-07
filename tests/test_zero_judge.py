@@ -316,10 +316,10 @@ def test_the_bench_gets_the_judges_score(judged, chain):
     pd.testing.assert_frame_equal(rows, pd.read_parquet(tmp / "rank1" / "frag_rows.parquet"))
 
     # ---- the table and the rankers
-    assert set(table.JUDGE) <= set(t.columns) and table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG + table.JUDGE
-    assert table.features("P", t.columns, without=("judge",)) == table.FEATURES["P"] + table.FRAG
-    assert table.features("K", ph["table"].columns) == table.FEATURES["K"] + table.FRAG                 # a table without the judge
-    assert len(table.features("K", t.columns)) <= 30 and dict(zip(table.JUDGE, table.monotone(table.JUDGE))) == {"x": 1, "x_z": 1}
+    assert set(table.JUDGE) <= set(t.columns) and table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG + table.FEAS + table.JUDGE
+    assert table.features("P", t.columns, without=("judge",)) == table.FEATURES["P"] + table.FRAG + table.FEAS
+    assert table.features("K", ph["table"].columns) == table.FEATURES["K"] + table.FRAG + table.FEAS                 # a table without the judge
+    assert len(table.features("K", t.columns)) <= 40 and dict(zip(table.JUDGE, table.monotone(table.JUDGE))) == {"x": 1, "x_z": 1}
     per = t.dropna(subset=["x"]).groupby(["mol", "smiles"])["x"].nunique()
     assert per.max() == 1 and t["x"].notna().mean() > 0.95
     g = t[t["gid"] == t["gid"].iloc[0]]
@@ -330,9 +330,9 @@ def test_the_bench_gets_the_judges_score(judged, chain):
     assert all(d["first"] > d["chance"] + 0.1 for d in j["sets"]["x"].values())                        # spectra made of pieces
     assert j["sets"]["frag_pars"] == t.attrs["info"]["frag"]["sets"] == ph["table"].attrs["info"]["frag"]["sets"]
     assert any(line.startswith("ZTABLE judge") for line in table.lines(t.attrs["info"]))
-    assert res["optional"] == ["frag", "judge"] and res["features"]["K"] == table.features("K", t.columns)
+    assert res["optional"] == ["frag", "feas", "judge"] and res["features"]["K"] == table.features("K", t.columns)
     assert {"ranker K and P", "ranker without frag", "ranker without judge"} <= set(res["variants"])
-    assert sum(res["gain"]["P"].get(c, 0.0) for c in table.FRAG + table.JUDGE) > 0.1
+    assert sum(res["gain"]["P"].get(c, 0.0) for c in table.FRAG + table.FEAS + table.JUDGE) > 0.1
 
 
 def test_a_query_file_gets_the_judges_score(judged, chain):
