@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -26,7 +26,13 @@
 #               of its own, kout-...-wW). --rerank L orders a molecule's writings by what the encoder says of
 #               each for this query plus L times the generator's log-probability (casmi26.zero.lane5 measure
 #               says on the bench what each L is worth; without it, the generator's own order; folder
-#               kout-...-rL). Each list has a kernel of its own, casmi26-z-LIST
+#               kout-...-rL). --hold holds the beam to the query's mass as it writes (casmi26.zero.massbeam: a
+#               writing ends only as a structure of that mass; kernel casmi26-z-...-h, folder kout-...-h).
+#               --conds N writes every molecule N times, from N readings of its query: the whole ensemble's bits and
+#               those of N - 1 groups of its encoders (casmi26.zero.lane5 condition_sets), and keeps the structures of
+#               all N as one list, which the whole ensemble orders. N is 1 or 3 and more (2 would read the pack twice
+#               the same way), and it costs N times the time of lane 5 (kernel ...-cN, folder kout-...-cN).
+#               Each list has a kernel of its own, casmi26-z-LIST
 #               (casmi26-z-main, casmi26-z-known, ...), clear of the datasets' names: the first push, under the
 #               pack's own name casmi26-zero, was answered 409 Conflict.
 #   --after STEPS  steps of casmi26.zero.after that order the finished list again by evidence no ranker reads, like
@@ -78,8 +84,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -101,6 +107,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --np) NP="${2:-}"; shift 2 ;;
     --net-w) NETW="${2:-}"; shift 2 ;;
     --ext) EXT=1; shift ;;
+    --hold) HOLD=1; shift ;;
+    --conds) CONDS="${2:-}"; shift 2 ;;
     *) echo "unknown option $1"; echo "$usage"; exit 2 ;;
   esac
 done
@@ -165,6 +173,16 @@ if [[ -n "$NP" ]]; then
 fi
 EXT_PY=False
 if (( EXT )); then ETAG="${ETAG}x"; EXT_PY=True; fi
+HOLD_PY=False HTAG=""
+if (( HOLD )); then
+  (( G5 )) || { echo "--hold is for the beam of lane 5: gen, chain4g, chain5"; exit 2; }
+  HOLD_PY=True HTAG="h"
+fi
+[[ "$CONDS" =~ ^[13-9]$ ]] || { echo "--conds is how many conditions lane 5 writes from: 1, or 3 to 9 (2 would read the pack twice the same way)"; exit 2; }
+if [[ "$CONDS" != 1 ]]; then
+  (( G5 )) || { echo "--conds is for the conditions of lane 5: gen, chain4g, chain5"; exit 2; }
+  HTAG="${HTAG}c$CONDS"
+fi
 if [[ -n "$ETAG" ]]; then
   [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass, --docs and --np are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--mass, --docs and --np weigh the gate's chances: not for the list $LIST"; exit 2 ;; esac
@@ -184,11 +202,12 @@ VERSION=$(uv run python -c "import tomllib;print(tomllib.load(open('pyproject.to
 DATASET=$(uv run python -c "import json;print(json.load(open('kaggle/code-dataset/dataset-metadata.json'))['id'])")
 OWNER="${DATASET%%/*}"
 PACK="casmi26-zero${RUN:+-$RUN}"
-KERNEL="casmi26-z-$LIST${RUN:+-$RUN}${ETAG:+-$ETAG}${ATAG:+-$ATAG}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
+KERNEL="casmi26-z-$LIST${RUN:+-$RUN}${ETAG:+-$ETAG}${ATAG:+-$ATAG}${HTAG:+-$HTAG}"   # clear of the datasets' names (casmi26-zero...): a kernel pushed as casmi26-zero was answered 409 Conflict
 ID="$OWNER/$KERNEL"
 OUTDIR="kout-${PACK#casmi26-}"; [[ "$LIST" == main ]] || OUTDIR="$OUTDIR-$LIST"
 [[ "$WIDTH" == 256 ]] || OUTDIR="$OUTDIR-w$WIDTH"
 [[ -z "$RERANK" ]] || OUTDIR="$OUTDIR-r$RERANK"
+[[ -z "$HTAG" ]] || OUTDIR="$OUTDIR-$HTAG"
 [[ -z "$ETAG" ]] || OUTDIR="$OUTDIR-e$ETAG"
 [[ -z "$ATAG" ]] || OUTDIR="$OUTDIR-a$ATAG"
 WHL="kaggle/code-dataset/casmi26-$VERSION-py3-none-any.whl"
@@ -262,9 +281,9 @@ if [[ -z "$RESUME" ]]; then
     -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
     -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
     -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" -e "s/^EXT = [A-Za-z]*/EXT = $EXT_PY/" \
-    kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?)$" "$K/zero.py") != 16 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W and EXT lines to set"; exit 1
+    -e "s/^HOLD = [A-Za-z]*/HOLD = $HOLD_PY/" -e "s/^CONDS = [0-9]*/CONDS = $CONDS/" kaggle/zero/zero.py > "$K/zero.py"
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?|HOLD = $HOLD_PY( .*)?|CONDS = $CONDS( .*)?)$" "$K/zero.py") != 18 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W, EXT, HOLD and CONDS lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
@@ -308,7 +327,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -454,6 +473,8 @@ if (( G5 )); then
   refuse "the kernel had a GPU" "GPU: NONE"
   expect "lane 5 wrote" "ZINFER lane 5: "
   expect "the beam was $WIDTH wide, on the GPU" "| beam $WIDTH on cuda"
+  if [[ "$CONDS" != 1 ]]; then expect "the molecules were written from $CONDS conditions" "ZINFER lane 5 conditions: $CONDS ("; fi
+  if (( HOLD )); then expect "the beam was held to the query's mass" "| beam $WIDTH on cuda, held to the query's mass"; fi
   if [[ -n "$RERANK" ]]; then expect "the writings were ordered with the encoder's match" "ZINFER lane 5 order: the encoder's match + $RERANK x the generator's log-probability"; fi
   expect "the generator was tuned on the whole panel" "tuned on the whole panel"
   if [[ -z "$BASE" ]]; then
@@ -479,4 +500,44 @@ refuse "every step had its time" "TIME SHORT"
 refuse "no error" "Traceback"
 fi
 [[ -s "$OUTDIR/submission.csv" ]] || { echo "  FAIL  no submission.csv among the kernel's output"; ok=1; }
-uv run python - "$OUTDIR/zinfer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+uv run python - "$OUTDIR/zinfer.json" <<'EOF' || true   # how long it took, against the time the kernel gives itself
+import json
+import sys
+
+def span(seconds):
+    return f"{seconds / 3600:.2f} h" if seconds >= 3600 else f"{seconds / 60:.0f} min" if seconds >= 120 else f"{seconds:.0f} s"
+
+
+try:
+    info = json.load(open(sys.argv[1]))
+    took, limit = float(info["seconds"]), 3600.0 * float((info.get("time") or {}).get("hours") or 0.0)
+    if limit:
+        late = 3 * took > 0.85 * limit   # (casmi26.zero.infer keeps the last 15% for the steps it cannot cut)
+        print(f"  note  the run took {span(took)} for the {info['molecules']:,} molecules of the visible test; the kernel gives itself "
+              f"{span(limit)}. The scoring run reads a hidden file: one three times as large would take about {span(3 * took)}"
+              + (", and the kernel would then leave lane 4 and the pieces out for part of its molecules" if late else ""))
+except Exception:
+    pass
+EOF
+
+say "$KERNEL v$VER: what it did"
+show
+if (( ok )); then
+  if grep -qF "ZINFER code " "$TXT" && ! grep -qF "ZINFER code $CODE " "$TXT"; then
+    echo "  -> the kernel ran another wheel than the one built here (Kaggle had not finished reading the new one): bash scripts/ship_zero.sh --no-wheel ..."
+  fi
+  echo "checks failed: NOT submitted (log: $TXT)"
+  exit 1
+fi
+if (( SUBMIT )); then
+  say "submit $KERNEL v$VER"
+  if uv run kaggle competitions submit "$COMP" -k "$ID" -v "$VER" -f submission.csv -m "$MSG"; then
+    echo "submitted: $KERNEL v$VER, \"$MSG\""
+  else
+    echo "Kaggle refused the submission (see above). Later: $manual"
+    exit 1
+  fi
+else
+  echo "checks passed, not submitted (no --submit). To submit this run:"
+  echo "  $manual"
+fi
