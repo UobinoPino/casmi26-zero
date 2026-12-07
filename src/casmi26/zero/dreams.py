@@ -361,6 +361,41 @@ class DreamsNet(nn.Module):
         return (api, x[:, 0], x) if tokens else (api, x[:, 0])
 
 
+# ---- the GPU ---------------------------------------------------------------------------------------------------------
+def pick_device(device: str) -> str:
+    """cuda: the GPU of the node with the most free memory (the cluster does not keep one job's GPU from another's)."""
+    if device != "cuda" or not torch.cuda.is_available():
+        return device
+    free = []
+    for i in range(torch.cuda.device_count()):
+        f, t = torch.cuda.mem_get_info(i)
+        free.append((f, i))
+        print(f"ZDREAMS GPU {i}: {f / 1e9:.1f} GB free of {t / 1e9:.1f}", flush=True)
+    best = max(free)[1]
+    print(f"ZDREAMS on GPU {best}", flush=True)
+    return f"cuda:{best}"
+
+
+def _oom(e: BaseException) -> bool:
+    m = str(e)
+    return isinstance(e, torch.OutOfMemoryError) or "out of memory" in m or "NVML" in m
+
+
+def run_split(net, x: torch.Tensor, device: str, tokens: bool = False, smallest: int = 4):
+    """net(x) on the device, halving the batch while the GPU has no room for it."""
+    try:
+        with torch.inference_mode():
+            return net(x.to(device), tokens=tokens)
+    except RuntimeError as e:
+        if not _oom(e) or len(x) <= smallest:
+            raise
+    if str(device).startswith("cuda"):
+        torch.cuda.empty_cache()
+    h = len(x) // 2
+    a, b = run_split(net, x[:h], device, tokens, smallest), run_split(net, x[h:], device, tokens, smallest)
+    return tuple(torch.cat([u, v]) for u, v in zip(a, b))
+
+
 # ---- the input -------------------------------------------------------------------------------------------------------
 def tokens(mz: np.ndarray, it: np.ndarray, prec: float, n: int = N_PEAKS) -> np.ndarray | None:
     """One spectrum as DreaMS's preprocessing makes it, (n + 1, 2) float32; None when it has fewer than 3 peaks."""
@@ -418,6 +453,7 @@ def check(model, cache, n: int = 3000, device: str = "cpu", seed: int = 0, batch
     """The masked-peak head on n usable spectra of the cache: 2 peaks of each (not the precursor token), drawn in
     proportion to their intensity as in DreaMS's training, get the mask value as m/z; the head names their m/z."""
     start = time.time()
+    device = pick_device(device)
     net = DreamsNet.load(model, head=True).to(device)
     if not hasattr(net, "ff_out"):
         raise ValueError(f"{model}: no masked-peak head was kept, nothing to check with")
@@ -445,8 +481,8 @@ def check(model, cache, n: int = 3000, device: str = "cpu", seed: int = 0, batch
         xm[mask, 0] = net.mask_val
         if "mask_peak" in str(getattr(net, "objective", "")):
             xm[mask, 1] = net.mask_val
+        _, _, hid = run_split(net, torch.from_numpy(xm), device, tokens=True)
         with torch.inference_mode():
-            _, _, hid = net(torch.from_numpy(xm).to(device), tokens=True)
             logits = net.ff_out(hid[torch.from_numpy(mask).to(device)])
         pred = logits.argmax(-1).float().cpu().numpy() * net.bin
         hit_bin += int((np.abs(pred - true) <= net.bin * 1.01).sum())
@@ -467,7 +503,7 @@ def check(model, cache, n: int = 3000, device: str = "cpu", seed: int = 0, batch
 
 
 # ---- the embeddings --------------------------------------------------------------------------------------------------
-def embed(model, cache, out, device: str = "cpu", batch: int = 512, max_gb: float = 1.5, dims: int = 256,
+def embed(model, cache, out, device: str = "cpu", batch: int = 256, max_gb: float = 1.5, dims: int = 256,
           limit: int | None = None, which: str = "api") -> dict:
     start = time.time()
     out = Path(out)
@@ -475,6 +511,7 @@ def embed(model, cache, out, device: str = "cpu", batch: int = 512, max_gb: floa
     meta = out / "emb.json"
     if meta.exists():
         meta.unlink()
+    device = pick_device(device)
     net = DreamsNet.load(model).to(device)
     c = Cache(cache)
     n = c.n if limit is None else min(limit, c.n)
@@ -487,8 +524,7 @@ def embed(model, cache, out, device: str = "cpu", batch: int = 512, max_gb: floa
         x, ok = c.batch(rows)
         ok_all[rows] = ok
         if ok.any():
-            with torch.inference_mode():
-                api, hid = net(torch.from_numpy(x[ok]).to(device))
+            api, hid = run_split(net, torch.from_numpy(x[ok]), device)
             v = (api if which == "api" else hid).float().cpu().numpy()
             if not np.isfinite(v).all():
                 raise ValueError(f"rows {s}..: an embedding is not finite")
@@ -544,7 +580,7 @@ def main(argv=None) -> int:
     c.add_argument("--cache", required=True)
     c.add_argument("--out", required=True)
     c.add_argument("--device", default="cpu")
-    c.add_argument("--batch", type=int, default=512)
+    c.add_argument("--batch", type=int, default=256)
     c.add_argument("--max-gb", type=float, default=1.5)
     c.add_argument("--dims", type=int, default=256)
     c.add_argument("--limit", type=int, default=None)

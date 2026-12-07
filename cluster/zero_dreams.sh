@@ -9,7 +9,8 @@
 # From the login node, in a few seconds (it only queues):
 #   bash cluster/zero_dreams.sh --submit
 # The job waits for G (the zgen job in the queue); ZD_AFTER=JOBID waits for that job instead, ZD_AFTER=none for none.
-# ZD_HOURS=3, ZD_CHECK=3000 spectra, ZD_MAX_GB=1.5, ZD_DIMS=256, ZD_LIMIT (rows, for a rehearsal), ZD_CPU=1 (no GPU).
+# The job takes the GPU with the most free memory and halves a batch the GPU has no room for.
+# ZD_HOURS=3, ZD_CHECK=3000 spectra, ZD_BATCH=256, ZD_MAX_GB=1.5, ZD_DIMS=256, ZD_LIMIT (rows, for a rehearsal), ZD_CPU=1 (no GPU).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -23,7 +24,7 @@ if [ "${1:-}" = "--submit" ]; then
         [ -n "$gq" ] && echo "ZD the job waits for G (the job $gq)" || echo "ZD no zgen job in the queue: the job starts when a GPU is free" ;;
     *) gq="$ZD_AFTER"; echo "ZD the job waits for the job $gq" ;;
   esac
-  keep=(); for v in ZD_CHECK ZD_MAX_GB ZD_DIMS ZD_LIMIT ZD_CPU; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  keep=(); for v in ZD_CHECK ZD_MAX_GB ZD_DIMS ZD_LIMIT ZD_CPU ZD_BATCH; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zdreams --host "${ZD_HOST:-gpu01}" --gpus 1 --cpus 12 --mem 48 --hours "${ZD_HOURS:-3}" --no-stage ${gq:+--after "$gq"} -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_dreams.sh run
 fi
@@ -74,7 +75,7 @@ sys.exit(0 if m and float(m.group(1)) > float(m.group(2)) + 3 else 1)
 PY
 echo "== 3 embed"
 "$ZPY" -m casmi26.zero.dreams embed --model "$D/dreams_ssl.pt" --cache "$C" --out "$OUT" --device "$dev" \
-  --max-gb "${ZD_MAX_GB:-1.5}" --dims "${ZD_DIMS:-256}" ${ZD_LIMIT:+--limit "$ZD_LIMIT"} || { echo "ZD FAILED: the embeddings"; exit 1; }
+  --batch "${ZD_BATCH:-256}" --max-gb "${ZD_MAX_GB:-1.5}" --dims "${ZD_DIMS:-256}" ${ZD_LIMIT:+--limit "$ZD_LIMIT"} || { echo "ZD FAILED: the embeddings"; exit 1; }
 du -sh "$D"/* | sed "s#$D/##"
 [ ! -s "$D/ssl_model.ckpt" ] || echo "ZD the original checkpoint is no longer needed (dreams_ssl.pt holds its weights): rm $D/ssl_model.ckpt frees $(du -sh "$D/ssl_model.ckpt" | cut -f1)"
 echo "ZD ready: $D/dreams_ssl.pt, $OUT"

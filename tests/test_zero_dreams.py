@@ -186,3 +186,21 @@ def test_rejects_other_architectures(tmp_path):
     torch.save({"state_dict": sd, "hyper_parameters": {"args": a}}, tmp_path / "x.ckpt")
     with pytest.raises(ValueError):
         zd.convert(tmp_path / "x.ckpt", tmp_path)
+
+
+def test_a_batch_the_gpu_has_no_room_for_is_halved():
+    calls = []
+
+    def net(x, tokens=False):
+        calls.append(len(x))
+        if len(x) > 8:
+            raise RuntimeError("NVML_SUCCESS == DriverAPI::get()->nvmlInit_v2_() INTERNAL ASSERT FAILED")
+        return x.sum(-1), x[:, 0]
+
+    x = torch.arange(40 * 3, dtype=torch.float32).reshape(40, 3)
+    a, b = zd.run_split(net, x, "cpu")
+    assert torch.equal(a, x.sum(-1)) and torch.equal(b, x[:, 0])
+    assert max(c for c in calls if c <= 8) <= 8 and calls[0] == 40
+    with pytest.raises(RuntimeError):
+        zd.run_split(lambda x, tokens=False: (_ for _ in ()).throw(RuntimeError("other")), x, "cpu")
+    assert zd.pick_device("cpu") == "cpu"
