@@ -218,7 +218,7 @@ def test_the_head_says_one_code_and_one_composition_for_every_peak(world):
         z, e, el = zenc.run_model(model, b)                                           # the three the pipeline reads: unchanged
         out = zenc.run_model(model, b, peaks=True)
     assert len(out) == 4 and torch.allclose(out[0], z) and torch.allclose(out[1], e) and torch.allclose(out[2], el)
-    said, comp = out[3]
+    said, comp = out[3]["peaks"]
     peaks = b["mz"].shape[1]
     assert said.shape == (len(rows), peaks, zenc.SUBS_CODES) and comp.shape == (len(rows), peaks, len(fragtree.ELEMENTS))
     assert torch.isfinite(said).all() and torch.isfinite(comp).all()

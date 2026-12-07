@@ -28,6 +28,12 @@ More    five options, all off unless asked for (a model trained without them is 
                       instrument value no measured spectrum has, so the model can tell them apart and never meets
                       that value at the test. The fold copy reads the spectra the simulator's fold copy wrote, and
                       never a structure with the fingerprint of a panel or margin molecule
+        --unfold K    the fingerprint is unfolded (MIST): the model first says the Morgan fingerprint folded K times
+                      (4,096 / 2^K bits: 256 with K 4), then each time twice as many bits, reading what it said of
+                      the coarser one, up to the 4,096. Folding is exact for these bits: bit j of the 2,048 is bit j
+                      or bit j + 2,048 of the 4,096 (RDKit takes the hash modulo the size), so every coarser level is
+                      the Morgan fingerprint of that size, and a bit of the finer level starts from its parent's
+                      logit. Every level has its own bit loss; the score of a candidate reads the 4,096 as before
         --subs-weight W a second supervision, on every peak: casmi26.zero.subs labels each peak of the training cache
                       with the piece of its own molecule that explains it (--subs DIR), and a linear head on the peak's
                       own token must say its code (not explained, the whole molecule, one cleavage, two) and that
@@ -62,7 +68,7 @@ Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the traini
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
-        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3]
+        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3] [--unfold 4]
         [--hold 0/2 --folds SPLIT [--hold-draws 4]]
     python -m casmi26.zero.encoder held --cache CACHE --folds SPLIT --hold 0/2 --members DIR DIR ... --out OUT
         [--draws 4] [--panel-pred ENS/panel_pred_fold.npz]   # OUT/held_cond_0.npz: the members as one encoder
@@ -91,6 +97,8 @@ from casmi26.zero.encdata import ADDUCTS, ELEMENT_SCALE, ELEMENTS, INSTRUMENTS
 PANEL = ("gold", "silver", "bronze")
 SUBS_CODES = 4        # casmi26.zero.subs: not explained | the whole molecule | one cleavage | two cleavages
 SUBS_IGNORE = 255     # not one of them: this peak has no label (padding, or a simulated spectrum), and the loss skips it
+UNFOLD_MAX = 6        # --unfold: at most 6 levels below the 4,096 bits (64 bits the coarsest)
+UNFOLD_RANK = 256     # what a level reads of the coarser one: its probabilities, through a map this wide
 
 
 def hold_key(smiles, name: str) -> str:
@@ -162,6 +170,7 @@ class Config:
     pair: int = 0             # 1: the attention reads the mass difference of every two peaks
     sim_share: float = 0.0    # the chance that a training query is a simulated natural product (casmi26.zero.simspec)
     subs_weight: float = 0.0  # the weight of the substructure head (casmi26.zero.subs); 0: no head at all
+    unfold: int = 0           # levels of the folded fingerprint said before the 4,096 bits (MIST's unfolding); 0: one head
 
 
 def log(message: str) -> None:
@@ -629,7 +638,15 @@ def build_model(cfg: Config):
                 layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
                 self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
             self.norm = nn.LayerNorm(d)
-            self.fp = nn.Sequential(nn.Linear(d, cfg.fp_hidden), nn.GELU(), nn.Linear(cfg.fp_hidden, cfg.nbits))
+            if not 0 <= cfg.unfold <= UNFOLD_MAX or cfg.nbits % (1 << cfg.unfold):
+                raise ValueError(f"unfold is a number of levels from 0 to {UNFOLD_MAX} that halve the {cfg.nbits} bits, not {cfg.unfold}")
+            if cfg.unfold:      # the fingerprint said coarse to fine: the folded ones first, the 4,096 bits last
+                sizes = [cfg.nbits >> k for k in range(cfg.unfold, -1, -1)]
+                self.fp, self.fp_in = None, nn.Sequential(nn.Linear(d, cfg.fp_hidden), nn.GELU())
+                self.levels = nn.ModuleList([nn.Linear(cfg.fp_hidden + (UNFOLD_RANK if i else 0), size) for i, size in enumerate(sizes)])
+                self.up = nn.ModuleList([nn.Linear(size, UNFOLD_RANK) for size in sizes[:-1]])
+            else:
+                self.fp = nn.Sequential(nn.Linear(d, cfg.fp_hidden), nn.GELU(), nn.Linear(cfg.fp_hidden, cfg.nbits))
             self.emb = nn.Linear(d, cfg.emb)
             self.elem = nn.Linear(d, len(ELEMENTS))
             self.mol = nn.Sequential(nn.Linear(cfg.nbits, cfg.mol_hidden), nn.GELU(), nn.Linear(cfg.mol_hidden, cfg.emb))
@@ -644,9 +661,27 @@ def build_model(cfg: Config):
             phase = x.double().unsqueeze(-1) * self.freq
             return torch.cat([phase.sin(), phase.cos()], -1).float()
 
-        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False):
-            """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E]); with
-            peaks=True a fourth value, (the code logits [B, T, 4], the composition [B, T, E']) of every peak."""
+        def fingerprint(self, h):
+            """(the logits of the coarser levels, coarsest first, the logits of the nbits bits). A level reads the hidden
+            state and what the level before it said; a bit starts from its parent's logit, the bit of the coarser level
+            it folds into (j modulo that level's size: the coarser logits repeated twice)."""
+            if self.fp is not None:
+                return [], self.fp(h)
+            u = self.fp_in(h)
+            said, prev = [], None
+            for i, head in enumerate(self.levels):
+                if prev is None:
+                    logit = head(u)
+                else:
+                    logit = head(torch.cat([u, self.up[i - 1](torch.sigmoid(prev))], -1)) + prev.repeat(1, 2)
+                said.append(logit)
+                prev = logit
+            return said[:-1], said[-1]
+
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False):
+            """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E]); with peaks or
+            levels a fourth value, a dict: "peaks", (the code logits [B, T, 4], the composition [B, T, E']) of every
+            peak; "levels", the logits of the folded fingerprints the unfolding says first, coarsest first."""
             it = it.float().clamp(min=0)
             known = (en >= 0).float()
             e = torch.log1p(en.float().clamp(min=0)) / 5
@@ -665,13 +700,21 @@ def build_model(cfg: Config):
             else:
                 x = self.body(x, src_key_padding_mask=pad)
             h = self.norm(x[:, 0])
-            out = (self.fp(h).float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float())
-            if not peaks:
+            coarse, z = self.fingerprint(h)
+            out = (z.float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float())
+            if not (peaks or levels):
                 return out
-            if self.subs is None:
-                raise RuntimeError("the model was built without the substructure head (subs_weight 0)")
-            said = self.subs(self.norm_peak(x[:, 1:])).float()      # the peaks' own tokens, the first one left out
-            return (*out, (said[..., :SUBS_CODES], said[..., SUBS_CODES:]))
+            extra = {}
+            if peaks:
+                if self.subs is None:
+                    raise RuntimeError("the model was built without the substructure head (subs_weight 0)")
+                said = self.subs(self.norm_peak(x[:, 1:])).float()  # the peaks' own tokens, the first one left out
+                extra["peaks"] = (said[..., :SUBS_CODES], said[..., SUBS_CODES:])
+            if levels:
+                if not coarse:
+                    raise RuntimeError("the model was built without the unfolding (unfold 0)")
+                extra["levels"] = [c.float() for c in coarse]
+            return (*out, extra)
 
         def mol_embed(self, bits):
             return nn.functional.normalize(self.mol(bits).float(), dim=-1)
@@ -683,8 +726,8 @@ def to_device(batch: dict, dev) -> dict:
     return {k: v.to(dev, non_blocking=True) for k, v in batch.items()}
 
 
-def run_model(model, b: dict, peaks: bool = False):
-    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks)
+def run_model(model, b: dict, peaks: bool = False, levels: bool = False):
+    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks, levels)
 
 
 def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None):
@@ -696,9 +739,11 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     if "negh" in b and hard_fp is not None and len(hard_fp):     # the table stays where it is (in memory): only the rows drawn move
         hard = hard_fp[b["negh"].clamp(min=0).to(hard_fp.device)].to(dev, non_blocking=True)
     said = cfg.subs_weight > 0 and "scode" in b
+    unfolded = getattr(cfg, "unfold", 0) > 0
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-        out = run_model(model, b, said)
+        out = run_model(model, b, said, unfolded)
         z, e, el = out[:3]
+        extra = out[3] if len(out) > 3 else {}
         cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
         packed = known_fp[cand.clamp(min=0)]
         valid = cand >= 0
@@ -728,8 +773,18 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     l_el = F.mse_loss(el, b["elem"].float())
     total = l_fp + l_emb + cfg.bit_weight * l_bit + cfg.elem_weight * l_el
     parts = {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
+    if unfolded:     # every folded level against the answer's fingerprint folded as much: the Morgan fingerprint of that size
+        each = []
+        for logit in extra["levels"]:
+            y_k = y.view(len(y), -1, logit.shape[-1]).amax(1)   # bit j of the folded one: bit j or j + size or j + 2 size ...
+            p_k = torch.sigmoid(logit)
+            pt_k = torch.where(y_k > 0, p_k, 1 - p_k)
+            each.append((F.binary_cross_entropy_with_logits(logit, y_k, reduction="none") * (1 - pt_k).pow(1.5)).mean())
+        l_unf = torch.stack(each).mean() * 4.0
+        total = total + cfg.bit_weight * l_unf
+        parts["unf"] = l_unf.detach()
     if said:
-        code, comp = out[3]
+        code, comp = extra["peaks"]
         t = b["scode"]
         known = t != SUBS_IGNORE                                 # a padded peak, or a simulated one, says nothing
         l_code = F.cross_entropy(code.reshape(-1, SUBS_CODES), t.reshape(-1), ignore_index=SUBS_IGNORE) \
@@ -1067,6 +1122,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError(f"sim_extra is a chance on top of sim_share (above 0, the two below 1), not {sim_extra} with sim_share {cfg.sim_share}")
     if cfg.subs_weight < 0:
         raise ValueError(f"subs_weight is a weight, not {cfg.subs_weight}")
+    if not 0 <= cfg.unfold <= UNFOLD_MAX:
+        raise ValueError(f"unfold is a number of levels from 0 to {UNFOLD_MAX}, not {cfg.unfold}")
     if cfg.subs_weight > 0 and subs is None:
         raise ValueError("subs_weight > 0 needs the substructure labels (--subs DIR, python -m casmi26.zero.subs)")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
@@ -1130,6 +1187,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         share = float(data.mol_np[stream.pool].mean())
         log(f"natural products: {share:.1%} of the pool, drawn {cfg.np_weight:g} times as often: "
             f"{share * cfg.np_weight / (share * cfg.np_weight + 1 - share):.1%} of the queries")
+    if cfg.unfold:
+        log(f"the fingerprint is unfolded: {', '.join(f'{cfg.nbits >> k:,}' for k in range(cfg.unfold, -1, -1))} bits, each level "
+            "reading the one before it, a bit loss on each")
     if cfg.hide_inst > 0 or cfg.pair:
         log(f"the instrument is hidden in {cfg.hide_inst:.0%} of the training queries; mass differences in the attention: {'yes' if cfg.pair else 'no'}")
 
@@ -1221,6 +1281,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             n = agg["n"]
             log(f"step {step:,} | {elapsed / 60:.1f} min | loss fp {agg['fp'] / n:.3f} emb {agg['emb'] / n:.3f} bit {agg['bit'] / n:.4f} "
                 f"elem {agg['elem'] / n:.4f}"
+                + (f" unf {agg['unf'] / n:.4f}" if "unf" in agg else "")
                 + (f" code {agg['code'] / n:.3f} comp {agg['comp'] / n:.4f}" if "code" in agg else "")
                 + f" | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
                 + (f" | {skipped} batches skipped" if skipped else ""))
@@ -1299,7 +1360,7 @@ def cli(argv=None) -> None:
     t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
     for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
                        ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int), ("k-hard", int), ("np-weight", float),
-                       ("hide-inst", float), ("pair", int), ("sim-share", float), ("subs-weight", float)):
+                       ("hide-inst", float), ("pair", int), ("sim-share", float), ("subs-weight", float), ("unfold", int)):
         t.add_argument(f"--{name}", type=kind, default=None)
     t.add_argument("--sim", default=None, help="the folder of casmi26.zero.simspec (with --sim-share)")
     t.add_argument("--sim-extra", type=float, default=0.0, help="the chance, at most, of a simulated structure outside the known ones (simspec --extra)")
@@ -1322,7 +1383,7 @@ def cli(argv=None) -> None:
     if a.cmd == "train":
         cfg = Config()
         for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens", "k_hard", "np_weight",
-                     "hide_inst", "pair", "sim_share", "subs_weight"):
+                     "hide_inst", "pair", "sim_share", "subs_weight", "unfold"):
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,

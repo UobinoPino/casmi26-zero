@@ -1,0 +1,133 @@
+"""cloud/modal_enc.py, the encoder on Modal, run here without Modal: a stand-in for the `modal` package takes its
+decorators, and the functions run as they run in the container.
+
+What must hold: the command it builds is one the encoder's own command line takes (the run trains, as many steps as the
+base run made unless told otherwise, BUNDLE in the arguments is the bundle's folder); the four files of a fold copy land
+in runs/enc-NAME next to the ZAB lines against the base run; a run that is whole is not trained over; a missing bundle
+says what to do.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("rdkit")
+torch = pytest.importorskip("torch")
+
+from casmi26.zero import encoder as zenc
+from test_zero_frag import frag_world
+
+ROOT = Path(__file__).resolve().parent.parent
+TINY = "--d 32 --layers 2 --heads 2 --ff 64 --batch 8 --warmup 5 --k-bank 0 --max-tokens 48 --k-known 12"
+
+
+def stand_in() -> types.ModuleType:
+    class Image:
+        @staticmethod
+        def debian_slim(**_):
+            return Image()
+
+        def uv_pip_install(self, *_, **__):
+            return self
+
+        def env(self, *_, **__):
+            return self
+
+        def add_local_dir(self, *_, **__):
+            return self
+
+    class Volume:
+        commits = 0
+
+        @staticmethod
+        def from_name(*_, **__):
+            return Volume()
+
+        def commit(self):
+            Volume.commits += 1
+
+    class App:
+        def __init__(self, *_, **__):
+            pass
+
+        def function(self, **_):
+            return lambda f: f
+
+        def local_entrypoint(self, **_):
+            return lambda f: f
+
+    mod = types.ModuleType("modal")
+    mod.Image, mod.Volume, mod.App = Image, Volume, App
+    return mod
+
+
+@pytest.fixture(scope="module")
+def made(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("modal")
+    w = frag_world(tmp, n=120, extra=40, bronze=20)
+    vol = tmp / "vol"
+    (vol / "bundle" / "base").mkdir(parents=True)
+    shutil.copytree(w["cache"], vol / "bundle" / "cache")
+    cfg = zenc.Config(d=32, layers=2, heads=2, ff=64, batch=8, warmup=5, k_bank=0, max_tokens=48, k_known=12)
+    zenc.train(w["cache"], tmp / "base", "fold", minutes=0, steps=5, workers=0, cfg=cfg, device="cpu", eval_minutes=1e9, select=20)
+    shutil.copy(tmp / "base" / "enc_fold.json", vol / "bundle" / "base" / "enc_fold.json")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "modal", stand_in())
+        spec = importlib.util.spec_from_file_location("modal_enc_under_test", ROOT / "cloud" / "modal_enc.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+    m.VOL, m.LOCAL, m.WORKERS = vol, tmp / "local", 0
+    m._gpu = lambda: "no GPU here: the CPU"
+    return {"m": m, "vol": vol, "tmp": tmp, "w": w}
+
+
+def test_the_command_is_the_encoders_own(made):
+    m = made["m"]
+    cmd = m._command(Path("/x/out"), "--unfold 4 --subs BUNDLE/subs --subs-weight 0.3", 0.0, 1234, 8.0, 1500)
+    assert cmd[1:4] == ["-m", "casmi26.zero.encoder", "train"]
+    assert cmd[cmd.index("--cache") + 1] == str(m.LOCAL / "cache") and cmd[cmd.index("--steps") + 1] == "1234"
+    assert cmd[cmd.index("--subs") + 1] == str(m.LOCAL / "subs") and cmd[-4:] == ["--subs", str(m.LOCAL / "subs"), "--subs-weight", "0.3"]
+    assert m.GPU in m.PRICE_PER_HOUR                                   # the rehearsal can say what the run will cost
+
+
+def test_a_run_trains_as_long_as_the_base_and_lands_on_the_volume(made, capsys):
+    m, vol = made["m"], made["vol"]
+    got = m.train("unf2", f"{TINY} --unfold 2", eval_minutes=1e9, select=20)
+    base = json.loads((vol / "bundle" / "base" / "enc_fold.json").read_text())
+    assert got["steps"] == base["steps"] == 5                          # equal work: the base run's steps
+    run = vol / "runs" / "enc-unf2"
+    for f in ("enc_fold.pt", "enc_fold.json", "panel_pred_fold.npz", "panel_ranks_fold.csv", "fold.log", "zab.txt", "modal.json"):
+        assert (run / f).exists() and (run / f).stat().st_size > 0, f
+    res = json.loads((run / "enc_fold.json").read_text())
+    assert res["cfg"]["unfold"] == 2 and res["cfg"]["d"] == 32
+    said = capsys.readouterr().out
+    assert "as many steps as the base run: 5" in said and "ZAB unf2       against the base run" in said
+    assert (run / "zab.txt").read_text().count("ZAB base") == 1
+    # brought home, the checkpoint is the cluster's kind: the encoder builds it from its own cfg
+    state = torch.load(run / "enc_fold.pt", map_location="cpu", weights_only=False)
+    model = zenc.build_model(zenc.Config(**state["cfg"]))
+    model.load_state_dict(state["model"])
+    with pytest.raises(SystemExit, match="already whole"):
+        m.train("unf2", TINY)
+    with pytest.raises(SystemExit, match="not a run name"):
+        m.train("base", TINY)
+
+
+def test_without_a_bundle_it_says_how_to_put_one(made, tmp_path):
+    m = made["m"]
+    was_vol, was_local = m.VOL, m.LOCAL
+    m.VOL, m.LOCAL = tmp_path / "empty", tmp_path / "local"
+    try:
+        with pytest.raises(SystemExit, match="modal volume put"):
+            m.train("x1", TINY)
+    finally:
+        m.VOL, m.LOCAL = was_vol, was_local
+    lines = m.table(None, {"steps": 3, "panel": {}}, "x1")
+    assert any("ZAB base       no result" in x for x in lines)

@@ -190,7 +190,8 @@ def body_config(cfg: Config):
 
 
 _AT = np.cumsum([0] + [g[3] for g in xform.GROUPS3])[:-1].tolist()   # where each group's values start
-HEADS = ("fp", "emb", "elem", "mol", "log_scale_fp", "log_scale_emb")    # what E has that X3 does not read
+HEADS = ("fp", "emb", "elem", "mol", "log_scale_fp", "log_scale_emb",    # what E has that X3 does not read
+         "subs", "norm_peak", "fp_in", "levels", "up")                     # (the substructure head, the unfolding)
 
 
 def build_model(cfg: Config):
@@ -206,7 +207,8 @@ def build_model(cfg: Config):
             super().__init__()
             self.body = zenc.build_model(ecfg)
             for name in HEADS:
-                delattr(self.body, name)
+                if hasattr(self.body, name):                                   # a body has the heads its options built
+                    delattr(self.body, name)
             self.value = nn.Linear(ecfg.d, xform.N_VALUES3)
             nn.init.zeros_(self.value.weight)
             nn.init.zeros_(self.value.bias)
