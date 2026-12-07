@@ -28,6 +28,14 @@ More    five options, all off unless asked for (a model trained without them is 
                       instrument value no measured spectrum has, so the model can tell them apart and never meets
                       that value at the test. The fold copy reads the spectra the simulator's fold copy wrote, and
                       never a structure with the fingerprint of a panel or margin molecule
+        --subs-weight W a second supervision, on every peak: casmi26.zero.subs labels each peak of the training cache
+                      with the piece of its own molecule that explains it (--subs DIR), and a linear head on the peak's
+                      own token must say its code (not explained, the whole molecule, one cleavage, two) and that
+                      piece's composition. MIST is handed the subformula of every peak, assigned by SIRIUS; we cannot
+                      run SIRIUS at the test, where the formula is unknown, so the model is asked to infer what MIST
+                      is given. The labels are the answer's own pieces: only a training query carries them (a
+                      simulated query carries none, and nothing is read of the panel or the margin), and nothing of
+                      them is read at the test. A head is in the checkpoint only when the weight is above 0
         --sim-extra P with chance P more (at most) a training query is a simulated structure that is not one of the
                       known ones: the folder of casmi26.zero.simspec holds them when it was written with --extra (the
                       structures of PubChem in the test's windows: casmi26.zero.simextra). Its answer is its own
@@ -54,7 +62,7 @@ Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the traini
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
-        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]]
+        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3]
         [--hold 0/2 --folds SPLIT [--hold-draws 4]]
     python -m casmi26.zero.encoder held --cache CACHE --folds SPLIT --hold 0/2 --members DIR DIR ... --out OUT
         [--draws 4] [--panel-pred ENS/panel_pred_fold.npz]   # OUT/held_cond_0.npz: the members as one encoder
@@ -76,10 +84,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from casmi26 import fragtree
 from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, ELEMENT_SCALE, ELEMENTS, INSTRUMENTS
 
 PANEL = ("gold", "silver", "bronze")
+SUBS_CODES = 4        # casmi26.zero.subs: not explained | the whole molecule | one cleavage | two cleavages
+SUBS_IGNORE = 255     # not one of them: this peak has no label (padding, or a simulated spectrum), and the loss skips it
 
 
 def hold_key(smiles, name: str) -> str:
@@ -150,6 +161,7 @@ class Config:
     hide_inst: float = 0.0    # the chance that a training query hides its instrument
     pair: int = 0             # 1: the attention reads the mass difference of every two peaks
     sim_share: float = 0.0    # the chance that a training query is a simulated natural product (casmi26.zero.simspec)
+    subs_weight: float = 0.0  # the weight of the substructure head (casmi26.zero.subs); 0: no head at all
 
 
 def log(message: str) -> None:
@@ -165,6 +177,8 @@ def _offsets(counts: np.ndarray) -> np.ndarray:
 # ---- data ---------------------------------------------------------------------------------------
 class Data:
     """The cache of casmi26.zero.encdata, with what a query and a training sample need."""
+
+    sub_code = sub_frag = sub_comp = None                      # the substructure labels (read_subs); a Simulated has none
 
     def __init__(self, cache: str | Path):
         cache = Path(cache)
@@ -211,6 +225,15 @@ class Data:
         t["np"] = t["in_coconut"].fillna(False).astype(bool) | (t["np_score"].fillna(-9.0) > 0)
         is_np = t.groupby("mol")["np"].any()
         self.mol_np = self.mols["mol"].map(is_np).fillna(False).to_numpy(bool)
+
+    def read_subs(self, folder: str | Path) -> dict:
+        """The labels of casmi26.zero.subs: for every peak of the cache, in the order of spec_mz.npy, the code of the
+        piece that explains it and the row of that piece's composition. They are the answer's own pieces, so `tokens`
+        carries them on a training query alone."""
+        from casmi26.zero import subs as zsubs
+
+        self.sub_code, self.sub_frag, self.sub_comp = zsubs.read(folder, self)
+        return json.loads((Path(folder) / "subs.json").read_text())
 
     def read_hard(self, hard: str | Path):
         """The table of casmi26.zero.hard: the packed fingerprints (returned: they live on the model's device), and here
@@ -279,12 +302,17 @@ class Data:
         p_hide = getattr(cfg, "hide_inst", 0.0)                   # other models read these tokens with configurations of their own
         hide = rng is not None and p_hide > 0 and rng.random() < p_hide   # the whole query, or nothing
         mzs, nls, its, ads, ens, ins = [], [], [], [], [], []
+        # the answer's own pieces: a training query only, and a query file (casmi26.zero.infer.Store borrows this method
+        # and holds no labels) reads the peaks as it always did
+        labels = rng is not None and getattr(self, "sub_code", None) is not None
+        codes, pieces = [], []
         for r in rows:
             a, b = self.off[r], self.off[r + 1]
             mz = np.asarray(self.mz[a:b], np.float64)
             it = np.asarray(self.it[a:b], np.float32)
             prec = self.row_prec[r] * shift
             limit = cap
+            kept = np.arange(b - a) if labels else None        # which peaks of the row survive, for their labels
             if rng is not None and len(mz):
                 mz = mz * (shift + rng.normal(0.0, 1e-6, len(mz)))
                 it = it * np.exp(rng.normal(0.0, 0.25, len(it))).astype(np.float32)
@@ -292,12 +320,19 @@ class Data:
                     keep = rng.random(len(mz)) > rng.uniform(0.0, 0.25)
                     keep[int(np.argmax(it))] = True
                     mz, it = mz[keep], it[keep]
+                    if labels:
+                        kept = kept[keep]
                 if len(mz) > 8 and rng.random() < 0.3:
                     limit = min(cap, int(rng.integers(8, 65)))
                 it = it / it.max()
             if len(mz) > limit:
                 top = np.argpartition(-it, limit - 1)[:limit]
                 mz, it = mz[top], it[top]
+                if labels:
+                    kept = kept[top]
+            if labels:
+                codes.append(np.asarray(self.sub_code[a:b], np.int64)[kept])
+                pieces.append(np.asarray(self.sub_frag[a:b], np.int64)[kept])
             n = len(mz)
             mzs.append(mz); nls.append(prec - mz); its.append(it)
             ads.append(np.full(n, self.row_adduct[r])); ens.append(np.full(n, self.row_energy[r], np.float32))
@@ -305,8 +340,12 @@ class Data:
         cat = np.concatenate
         known = self.row_known[rows]                              # an adduct we cannot read gives no mass
         mass = np.median(self.row_mass[rows][known] if known.any() else self.row_mass[rows])
-        return {"mz": cat(mzs), "nl": cat(nls), "it": cat(its), "ad": cat(ads), "en": cat(ens), "ins": cat(ins),
-                "mass": float(mass * shift), "nspec": len(rows)}
+        out = {"mz": cat(mzs), "nl": cat(nls), "it": cat(its), "ad": cat(ads), "en": cat(ens), "ins": cat(ins),
+               "mass": float(mass * shift), "nspec": len(rows)}
+        if labels:
+            out["scode"] = cat(codes)
+            out["scomp"] = self.sub_comp[cat(pieces)]
+        return out
 
 
 class Simulated(Data):
@@ -400,6 +439,13 @@ def collate(samples: list[dict]) -> dict:
     for key in ("pos", "neg", "negb", "negh", "elem"):
         if key in samples[0]:
             out[key] = np.stack([s[key] for s in samples])
+    if "scode" in samples[0]:                                 # the substructure labels: a padded peak has none
+        out["scode"] = np.full((n, width), SUBS_IGNORE, np.int64)
+        out["scomp"] = np.zeros((n, width, samples[0]["scomp"].shape[1]), np.int8)
+        for i, s in enumerate(samples):
+            m = len(s["mz"])
+            out["scode"][i, :m] = s["scode"]
+            out["scomp"][i, :m] = s["scomp"]
     return out
 
 
@@ -498,6 +544,9 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
             s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, mass, cfg.k_bank, cfg.ppm, rng), elem=sim.mol_elem[j])
             if cfg.k_hard:
                 s["negh"] = np.full(cfg.k_hard, -1, np.int64)
+            if data.sub_code is not None:    # the pieces of a simulated molecule were never cut: the batch keeps the keys, the loss skips them
+                s["scode"] = np.full(len(s["mz"]), SUBS_IGNORE, np.int64)
+                s["scomp"] = np.zeros((len(s["mz"]), data.sub_comp.shape[1]), np.int8)
             return s
 
         def __iter__(self):
@@ -586,13 +635,18 @@ def build_model(cfg: Config):
             self.mol = nn.Sequential(nn.Linear(cfg.nbits, cfg.mol_hidden), nn.GELU(), nn.Linear(cfg.mol_hidden, cfg.emb))
             self.log_scale_fp = nn.Parameter(torch.zeros(()))
             self.log_scale_emb = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
+            # the substructure head, on every peak's own token: one linear layer, so that what it reads has to be in the
+            # body and not in a network of its own. Its outputs: the code of the piece, then the piece's composition
+            self.norm_peak = nn.LayerNorm(d) if cfg.subs_weight else None
+            self.subs = nn.Linear(d, SUBS_CODES + len(fragtree.ELEMENTS)) if cfg.subs_weight else None
 
         def sinus(self, x):
             phase = x.double().unsqueeze(-1) * self.freq
             return torch.cat([phase.sin(), phase.cos()], -1).float()
 
-        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec):
-            """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E])."""
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False):
+            """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E]); with
+            peaks=True a fourth value, (the code logits [B, T, 4], the composition [B, T, E']) of every peak."""
             it = it.float().clamp(min=0)
             known = (en >= 0).float()
             e = torch.log1p(en.float().clamp(min=0)) / 5
@@ -608,10 +662,16 @@ def build_model(cfg: Config):
                 sin, cos = phase.sin().float(), phase.cos().float()
                 for block in self.blocks:
                     x = block(x, sin, cos, pad)
-                h = self.norm(x[:, 0])
             else:
-                h = self.norm(self.body(x, src_key_padding_mask=pad)[:, 0])
-            return self.fp(h).float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float()
+                x = self.body(x, src_key_padding_mask=pad)
+            h = self.norm(x[:, 0])
+            out = (self.fp(h).float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float())
+            if not peaks:
+                return out
+            if self.subs is None:
+                raise RuntimeError("the model was built without the substructure head (subs_weight 0)")
+            said = self.subs(self.norm_peak(x[:, 1:])).float()      # the peaks' own tokens, the first one left out
+            return (*out, (said[..., :SUBS_CODES], said[..., SUBS_CODES:]))
 
         def mol_embed(self, bits):
             return nn.functional.normalize(self.mol(bits).float(), dim=-1)
@@ -623,8 +683,8 @@ def to_device(batch: dict, dev) -> dict:
     return {k: v.to(dev, non_blocking=True) for k, v in batch.items()}
 
 
-def run_model(model, b: dict):
-    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"])
+def run_model(model, b: dict, peaks: bool = False):
+    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks)
 
 
 def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None):
@@ -635,8 +695,10 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     hard = None
     if "negh" in b and hard_fp is not None and len(hard_fp):     # the table stays where it is (in memory): only the rows drawn move
         hard = hard_fp[b["negh"].clamp(min=0).to(hard_fp.device)].to(dev, non_blocking=True)
+    said = cfg.subs_weight > 0 and "scode" in b
     with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=amp):
-        z, e, el = run_model(model, b)
+        out = run_model(model, b, said)
+        z, e, el = out[:3]
         cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
         packed = known_fp[cand.clamp(min=0)]
         valid = cand >= 0
@@ -665,7 +727,18 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     l_bit = (bce * torch.where(y > 0, bit_w, torch.ones_like(bit_w))).mean() * 4.0
     l_el = F.mse_loss(el, b["elem"].float())
     total = l_fp + l_emb + cfg.bit_weight * l_bit + cfg.elem_weight * l_el
-    return total, {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
+    parts = {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
+    if said:
+        code, comp = out[3]
+        t = b["scode"]
+        known = t != SUBS_IGNORE                                 # a padded peak, or a simulated one, says nothing
+        l_code = F.cross_entropy(code.reshape(-1, SUBS_CODES), t.reshape(-1), ignore_index=SUBS_IGNORE) \
+            if bool(known.any()) else z.new_zeros(())
+        seen = known & (t > 0)                                   # the composition only where a piece explains the peak
+        l_comp = F.smooth_l1_loss(comp[seen], torch.log1p(b["scomp"].float())[seen]) if bool(seen.any()) else z.new_zeros(())
+        total = total + cfg.subs_weight * (l_code + l_comp)
+        parts["code"], parts["comp"] = l_code.detach(), l_comp.detach()
+    return total, parts
 
 
 # ---- evaluation ---------------------------------------------------------------------------------
@@ -952,7 +1025,7 @@ def gpu_memory(dev) -> str:
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
-          sim_extra: float = 0.0) -> dict:
+          sim_extra: float = 0.0, subs=None) -> dict:
     import torch
 
     if copy not in ("fold", "all"):
@@ -992,9 +1065,18 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError("sim_share > 0 needs the simulated spectra (--sim DIR, python -m casmi26.zero.simspec)")
     if sim_extra and not (cfg.sim_share > 0 and 0 < sim_extra and cfg.sim_share + sim_extra < 1):
         raise ValueError(f"sim_extra is a chance on top of sim_share (above 0, the two below 1), not {sim_extra} with sim_share {cfg.sim_share}")
+    if cfg.subs_weight < 0:
+        raise ValueError(f"subs_weight is a weight, not {cfg.subs_weight}")
+    if cfg.subs_weight > 0 and subs is None:
+        raise ValueError("subs_weight > 0 needs the substructure labels (--subs DIR, python -m casmi26.zero.subs)")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
     if cfg.np_weight != 1.0:
         data.read_np(folds)
+    if cfg.subs_weight > 0:
+        said = data.read_subs(subs)
+        log(f"substructure labels ({subs}): {said['explained_by_count']:.1%} of the peaks explained, "
+            f"{said['explained_by_intensity']:.1%} of the intensity, {said['pieces_per_molecule']:.1f} pieces a molecule; a linear head on "
+            f"every peak's token says its code and the piece's composition, weight {cfg.subs_weight:g}")
     simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
     held = data.read_parts(folds, h_parts) == h_part if hold else None
     stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra)
@@ -1138,7 +1220,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             now = time.time()
             n = agg["n"]
             log(f"step {step:,} | {elapsed / 60:.1f} min | loss fp {agg['fp'] / n:.3f} emb {agg['emb'] / n:.3f} bit {agg['bit'] / n:.4f} "
-                f"elem {agg['elem'] / n:.4f} | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
+                f"elem {agg['elem'] / n:.4f}"
+                + (f" code {agg['code'] / n:.3f} comp {agg['comp'] / n:.4f}" if "code" in agg else "")
+                + f" | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
                 + (f" | {skipped} batches skipped" if skipped else ""))
             agg, last_log = {}, now
         if time.time() - last_eval >= eval_minutes * 60:
@@ -1215,11 +1299,12 @@ def cli(argv=None) -> None:
     t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
     for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
                        ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int), ("k-hard", int), ("np-weight", float),
-                       ("hide-inst", float), ("pair", int), ("sim-share", float)):
+                       ("hide-inst", float), ("pair", int), ("sim-share", float), ("subs-weight", float)):
         t.add_argument(f"--{name}", type=kind, default=None)
     t.add_argument("--sim", default=None, help="the folder of casmi26.zero.simspec (with --sim-share)")
     t.add_argument("--sim-extra", type=float, default=0.0, help="the chance, at most, of a simulated structure outside the known ones (simspec --extra)")
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
+    t.add_argument("--subs", default=None, help="the substructure labels of casmi26.zero.subs (with --subs-weight)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
     t.add_argument("--until", type=int, default=0, help="copy all: stop at the first checkpoint at or after this step")
     t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
@@ -1237,12 +1322,12 @@ def cli(argv=None) -> None:
     if a.cmd == "train":
         cfg = Config()
         for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens", "k_hard", "np_weight",
-                     "hide_inst", "pair", "sim_share"):
+                     "hide_inst", "pair", "sim_share", "subs_weight"):
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
-              sim_extra=a.sim_extra)
+              sim_extra=a.sim_extra, subs=a.subs)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":
