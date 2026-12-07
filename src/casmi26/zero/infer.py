@@ -91,6 +91,7 @@ from casmi26.zero import docs as zdocs
 from casmi26.zero import evid as zevid
 from casmi26.zero import nplike as znp
 from casmi26.zero import bench, lanes, libev, table
+from casmi26.zero import extlib as zext
 from casmi26.zero import frag as zfrag
 from casmi26.zero import fp as zfp
 from casmi26.zero.encdata import ADDUCTS, CLEAN, instrument_family
@@ -359,11 +360,11 @@ _PLAN = {(2, "nothing"): ["T"], (3, "nothing"): ["T"]}
 
 
 def propose_known(pack, coconut, tower, z, e, qmass, todo, order: str, top: int, ppm: float, procs: int, failed: list | None = None,
-                  known: dict | None = None, emb=None):
+                  known: dict | None = None, emb=None, extra=None):
     """Lane 2 of casmi26.zero.lanes on real queries: (the proposals, the window's size per query, the known table).
     known, emb: the whole table of known structures and its embeddings, when the run already holds them (lane 4)."""
     if known is None:
-        known = lanes.known_table(pack, coconut, qmass[todo], ppm, procs)
+        known = lanes.known_table(pack, coconut, qmass[todo], ppm, procs, extra=extra)
     if emb is None:
         emb = tower(known["fp"]) if len(known["fp"]) else np.zeros((0, tower.size), np.float32)
     panel, parts, n = _Open(len(qmass)), [], np.zeros(len(qmass), np.int64)
@@ -816,7 +817,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
-        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0) -> dict:
+        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -830,6 +831,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     np_weight: how much a candidate looks like a natural product (casmi26.zero.nplike), weighed in the same way and at the
     same place: '0.5' inside every set, or 'P:1,K:0.5'; inside a set it adds to the documentation.
     net_w: the weight of the step net after the gate (0: the module's own, casmi26.zero.after.NET_W).
+    extlib: the folder of casmi26.zero.extlib (public libraries outside the training file): their structures join the
+    known ones, and a K candidate the training file never measured takes its library columns from their spectra.
     writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
     join the set D of a list with lane 4, as on the bench (casmi26.zero.table --lane5)."""
     if which not in LISTS:
@@ -851,6 +854,9 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     if (mass or docs_w or np_w) and which not in GATED:
         raise ValueError(f"--mass, --docs and --np are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
                          "the gate's chances")
+    if extlib is not None and not zext.found(extlib):          # said before any lane runs, as the documentation is
+        raise FileNotFoundError(f"{extlib}: no ext_meta.json there (the dataset casmi26-zero-extlib of cluster/zero_extlib.sh)")
+    extra = Path(extlib) / "ext_known.parquet" if extlib is not None else None
     if docs_w and not Path(docs).is_file():                    # said before any lane runs: on Kaggle that is hours
         raise FileNotFoundError(f"{docs}: no table of the documentation there (the dataset casmi26-zero-docs of cluster/zero_docs.sh)")
     start = time.time()
@@ -928,14 +934,14 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         try:
             if "D" not in kag:
                 raise KeyError("rank.json has no set D: the bench ran without lane 4 (cluster/zero_lane4.sh, then cluster/zero_rank.sh)")
-            whole = lanes.known_table(pack, coconut if coconut.exists() else None, None, cfgp["ppm"], procs)
+            whole = lanes.known_table(pack, coconut if coconut.exists() else None, None, cfgp["ppm"], procs, extra=extra)
             emb = tower(whole["fp"])
             _log(f"lane 4: {len(whole['mass']):,} known structures can be parents", start)
         except Exception as err:  # noqa: BLE001
             whole = emb = None
             fallback("lane 4 (the table of the parents)", err, "the list without the derivatives")
     parts, n2, known = propose_known(pack, coconut if coconut.exists() else None, tower, z, e, qmass, todo, order, cfgp["top_known"],
-                                     cfgp["ppm"], procs, failed, whole, emb)
+                                     cfgp["ppm"], procs, failed, whole, emb, extra)
     _log(("known structures: " if whole is not None else "known structures in the queries' windows: ")
          + f"{len(known['mass']):,} ({int(pd.notna(known['mol']).sum()):,} of the training file)"
          + ("" if coconut.exists() else "; NO COCONUT in the pack"), start)
@@ -968,6 +974,29 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         t[LIB] = ev
     except Exception as err:  # noqa: BLE001
         fallback("the library's evidence", err, "no candidate has a reference spectrum")
+    if extlib is not None:                                    # the public libraries, for the candidates the training file never measured
+        try:
+            ext = zext.library(extlib)
+            ev2, copies2 = evidence(ext, store, asked_lib, t, ext.data.of_key, failed)
+            bare = t[LIB].isna().all(axis=1).to_numpy() & ev2.notna().any(axis=1).to_numpy()
+            t.loc[bare, LIB] = ev2.loc[bare, LIB].to_numpy()
+            k = (t["set"] == "K").to_numpy()
+            from_ext = np.array([key in ext.data.of_key for key in t["key14"]], bool) & k
+            meta = ext.data.meta
+            info["extlib"] = {"spectra": meta["spectra"], "molecules": meta["molecules"], "k_candidates": int(k.sum()),
+                              "k_in_bank": int(from_ext.sum()), "k_with_evidence": int(bare.sum()), "copies": int(copies2),
+                              "queries_with_one": int(pd.Series(bare).groupby(t["mol"].to_numpy()).any().sum())}
+            print(f"ZINFER external library: {meta['spectra']:,} spectra of {meta['molecules']:,} molecules ({', '.join(meta['libs'])}); "
+                  f"{int(from_ext.sum()):,} of {int(k.sum()):,} K candidates are in it, {int(bare.sum()):,} took its spectra "
+                  f"({info['extlib']['queries_with_one']:,} queries have one); {copies2:,} pairs left out as copies", flush=True)
+        except Exception as err:  # noqa: BLE001
+            info["extlib"] = {"error": f"{type(err).__name__}: {err}"}
+            if errors == "raise":
+                raise
+            traceback.print_exc()                             # (a kernel without these spectra still writes the list)
+            info["fallbacks"].append("the external library's evidence")
+            print(f"ZINFER FALLBACK: the external library's evidence failed ({type(err).__name__}: {err}): the training file's "
+                  "references only", flush=True)
     clock.mark("library")
 
     # ---- the columns of a set's candidates, each against the others of its set: for K and P now, for D when lane 4 has spoken
@@ -1793,9 +1822,10 @@ def cli(argv=None) -> None:
     ap.add_argument("--docs-weight", default="", help="the weight of the documentation inside the sets K and P: 0.3, or K:0.2,P:0.4")
     ap.add_argument("--np", dest="np_weight", default="", help="the weight of the NP-likeness inside the sets (casmi26.zero.nplike): 0.5, or P:1,K:0.5")
     ap.add_argument("--net-w", type=float, default=0.0, help="the weight of the step net of --after (0: casmi26.zero.after.NET_W)")
+    ap.add_argument("--extlib", default=None, help="the folder of casmi26.zero.extlib: public libraries outside the training file")
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
-        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w)
+        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib)
 
 
 if __name__ == "__main__":

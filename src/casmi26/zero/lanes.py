@@ -132,10 +132,11 @@ def _keys(key14, smiles) -> np.ndarray:
     return np.where(missing, np.asarray(smiles, dtype=object), key14) if missing.any() else key14
 
 
-def known_table(folds, coconut=None, masses=None, ppm: float = PPM, procs: int = 1) -> dict:
+def known_table(folds, coconut=None, masses=None, ppm: float = PPM, procs: int = 1, extra=None) -> dict:
     """The known structures sorted by mass: every structure of the training file as filed (its fingerprint from its
     parent, as the encoder was taught) and the COCONUT structures the file does not hold. With `masses`, only the
-    ones within ppm of any of them."""
+    ones within ppm of any of them. extra: a table of more structures (smiles, key14, mass: ext_known.parquet of
+    casmi26.zero.extlib), the ones neither the file nor COCONUT holds joining like COCONUT's."""
     from casmi26.databases import _inside, _intervals
 
     s = pd.read_parquet(Path(folds) / "molecules.parquet")
@@ -149,6 +150,13 @@ def known_table(folds, coconut=None, masses=None, ppm: float = PPM, procs: int =
         none = np.full(len(co), None, dtype=object)
         more = {"smiles": co["smiles"].to_numpy(dtype=object), "draw": co["smiles"].to_numpy(dtype=object),
                 "mass": co["mass"].to_numpy(np.float64), "key14": co["key14"].to_numpy(dtype=object), "mol": none, "metric_key": none}
+        t = {k: np.concatenate([v, more[k]]) for k, v in t.items()}
+    if extra is not None and Path(extra).exists():
+        ex = pd.read_parquet(extra, columns=["smiles", "key14", "mass"])
+        ex = ex[~ex["key14"].isin(set(t["key14"])) & ex["mass"].notna() & ex["smiles"].notna()]
+        none = np.full(len(ex), None, dtype=object)
+        more = {"smiles": ex["smiles"].to_numpy(dtype=object), "draw": ex["smiles"].to_numpy(dtype=object),
+                "mass": ex["mass"].to_numpy(np.float64), "key14": ex["key14"].to_numpy(dtype=object), "mol": none, "metric_key": none}
         t = {k: np.concatenate([v, more[k]]) for k, v in t.items()}
     if masses is not None:
         inside = _inside(t["mass"], _intervals(masses, ppm))

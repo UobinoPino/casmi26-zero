@@ -1032,3 +1032,74 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     assert soft["fallbacks"] == ["the mass evidence"] and soft["mass"] == {"error": "RuntimeError: the table is torn"}
     assert (tmp / "e_soft2" / "submission.csv").read_bytes() == (tmp / "e_plain" / "submission.csv").read_bytes()
 
+
+
+def test_the_public_libraries(kaggle):
+    """--extlib (casmi26.zero.extlib): the structures of the public libraries join the known ones, and a K candidate the
+    training file never measured takes its library columns from their spectra; what the training file measured keeps the
+    evidence the rankers were taught with, and the training file's own structures never enter the bank."""
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+
+    from casmi26.zero import extlib
+
+    tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
+    how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
+    with pytest.raises(FileNotFoundError, match="no ext_meta.json there"):
+        infer.run(test, pack, tmp / "x_bad" / "submission.csv", extlib=tmp / "nowhere", errors="raise", **how)
+    assert not (tmp / "x_bad").exists()
+    plain = infer.run(test, pack, tmp / "x_plain" / "submission.csv", errors="raise", **how)
+    assert "extlib" not in plain
+    c0 = pd.read_parquet(tmp / "x_plain" / "zinfer_candidates.parquet")
+    store = infer.Store(test)
+    # the bank: the first PubChem candidate of some queries, measured as their query (each peak moved, intensities changed)
+    rng = np.random.default_rng(3)
+    chosen, records = {}, []
+    for i, g in c0[c0["set"] == "P"].groupby("mol"):
+        if len(chosen) >= 12:
+            break
+        smi, key = g["smiles"].iloc[0], g["key14"].iloc[0]
+        r = store.query_rows(int(i), 8)
+        if not len(r) or key in chosen.values():
+            continue
+        r = int(r[0])
+        mz = np.asarray(store.mz[store.off[r]:store.off[r + 1]], np.float64) + rng.normal(0, 0.002, int(store.off[r + 1] - store.off[r]))
+        it = np.asarray(store.it[store.off[r]:store.off[r + 1]], np.float64) * rng.uniform(0.7, 1.3, len(mz))
+        neg = store.row_pol[r] < 0
+        mass = Descriptors.ExactMolWt(Chem.MolFromSmiles(smi))
+        records.append({"SMILES": smi, "PEPMASS": mass + (-1.007276 if neg else 1.007276), "ADDUCT": "[M-H]-" if neg else "[M+H]+",
+                        "IONMODE": "negative" if neg else "positive", "peaks": list(zip(mz, it))})
+        chosen[int(i)] = key
+    answer = kaggle["w"]["folds"] / "molecules.parquet"                    # a training structure: never in the bank
+    st = pd.read_parquet(answer, columns=["smiles", "mass"]).dropna().iloc[0]
+    records.append({"SMILES": st["smiles"], "PEPMASS": st["mass"] + 1.007276, "ADDUCT": "[M+H]+", "IONMODE": "positive",
+                    "peaks": [(50.0, 1.0), (60.0, 0.5)]})
+    raw = tmp / "x_raw"
+    raw.mkdir()
+    text = []
+    for rec in records:
+        text += ["BEGIN IONS"] + [f"{k}={v}" for k, v in rec.items() if k != "peaks"] + [f"{a:.5f} {b:.4f}" for a, b in rec["peaks"]] + ["END IONS"]
+    (raw / "z21105617__test_ms2.mgf").write_text("\n".join(text) + "\n")
+    bank = tmp / "x_bank"
+    made = extlib.build(raw, kaggle["w"]["folds"], bank)
+    assert made["molecules"] == len(chosen) and made["structures_in_training"] == 1
+
+    info = infer.run(test, pack, tmp / "x_ext" / "submission.csv", extlib=bank, errors="raise", **how)
+    assert info["fallbacks"] == [] and info["failed"] == []
+    x = info["extlib"]
+    assert x["molecules"] == len(chosen) and x["k_in_bank"] >= len(chosen) // 2 and 0 < x["k_with_evidence"] <= x["k_in_bank"]
+    c1 = pd.read_parquet(tmp / "x_ext" / "zinfer_candidates.parquet")
+    assert c1["molecule_id"].unique().tolist() == c0["molecule_id"].unique().tolist()
+    moved = 0
+    for i, key in chosen.items():
+        mine = c1[(c1["mol"] == i) & (c1["key14"] == key)]
+        assert len(mine) == 1                                               # in one set only
+        if mine["set"].iloc[0] == "K":                                      # the known structures hold it now, with its spectra
+            moved += 1
+            assert mine["lib_best"].iloc[0] > 0.5 and np.isfinite(mine["lib_mean"].iloc[0])
+    assert moved >= len(chosen) // 2
+    # a candidate the training file measured keeps the evidence it had
+    both = c0[(c0["set"] == "K") & c0["lib_best"].notna()].merge(c1[c1["set"] == "K"], on=["mol", "key14"], suffixes=("0", "1"))
+    assert len(both) > 0 and np.allclose(both["lib_best0"], both["lib_best1"]) and np.allclose(both["lib_mean0"], both["lib_mean1"])
+    said = json.loads((tmp / "x_ext" / "zinfer.json").read_text())
+    assert said["extlib"]["k_with_evidence"] == x["k_with_evidence"]

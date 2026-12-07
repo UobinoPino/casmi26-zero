@@ -8,6 +8,9 @@ Attached through the kernel's metadata, which scripts/ship_zero.sh writes:
                     spectra the library compares with, and the lists the cluster made of the visible test
   casmi26-zero-db   pubchem_smiles.parquet, the table the bench ranked (the lists main, derived, chain and chain4)
   casmi26-zero-docs docs.parquet of cluster/zero_docs.sh, only with DOCS: how documented PubChem's structures are
+  casmi26-zero-extlib  the bank of cluster/zero_extlib.sh, only with EXT: public spectral libraries outside the
+                    training file (casmi26.zero.extlib), whose structures join the known ones and whose spectra give the
+                    library columns of the K candidates the training file never measured
 LIST says which list is written: main (the gate over the known structures and PubChem), known (the known structures
 alone, by their ranker), library (only the candidates with a reference spectrum, by its similarity) or derived (main
 with the derivatives of known structures, lane 4, as a third set of the gate); chain and chain4 are main and derived
@@ -31,6 +34,8 @@ NP is evidence of the same kind (casmi26.zero.nplike): how much a candidate look
 NP-likeness, weighed inside the sets ("0.5": every set, or "P:1,K:0.5"). The scorer is tried at the kernel's first
 lines, in the fast commit too: a kernel whose RDKit has none stops there, where its log can be read.
 NET_W is the weight of the step net of AFTER (0: the module's own, casmi26.zero.after.NET_W).
+EXT reads the public libraries: the sets change, so the list is not compared with the cluster's (the cluster made its
+lists without them).
 FAST is the fast commit: outside Kaggle's scoring run the kernel checks what it attaches and writes as its submission
 the list the cluster rehearsed on the visible test with this pack (rehearsal_<list>.csv), in minutes; the scoring run
 makes the list itself. Its log cannot be read: nothing of that run is checked before the board's number.
@@ -74,6 +79,7 @@ MASS = 0.0                                                                  # th
 DOCS = ""                                                                   # the documentation's weight inside K and P: "0.3", "K:0.2,P:0.4" ("": not read)
 NP = ""                                                                     # the NP-likeness' weight inside the sets: "0.5", "P:1,K:0.5" ("": not read)
 NET_W = 0.0                                                                 # the weight of the step net of AFTER (0: casmi26.zero.after.NET_W)
+EXT = False                                                                 # the public libraries of casmi26-zero-extlib (False: not read)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
@@ -165,6 +171,15 @@ if DOCS:
     md = pq.ParquetFile(docs).metadata
     print(f"ZINFER documentation table: {md.num_rows:,} structures in {md.num_row_groups:,} row groups", flush=True)
 
+extlib = None
+if EXT:
+    found = sorted(p.parent for folder in under("casmi26-zero-extlib") for p in folder.rglob("ext_meta.json"))
+    if not found:
+        raise RuntimeError("no ext_meta.json under a dataset called casmi26-zero-extlib: attach the bank of cluster/zero_extlib.sh")
+    extlib = found[0]
+    em = json.loads((extlib / "ext_meta.json").read_text())
+    print(f"ZINFER external library table: {em['spectra']:,} spectra of {em['molecules']:,} molecules ({', '.join(em['libs'])})", flush=True)
+
 from casmi26.paths import data_dir  # noqa: E402
 from casmi26.zero import after as zafter  # noqa: E402
 from casmi26.zero import infer  # noqa: E402
@@ -196,7 +211,7 @@ def left() -> float:
 
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" + (f" | mass {MASS:g}" if MASS else "")
       + (f" | docs {DOCS}" if DOCS else "") + (f" | np {NP}" if NP else "") + (f" | after the gate: {AFTER}" if AFTER else "")
-      + (f" | net weight {NET_W:g}" if NET_W else ""), flush=True)
+      + (f" | net weight {NET_W:g}" if NET_W else "") + (" | external library" if EXT else ""), flush=True)
 info = None
 writings, broke5 = None, 0
 fast = False
@@ -233,14 +248,23 @@ if BASE is not None and not fast:
                      hours=max(left() - (GEN_HOURS if LANE5 and not INSIDE else 0.0), 0.001), device="cpu" if LANE5 else None,
                      **({"writings": writings} if writings is not None else {}), **({"after": AFTER} if AFTER else {}),
                      **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}),
-                     **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}))
+                     **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}),
+                     **({"extlib": extlib} if EXT else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"
         gate_s = OUT.with_name(infer.BEFORE)                   # with AFTER, MASS, DOCS or NP: the list without them is the one the cluster made
         ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS or NP) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
         theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
-        if theirs is None:
+        if EXT:
+            if theirs is not None and len(ours) == len(theirs) and set(ours.index) == set(theirs.index):
+                theirs = theirs.reindex(ours.index)
+                first = float((ours.str.split(";").str[0] == theirs.str.split(";").str[0]).mean())
+                print(f"ZINFER rehearsal with the external library: the same first structure as on the cluster (without it) for "
+                      f"{first:.1%} of the {len(ours):,} molecules, the same whole list for {float((ours == theirs).mean()):.1%}", flush=True)
+            else:
+                print("ZINFER rehearsal with the external library: nothing to compare", flush=True)
+        elif theirs is None:
             print(f"ZINFER rehearsal: the pack holds no list {BASE} of the cluster's", flush=True)
         elif len(ours) != len(theirs) or set(ours.index) != set(theirs.index):
             print("ZINFER rehearsal: not the file the cluster rehearsed on (Kaggle's scoring run): nothing to compare", flush=True)
