@@ -17,6 +17,8 @@ Checks   the same harness run on columns replaced by noise must score what a ran
          `chance`); the encoder's own order goes through the same gate, so a gain is the ranker's, not the gate's.
 Columns  the rankers read the table's base columns and every optional group the table holds (casmi26.zero.table.OPTIONAL:
          the fragments' evidence); each group is also left out once (`ranker without NAME`), so its worth is on the page.
+         The pieces' evidence is two groups, `frag` (what a candidate explains) and `feas` (the same read against the
+         query's other candidates): where the table holds both, one more line leaves out both (`ranker without the pieces`).
 Lane 4   when the table holds the set D (the derivatives of known structures, casmi26.zero.lane4), a third ranker
          trains on world D, where the answer is in no database, and the same gate takes the set with
              P(D) = DISCOUNT x (the share of world D x how often the derivatives hold the answer there, and E's alike).
@@ -446,6 +448,11 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, f"K_no_{name}")      # a set that does not read the group: as it is
         s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, f"P_no_{name}")
         measure(f"ranker without {name}", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
+    if {"frag", "feas"} <= set(optional):                 # the pieces' evidence is two groups: what the two are worth together
+        less_k, less_p = table.features("K", t.columns, without=("frag", "feas")), table.features("P", t.columns, without=("frag", "feas"))
+        s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, "K_no_pieces")
+        s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, "P_no_pieces")
+        measure("ranker without the pieces", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
     # PubChem's candidates have the encoder's columns only: its ranker is kept when it is the more likely of the two out of fold
     p_by = "ranker" if p.use.any() and (res["nll"]["P"] or np.inf) < (res["nll"]["encoder_P"] or np.inf) else "encoder"
     best_p = (p, s_p, t_p) if p_by == "ranker" else (p, enc["P"], t_enc["P"])

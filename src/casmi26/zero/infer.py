@@ -1100,7 +1100,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         gid, mol = t["gid"].to_numpy(), t["mol"].to_numpy()
         for j, name in enumerate(FRAG):
             t[name] = got[:, j].astype(np.float64 if name == "cand_mass" else np.float32)
-        for name, v in table.fragment_columns(gid, got[:, 0], got[:, len(FRAG) - 1], qmass[mol]).items():
+        for name, v in table.fragment_columns(gid, got[:, 0], got[:, len(FRAG) - 1], qmass[mol],
+                                              t["frag_one"].to_numpy(), t["frag_top"].to_numpy(), t["frag_cut"].to_numpy()).items():
             t[name] = v
         if read & set(table.JUDGE):
             t["x"] = (got[:, len(FRAG)] if values is not None else np.full(len(t), np.nan)).astype(np.float32)

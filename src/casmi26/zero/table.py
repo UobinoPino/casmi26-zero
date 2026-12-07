@@ -42,7 +42,9 @@ nothing else of the table is made again, so the rankers of OUT against the ones 
 Writes OUT/table.parquet (mol, world, set, lane, key14, smiles, y, role, fold, gid and the columns) and OUT/table.json.
 With --frag (the folder of casmi26.zero.frag) the table also holds mass_ppm, the structure's mass against the query's:
 it is not a ranker's column, because a library that files the computed precursor instead of the measured one makes it
-say more than it will on the test (the ZTABLE lines tell which libraries do).
+say more than it will on the test (the ZTABLE lines tell which libraries do). It also holds the group `feas`, what the
+pieces say read against the query's other candidates (FEAS): the ranker measures it as any other group, so the line
+`ranker without feas` says what it is worth.
 The log ends with the lines to read (ZTABLE).
 """
 
@@ -72,6 +74,12 @@ FEATURES = {"K": ENC + LIB + ABOUT, "P": ENC + ABOUT, "D": ENC + DER + ABOUT}
 # its place among the query's writings by it; NaN for a derivative the generator did not write
 GEN = ["g_score", "g_lr"]
 FRAG = ["frag_pars", "frag_one", "frag_cut", "frag_z"]    # casmi26.zero.frag; frag_z: frag_pars against the others of the set
+# The same evidence read against the query's other candidates, which is the form that pays (the audit of two-stage
+# retrieval on MassSpecGym measures the gain in the candidate-relative features, not the absolute ones): frag_top, the
+# share of the five strongest peaks explained, which casmi26.zero.frag computes and no ranker read; the explained
+# share's distance from the best of the set and the log of its place in it; and the spread of the other three
+# measurements over the set, as frag_z is the spread of frag_pars.
+FEAS = ["frag_top", "frag_one_z", "frag_top_z", "frag_cut_z", "frag_gap", "frag_lr"]
 JUDGE = ["x", "x_z"]                                      # casmi26.zero.judge's score; x_z: against the others of the set
 SIM = ["s", "s_z"]                                        # casmi26.zero.sim's cosine; s_z: against the others of the set
 # what the simulator says beyond its mean, in a table built with --sims: the best and the worst of the query's spectra,
@@ -82,13 +90,13 @@ ANA = ["a_best", "a_mean", "a_z"]                         # casmi26.zero.specnb:
 PSPEC = ["d_pspec"]                                       # ... and the spectra of a derivative's parent against the query's
 NB_TOP = 20                                               # the neighbours a candidate is compared with
 # columns a table has only when the bench ran their job
-OPTIONAL = {"frag": FRAG, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN, "ana": ANA, "pspec": PSPEC}
+OPTIONAL = {"frag": FRAG, "feas": FEAS, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN, "ana": ANA, "pspec": PSPEC}
 ONLY = {"gen": ("P", "D"), "pspec": ("D",)}               # an optional group that only some sets have: the others' rankers do not read it
 UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
       "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap", "g_score",
-      "a_best", "a_mean", "a_z", "d_pspec"}
+      "a_best", "a_mean", "a_z", "d_pspec", "frag_top", "frag_one_z", "frag_top_z", "frag_gap"}
 # log of the rank, cleavages a peak needs, rules from the parent, rank of the parent, place among the writings: the lower, the better
-DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr"}
+DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr", "frag_cut_z", "frag_lr"}
 LANE_OF = {"K": 2, "P": 3, "D": 4}
 LANE4 = ["steps", "votes", "p_rank", "p_score", "score", "path"]   # what casmi26.zero.lane4 says of a derivative
 LANE5 = ["g_score", "g_place"]                                     # what casmi26.zero.lane5 says of a writing
@@ -166,13 +174,26 @@ def relative(gid: np.ndarray, s_fp, s_emb, scales: dict | None, lib: dict | None
     return {k: v.astype(np.float32) for k, v in out.items()}
 
 
-def fragment_columns(gid: np.ndarray, frag_pars, cand_mass, q_mass) -> dict:
+def fragment_columns(gid: np.ndarray, frag_pars, cand_mass, q_mass, frag_one=None, frag_top=None, frag_cut=None) -> dict:
     """frag_z, the explained share against the others of the set (the rows of a set contiguous), and mass_ppm, the
-    structure's mass minus the query's in parts per million."""
+    structure's mass minus the query's in parts per million. Given the other three measurements of casmi26.zero.frag,
+    the group FEAS as well: each of them read against the query's other candidates."""
     starts, sizes = groups(gid)
     pars = np.asarray(frag_pars, np.float64)
     ppm = (np.asarray(cand_mass, np.float64) / np.asarray(q_mass, np.float64) - 1.0) * 1e6
-    return {"frag_z": (_spread(pars, starts, sizes) if len(pars) else pars).astype(np.float32), "mass_ppm": ppm.astype(np.float32)}
+    out = {"frag_z": _spread(pars, starts, sizes) if len(pars) else pars, "mass_ppm": ppm}
+    if frag_one is not None and frag_top is not None and frag_cut is not None:
+        one, top, cut = (np.asarray(v, np.float64) for v in (frag_one, frag_top, frag_cut))
+        if len(pars):
+            rank, _, first = _order(pars, gid, starts, sizes)
+            out["frag_gap"] = pars - first                        # 0 for the candidate that explains the most
+            out["frag_lr"] = np.log(rank)
+            out["frag_one_z"] = _spread(one, starts, sizes)
+            out["frag_top_z"] = _spread(top, starts, sizes)
+            out["frag_cut_z"] = _spread(cut, starts, sizes)
+        else:
+            out.update({name: pars for name in ("frag_gap", "frag_lr", "frag_one_z", "frag_top_z", "frag_cut_z")})
+    return {k: np.asarray(v, np.float32) for k, v in out.items()}
 
 
 def judge_columns(gid: np.ndarray, x) -> dict:
@@ -553,7 +574,8 @@ def build(folds, lanes, lib, cache, out=None, max_spec: int = 8, frag=None, lane
         fr = fr[["mol", "smiles", "frag_pars", "frag_one", "frag_top", "frag_cut", "cand_mass", *(["x"] if judged else []),
                  *(["s"] if simulated else []), *more]]
         t = t.merge(fr.drop_duplicates(["mol", "smiles"]), on=["mol", "smiles"], how="left")
-        for name, v in fragment_columns(t["gid"].to_numpy(), t["frag_pars"].to_numpy(), t["cand_mass"].to_numpy(), t["q_mass"].to_numpy()).items():
+        for name, v in fragment_columns(t["gid"].to_numpy(), t["frag_pars"].to_numpy(), t["cand_mass"].to_numpy(), t["q_mass"].to_numpy(),
+                                        t["frag_one"].to_numpy(), t["frag_top"].to_numpy(), t["frag_cut"].to_numpy()).items():
             t[name] = v
         if judged:
             t["x_z"] = judge_columns(t["gid"].to_numpy(), t["x"].to_numpy())["x_z"]
@@ -658,7 +680,9 @@ def describe_frag(t: pd.DataFrame) -> dict:
     """The fragments' columns in the sets that hold the answer: how often frag_pars alone puts the answer first, and
     the answer's mass against the query's next to the other candidates' (by role: a computed precursor shows as an
     answer at 0)."""
-    out = {"with_value": round(float(t["frag_pars"].notna().mean()), 4) if len(t) else 0.0, "sets": first_place(t, "frag_pars"), "mass_ppm": {}}
+    out = {"with_value": round(float(t["frag_pars"].notna().mean()), 4) if len(t) else 0.0, "sets": first_place(t, "frag_pars"),
+           "sets_top": first_place(t, "frag_top") if "frag_top" in t.columns else {},
+           "sets_gap": first_place(t, "frag_gap") if "frag_gap" in t.columns else {}, "mass_ppm": {}}
     held = t[t.groupby("gid")["y"].transform("any").to_numpy()]
     for r, g in held.groupby("role"):
         a, o = g.loc[g["y"], "mass_ppm"].dropna().abs(), g.loc[~g["y"], "mass_ppm"].dropna().abs()
@@ -701,6 +725,11 @@ def lines(info: dict) -> list[str]:
         f = info["frag"]
         out.append(f"ZTABLE fragments: {f['with_value']:.1%} of the rows have a value; the answer first by frag_pars alone (chance): "
                    + ", ".join(f"{name} {d['first']:.1%} ({d['chance']:.1%})" for name, d in f["sets"].items()))
+        if f.get("sets_top"):
+            out.append("ZTABLE the five strongest peaks explained (frag_top) and the distance from the best of the set (frag_gap), "
+                       "the answer first by one of them alone: "
+                       + ", ".join(f"{name} {d['first']:.1%} | {f['sets_gap'].get(name, {}).get('first', float('nan')):.1%}"
+                                   for name, d in f["sets_top"].items()))
         out.append("ZTABLE mass of the structure against the query's, ppm, median size, answer | others (share under 0.01): "
                    + ", ".join(f"{r} {d['answer_p50']:.2f} ({d['answer_under_0.01']:.2f}) | {d['others_p50']:.2f} ({d['others_under_0.01']:.2f})"
                                for r, d in f["mass_ppm"].items()))

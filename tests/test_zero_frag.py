@@ -255,11 +255,16 @@ def test_the_rankers_read_the_fragments_and_say_what_they_are_worth(phase):
 
     t, res = phase["table"], phase["rank"]
     assert set(table.FRAG) <= set(t.columns) and {"mass_ppm", "cand_mass", "frag_top"} <= set(t.columns)
-    assert table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG and table.features("P", t.columns) == table.FEATURES["P"] + table.FRAG
-    assert table.features("K", t.columns, without=("frag",)) == table.FEATURES["K"] == table.features("K", ["fp", "frag_pars"])
-    assert len(table.features("K", t.columns)) < 30                                   # the plan's ceiling for a ranker's columns
+    assert set(table.FEAS) <= set(t.columns)
+    assert table.features("K", t.columns) == table.FEATURES["K"] + table.FRAG + table.FEAS \
+        and table.features("P", t.columns) == table.FEATURES["P"] + table.FRAG + table.FEAS
+    assert table.features("K", t.columns, without=("frag", "feas")) == table.FEATURES["K"] == table.features("K", ["fp", "frag_pars"])
+    assert table.features("K", t.columns, without=("feas",)) == table.FEATURES["K"] + table.FRAG
+    assert len(table.features("K", t.columns)) < 36                                   # the plan's ceiling for a ranker's columns
     mono = dict(zip(table.features("P", t.columns), table.monotone(table.features("P", t.columns))))
     assert mono["frag_pars"] == mono["frag_one"] == mono["frag_z"] == 1 and mono["frag_cut"] == -1
+    assert mono["frag_top"] == mono["frag_one_z"] == mono["frag_top_z"] == mono["frag_gap"] == 1
+    assert mono["frag_cut_z"] == mono["frag_lr"] == -1
     assert "mass_ppm" not in table.features("K", t.columns)                           # in the table, not a ranker's column
     # one structure, one value, in every world; frag_z is the spread inside the set
     per = t.dropna(subset=["frag_pars"]).groupby(["mol", "smiles"])["frag_pars"].nunique()
@@ -268,15 +273,28 @@ def test_the_rankers_read_the_fragments_and_say_what_they_are_worth(phase):
     if g["frag_pars"].notna().sum() > 1 and g["frag_pars"].std(ddof=0) > 1e-6:
         want = (g["frag_pars"] - g["frag_pars"].mean()) / g["frag_pars"].std(ddof=0)
         assert np.allclose(g["frag_z"], want, atol=1e-4)
+    # the candidate-relative columns: the one that explains the most has frag_gap 0 and frag_lr 0, and the spreads of
+    # the other three measurements are the spreads of their own column, not of frag_pars
+    best = g["frag_pars"].max()
+    if g["frag_pars"].notna().sum() > 1:
+        lead = g["frag_pars"] == best
+        assert np.allclose(g.loc[lead, "frag_gap"], 0.0, atol=1e-6) and (g.loc[lead, "frag_lr"] == 0.0).all()
+        assert (g["frag_gap"].dropna() <= 1e-6).all() and (g["frag_lr"].dropna() >= 0.0).all()
+    for raw, rel in (("frag_one", "frag_one_z"), ("frag_top", "frag_top_z"), ("frag_cut", "frag_cut_z")):
+        if g[raw].notna().sum() > 1 and g[raw].std(ddof=0) > 1e-6:
+            want = (g[raw] - g[raw].mean()) / g[raw].std(ddof=0)
+            assert np.allclose(g[rel], want, atol=1e-4), rel
     assert (t["mass_ppm"].abs().dropna() < lanes.PPM + 1).all()
     info = t.attrs["info"]["frag"]
     assert info["with_value"] > 0.95 and all(d["first"] > d["chance"] for d in info["sets"].values())
+    assert all(d["first"] > d["chance"] for d in info["sets_gap"].values())           # the relative form is at least as telling
     assert any(line.startswith("ZTABLE fragments") for line in table.lines(t.attrs["info"]))
+    assert any("frag_gap" in line for line in table.lines(t.attrs["info"]))
     # the rankers: the columns are read, and the page says what they are worth
-    assert res["features"]["K"] == table.features("K", t.columns) and res["optional"] == ["frag"]
-    assert {"ranker K and P", "ranker without frag"} <= set(res["variants"])
-    assert sum(res["gain"]["P"].get(c, 0.0) for c in table.FRAG) > 0.1                # spectra made of pieces: the pieces decide
-    full, bare = res["variants"]["ranker K and P"], res["variants"]["ranker without frag"]
+    assert res["features"]["K"] == table.features("K", t.columns) and res["optional"] == ["frag", "feas"]
+    assert {"ranker K and P", "ranker without frag", "ranker without feas"} <= set(res["variants"])
+    assert sum(res["gain"]["P"].get(c, 0.0) for c in (*table.FRAG, *table.FEAS)) > 0.1   # spectra made of pieces: the pieces decide
+    full, bare = res["variants"]["ranker K and P"], res["variants"]["ranker without the pieces"]
     assert full["worlds"]["C"]["silver"]["mrr"] > bare["worlds"]["C"]["silver"]["mrr"] + 0.03
 
 
