@@ -207,12 +207,13 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
     monkeypatch.setenv("ZERO_INPUT", str(inp))
     monkeypatch.setenv("CASMI_DATA_DIR", str(data))
     source = (Path(__file__).parents[1] / "kaggle" / "zero" / "zero.py").read_text()
-    for line in ('\nLIST = "main"\n', '\nAT = 3 ', '\nTAKE = 3 ', '\nSURE = 0.0 ', '\nSURE_AT = 1 ', '\nSURE_TAKE = 1\n', '\nWIDTH = 256 ', '\nRERANK = -1.0 '):
+    for line in ('\nLIST = "main"\n', '\nAT = 3 ', '\nTAKE = 3 ', '\nSURE = 0.0 ', '\nSURE_AT = 1 ', '\nSURE_TAKE = 1\n', '\nWIDTH = 256 ', '\nRERANK = -1.0 ', '\nHOLD = False '):
         assert source.count(line) == 1                              # what scripts/ship_zero.sh sets
 
-    def kernel(which, out):
+    def kernel(which, out, hold=False):
         script = tmp_path / f"zero_{which}.py"
-        script.write_text(source.replace('LIST = "main"\n', f'LIST = "{which}"\n').replace("AT = 3 ", "AT = 2 ").replace("TAKE = 3 ", "TAKE = 1 "))
+        script.write_text(source.replace('LIST = "main"\n', f'LIST = "{which}"\n').replace("AT = 3 ", "AT = 2 ").replace("TAKE = 3 ", "TAKE = 1 ")
+                          .replace("\nHOLD = False ", f"\nHOLD = {hold} "))
         monkeypatch.setenv("ZERO_OUT", str(tmp_path / out))
         capsys.readouterr()
         runpy.run_path(str(script), run_name="__main__")
@@ -222,8 +223,10 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
         kernel("gen", "none")
     monkeypatch.setenv("KAGGLE_IS_COMPETITION_RERUN", "1")          # the scoring run goes on, on what it has
     wrote = "CC(C)(C)c1ccc(O)cc1"
+    held = []
 
     def fake(model, vocab, kind, cond, mass, line, dev, width=256, *a, **kw):
+        held.append(bool(kw.get("hold")))
         return pd.DataFrame({"smiles": [wrote], "score": [-0.1]}), {"writings": width, "valid": 1.0, "right_mass": 1.0, "structures": 1}
 
     monkeypatch.setattr(gen, "generate", fake)
@@ -234,6 +237,10 @@ def test_the_kernel_writes_a_list_with_lane_5_and_the_writings_alone(bench_pack,
                  "ZINFER SUBMISSION written: alone/submission.csv", f"ZINFER DONE list gen: {len(names)} molecules, 0 broke a step"):
         assert want in text, want
     assert "ZINFER rehearsal" not in text and "PubChem table" not in text
+    assert held and not any(held) and "held to the query's mass" not in text
+    held.clear()
+    text, _ = kernel("gen", "held", hold=True)                     # --hold of scripts/ship_zero.sh: the beam held to the mass
+    assert held and all(held) and f"| beam {lane5.CPU_WIDTH} on cpu, held to the query's mass" in text
 
     plain = infer.run(k["test"], k["pack"], tmp_path / "plain" / "submission.csv", which="known", procs=2, errors="raise", device="cpu")
     known = pd.read_csv(tmp_path / "plain" / "submission.csv", dtype=str).set_index("molecule_id")["smiles"]

@@ -713,8 +713,9 @@ def _autocast(dev):
     return torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda")
 
 
-def beam_search(model, cond: dict, width: int = 256, max_len: int = MAX_LEN) -> list[tuple[list, float]]:
-    """G's most probable writings for one condition (tensors of batch 1): [(symbols, log-probability)], best first."""
+def beam_search(model, cond: dict, width: int = 256, max_len: int = MAX_LEN, guard=None) -> list[tuple[list, float]]:
+    """G's most probable writings for one condition (tensors of batch 1): [(symbols, log-probability)], best first.
+    guard: a casmi26.zero.massbeam.Guard, the beam held to the query's mass (None: free)."""
     import torch
 
     dev = cond["bits"].device
@@ -725,12 +726,15 @@ def beam_search(model, cond: dict, width: int = 256, max_len: int = MAX_LEN) -> 
         scores = torch.zeros(1, device=dev)
         done: list = []
         floor = -math.inf
+        states = guard.start() if guard is not None else None
         for step in range(max_len + 1):
             n = seqs.shape[0]
             logits = model(seqs[:, -1:], mem.expand(n, -1, -1), mask.expand(n, -1, -1, -1), cache=cache, offset=step)[:, -1]
             logp = torch.log_softmax(logits.float(), -1)
             logp[:, PAD] = -math.inf
             logp[:, BOS] = -math.inf
+            if guard is not None:
+                logp[guard.mask(states)] = -math.inf                # what would leave the grammar or the query's mass
             if step == max_len:
                 logp[:, :] = -math.inf                              # out of room: nothing more may be written
             cand = (scores[:, None] + logp).flatten()
@@ -751,6 +755,8 @@ def beam_search(model, cond: dict, width: int = 256, max_len: int = MAX_LEN) -> 
             if float(scores.max()) < floor:                         # no writing still open can enter the list
                 break
             seqs = torch.cat([seqs[src], tok[:, None]], 1)
+            if guard is not None:
+                states = guard.advance(states, src.tolist(), tok.tolist())
             for layer in cache:
                 for part in layer.values():
                     part["k"], part["v"] = part["k"].index_select(0, src), part["v"].index_select(0, src)
@@ -817,13 +823,18 @@ def finish(writings: list, mass: float, ppm: float = PPM, keep: int = KEEP) -> t
 
 
 def generate(model, vocab: Vocab, kind: str, cond: tuple, mass: float, line, dev, width: int = 256, samples: int = 100,
-             steps: int = 64, guidance: float = 1.5, generator=None) -> tuple[pd.DataFrame, dict]:
-    """The structures one generator writes for one query."""
+             steps: int = 64, guidance: float = 1.5, generator=None, hold: bool = False) -> tuple[pd.DataFrame, dict]:
+    """The structures one generator writes for one query. hold: G's beam held to the query's mass (casmi26.zero.massbeam)."""
     import torch
 
     c = {k: torch.from_numpy(v).to(dev) for k, v in pack_conditions([cond], [mass]).items()}
     if kind == "g":
-        writings = [(vocab.decode(ids), lp) for ids, lp in beam_search(model, c, width)]
+        guard = None
+        if hold:
+            from casmi26.zero import massbeam
+
+            guard = massbeam.Guard(vocab.tokens, mass, PPM, EOS, dev)
+        writings = [(vocab.decode(ids), lp) for ids, lp in beam_search(model, c, width, guard=guard)]
     else:
         writings = [(vocab.decode(ids), None) for ids in flow_sample(model, c, canvas_length(mass, line), samples, steps, guidance,
                                                                     generator=generator)]
@@ -888,7 +899,7 @@ def _summary(places: np.ndarray) -> dict:
 
 def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n_role: int = 300, n_true: int = 150,
                 width: int = 256, samples: int = 100, steps: int = 64, guidance: float = 1.5, procs: int = 8, seed: int = 0,
-                dev=None, name: str = "", n_gold: int = 0, fold: int | None = None) -> dict:
+                dev=None, name: str = "", n_gold: int = 0, fold: int | None = None, hold: bool = False) -> dict:
     import torch
 
     from casmi26.zero import bench
@@ -925,7 +936,7 @@ def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n
         if i in true_set and bool(panel.frame["readable"].iloc[i]):
             runs.append(("true", condition_from_bits(np.flatnonzero(zfp.unpack(panel.fp[i]))), float(panel.frame["mass"].iloc[i])))
         for which, cond, mass in runs:
-            df, st = generate(model, vocab, cfg.kind, cond, mass, line, dev, width, samples, steps, guidance, gen)
+            df, st = generate(model, vocab, cfg.kind, cond, mass, line, dev, width, samples, steps, guidance, gen, hold=hold)
             tasks.append((df["smiles"].tolist(), panel.answers[i], fast[i]))
             stats.append({"i": i, "bits": which, **st})
             if which == "encoder":
@@ -942,7 +953,8 @@ def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n
     st = pd.DataFrame(stats)
     st["place"] = places
     st["role"] = panel.frame["role"].to_numpy()[st["i"].to_numpy()] if len(st) else []
-    res = {"name": name, "kind": cfg.kind, "molecules": len(chosen), "minutes": round((time.time() - start) / 60, 1), "groups": {}}
+    res = {"name": name, "kind": cfg.kind, "molecules": len(chosen), "minutes": round((time.time() - start) / 60, 1), "groups": {},
+           "width": int(width), "hold": bool(hold and cfg.kind == "g")}
     for which in ("encoder", "true"):
         g = st[st["bits"] == which] if len(st) else st
         for role in ("gold", "silver", "bronze", "all"):
@@ -957,7 +969,8 @@ def margin_test(model, vocab: Vocab, cfg: Config, line, pred, folds, out=None, n
 
 
 def margin_report(res: dict) -> list[str]:
-    label = f"{res['name'] or res['kind']} ({'one symbol at a time' if res['kind'] == 'g' else 'flow matching'})"
+    label = f"{res['name'] or res['kind']} ({'one symbol at a time' if res['kind'] == 'g' else 'flow matching'}"
+    label += ", the beam held to the query's mass)" if res.get("hold") else ")"
     lines = []
     for key, g in res["groups"].items():
         which, role = key.split("/")
@@ -1777,6 +1790,7 @@ def cli(argv=None) -> None:
     m.add_argument("--folds", required=True)
     m.add_argument("--out", default=None)
     m.add_argument("--device", default=None)
+    m.add_argument("--hold", action="store_true", help="G's beam held to the query's mass (casmi26.zero.massbeam)")
     pr = sub.add_parser("probe")
     pr.add_argument("--ckpt", required=True)
     pr.add_argument("--pred", required=True)
@@ -1851,7 +1865,7 @@ def cli(argv=None) -> None:
         for line in probe_report(probe(model, vocab, cfg, state, a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), **keep)):
             print(line, flush=True)
         return
-    res = margin_test(model, vocab, cfg, state["canvas"], a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), **test)
+    res = margin_test(model, vocab, cfg, state["canvas"], a.pred, a.folds, out=a.out, dev=dev, name=state.get("name", ""), hold=a.hold, **test)
     for line in margin_report(res):
         print(line, flush=True)
 

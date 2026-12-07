@@ -146,7 +146,7 @@ def test_a_generator_learns_its_structures(data, tmp_path, kind):
     t = gen.Table(root / "data")
     from rdkit import Chem
 
-    hits = 0
+    hits = held = 0
     g = torch.Generator().manual_seed(0)
     picks = [i for i in range(len(t)) if not t.held[i]][:8]
     for i in picks:
@@ -155,7 +155,13 @@ def test_a_generator_learns_its_structures(data, tmp_path, kind):
                               width=8, samples=16, steps=24, generator=g)
         hits += bool(len(df)) and df["smiles"].iloc[0] == t.smiles(i)
         assert st["writings"] > 0
+        if kind == "g":                                                     # held to the mass: what it writes has it
+            dh, sh = gen.generate(model, vocab, kind, gen.condition_from_bits(on), float(t.mass[i]), state["canvas"], torch.device("cpu"),
+                                  width=8, hold=True)
+            held += bool(len(dh)) and dh["smiles"].iloc[0] == t.smiles(i)
+            assert sh["right_mass"] == sh["valid"] and sh["right_mass"] >= st["right_mass"], (sh, st)
     assert hits >= (6 if kind == "g" else 4), hits
+    assert kind != "g" or held >= hits, (held, hits)
 
 
 def test_a_cut_training_goes_on(data, tmp_path):
@@ -318,3 +324,37 @@ def test_a_second_phase_on_the_encoder_s_own_conditions(data, tmp_path):
         gen.train(root / "data", tmp_path / "no", "g", steps=2, real=files, **kw)
     with pytest.raises(SystemExit, match="cannot start"):
         gen.train(root / "data", tmp_path / "no", "f", steps=2, init=tmp_path / "one" / "gen.pt", **kw)
+
+
+def test_the_held_beam_reads_a_smiles_as_rdkit_does():
+    """casmi26.zero.massbeam gives a whole SMILES RDKit's mass: its hydrogens, aromatic or in brackets, rings, charges."""
+    from casmi26.zero import massbeam as mb
+
+    smiles = TRAIN + HIDDEN + ["C[N+](C)(C)CC(=O)[O-]", "O=S(=O)(O)c1ccccc1", "CCOP(=O)(O)O", "FC(F)(F)c1ccccc1", "Clc1ccc(Br)cc1I",
+                               "C1CC2CCC1C2", "O=[N+]([O-])c1ccccc1", "c1ccsc1", "c1ccoc1", "CS(C)=O", "CP(C)C", "O=c1cc[nH]cc1",
+                               "C%10CC%10", "CC#N", "C=CC=O"]
+    for s in smiles:
+        c = gen.clean(s, 0.0, 1e9)
+        assert c is not None, s
+        assert abs(mb.formula_mass(c[1], gen.tokenize) - c[2]) < 1e-6, s
+    for s in ("C(", "CC1", "C=", "C)", "1CC"):                              # open, or not a structure at all
+        assert mb.formula_mass(s, gen.tokenize) is None, s
+    for tok, kind in (("[13CH3]", mb.NEVER), ("[Si]", mb.NEVER), ("[nH]", mb.ATOM), (".", mb.NEVER), ("%12", mb.RING), ("Br", mb.ATOM)):
+        assert mb.read_token(tok)[0] == kind, tok
+
+
+def test_a_held_beam_ends_only_at_the_query_s_mass(data):
+    """Even a model that was never trained ends, held, only structures of the query's mass; free, it does not. (A trained
+    one finds its structures held as well as free: test_a_generator_learns_its_structures.)"""
+    t = gen.Table(data[0] / "data")
+    cfg = _tiny("g", len(t.vocab))
+    model = gen.build_model(cfg).eval()
+    cond = gen.condition_from_bits(np.array([3, 40, 900]))
+    ethanol = gen.clean("CCO", 0.0, 1e9)[2]
+    for mass in [ethanol] + np.sort(t.mass)[:3].tolist():
+        df, st = gen.generate(model, t.vocab, "g", cond, float(mass), None, torch.device("cpu"), width=16, hold=True)
+        assert st["right_mass"] == st["valid"], st                             # what it ends has the mass (or nothing)
+        for smi in df["smiles"]:
+            assert abs(gen.clean(smi, 0.0, 1e9)[2] - mass) <= gen.PPM * 1e-6 * mass
+    _, free = gen.generate(model, t.vocab, "g", cond, ethanol, None, torch.device("cpu"), width=16)
+    assert free["right_mass"] < 0.5

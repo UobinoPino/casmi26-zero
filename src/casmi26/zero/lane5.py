@@ -31,7 +31,8 @@ writing, and the log says TIME SHORT.
 
     python -m casmi26.zero.lane5 --test test.parquet --pack PACK --gen gen.pt --out submission.csv
                                  [--base submission_of_a_list.csv --at 3 --take 3 [--sure 0.9 --sure-at 1 --sure-take 1]]
-                                 [--rerank L] [--width W]
+                                 [--rerank L] [--width W] [--hold]
+With --hold the beam is held to the query's mass as it writes (casmi26.zero.massbeam): every writing it ends has it.
 """
 from __future__ import annotations
 
@@ -79,9 +80,10 @@ def order_key(enc: np.ndarray, score: np.ndarray, lam: float) -> np.ndarray:
 
 
 def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: int = 0, device: str | None = None,
-          enveda: bool = True, rerank: float | None = None) -> dict:
+          enveda: bool = True, rerank: float | None = None, hold: bool = False) -> dict:
     """G's writings for the molecules of a query file, in the parquet file `out`. Returns what was done; a molecule
-    that breaks is counted (failed) and has no writing. rerank: None keeps the generator's order."""
+    that breaks is counted (failed) and has no writing. rerank: None keeps the generator's order. hold: the beam held
+    to the query's mass (casmi26.zero.massbeam)."""
     import torch
 
     from casmi26.zero import fp as zfp
@@ -116,7 +118,7 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
     tuned = state.get("tuned") or {}
     _log(f"{len(todo):,} of {n:,} molecules have a query the encoder read; generator {state.get('name') or cfg.kind} "
          f"(step {int(state.get('step', 0)):,}" + (f", tuned {tuned.get('steps'):,} steps on the encoder's own bits" if tuned else "")
-         + f") on {dev}, beam {width}", start)
+         + f") on {dev}, beam {width}" + (", held to the query's mass" if hold else ""), start)
     limit_s = hours * 3600.0 if hours and hours > 0 else None
     rows, stats, left = [], [], 0
     took, moved = [], 0
@@ -129,7 +131,7 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
         df = st = None
         for w in (width, max(width // 4, 4)):
             try:
-                df, st = gen.generate(model, vocab, cfg.kind, cond, float(qmass[i]), state.get("canvas"), dev, w)
+                df, st = gen.generate(model, vocab, cfg.kind, cond, float(qmass[i]), state.get("canvas"), dev, w, hold=hold)
                 break
             except Exception as err:  # noqa: BLE001
                 text = f"{type(err).__name__}: {err}"
@@ -164,7 +166,7 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
             "right_mass": float(st["right_mass"].mean()) if len(st) else 0.0, "bits": float(st["bits"].median()) if len(st) else 0.0,
             "width": int(width), "device": str(dev), "seconds": round(time.time() - start, 1),
             "each": round(float(np.mean(took)), 2) if took else 0.0, "left": int(left), "fallback": fallback,
-            "rerank": rerank, "new_firsts": int(moved),
+            "rerank": rerank, "new_firsts": int(moved), "hold": bool(hold),
             "generator": {"name": state.get("name"), "step": int(state.get("step", 0)), "tuned": tuned or None},
             "failed": [{"molecule": str(names[i]), "step": step, "error": text} for i, step, text in failed], "names": [str(x) for x in names]}
     return info
@@ -265,7 +267,8 @@ def lines(info: dict) -> list[str]:
            f"readable) | generator {g.get('name') or '?'} step {g['step']:,}"
            + (f", tuned on {'the whole panel' if (g['tuned'].get('holdout', 0) or 0) < 0 else 'a part of the panel'}" if g.get("tuned") else
               ", NOT tuned on the encoder's own bits")
-           + f" | beam {info['width']} on {info['device']}, {info['each']:.1f} s a molecule, {info['seconds'] / 60:.0f} minutes"]
+           + f" | beam {info['width']} on {info['device']}" + (", held to the query's mass" if info.get("hold") else "")
+           + f", {info['each']:.1f} s a molecule, {info['seconds'] / 60:.0f} minutes"]
     if info.get("rerank") is not None:
         out.append(f"ZINFER lane 5 order: the encoder's match + {info['rerank']:g} x the generator's log-probability; "
                    f"{info['new_firsts']:,} of {info['written']:,} molecules have another first structure than the generator's")
@@ -293,12 +296,12 @@ def lines(info: dict) -> list[str]:
 
 def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: float = 0.0, width: int = WIDTH, procs: int = 4,
         limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1,
-        rerank: float | None = None, only: bool = False) -> dict:
+        rerank: float | None = None, only: bool = False, hold: bool = False) -> dict:
     """The writings of a query file and the submission made of them: alone, or inside the list `base`. `out` is the
     submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json). only: the
     writings and no submission (casmi26.zero.infer takes them into its set D: run(..., writings=...))."""
     out = Path(out)
-    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank)
+    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank, hold)
     names = info.pop("names")
     writings = pd.read_parquet(out.with_name(FILE))
     if only:
@@ -592,9 +595,10 @@ def cli(argv=None) -> None:
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--device", default=None)
     p.add_argument("--only", action="store_true", help="the writings (zgen_writings.parquet next to --out) and no submission")
+    p.add_argument("--hold", action="store_true", help="the beam held to the query's mass (casmi26.zero.massbeam)")
     a = p.parse_args(argv)
     run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device, sure=a.sure, sure_at=a.sure_at,
-        sure_take=a.sure_take, rerank=a.rerank, only=a.only)
+        sure_take=a.sure_take, rerank=a.rerank, only=a.only, hold=a.hold)
 
 
 if __name__ == "__main__":
