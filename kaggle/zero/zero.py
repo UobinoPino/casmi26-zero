@@ -81,6 +81,7 @@ NP = ""                                                                     # th
 NET_W = 0.0                                                                 # the weight of the step net of AFTER (0: casmi26.zero.after.NET_W)
 EXT = False                                                                 # the public libraries of casmi26-zero-extlib (False: not read)
 HOLD = False                                                                # lane 5's beam held to the query's mass (casmi26.zero.massbeam)
+CONDS = 1                                                                   # conditions lane 5 writes a molecule from (1: the whole ensemble's bits alone)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
 GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
@@ -236,7 +237,7 @@ if INSIDE and not fast:                                                    # the
     from casmi26.zero import lane5  # noqa: E402
 
     try:
-        g = lane5.run(test, pack, weights, OUT, hours=min(GEN_HOURS, left()), procs=cores, device=DEV, width=WIDTH, only=True, hold=HOLD)
+        g = lane5.run(test, pack, weights, OUT, hours=min(GEN_HOURS, left()), procs=cores, device=DEV, width=WIDTH, only=True, hold=HOLD, conds=CONDS)
         writings, broke5 = OUT.with_name(lane5.FILE), len(g["failed"])
         print(f"ZINFER lane 5 molecules that broke: {broke5}", flush=True)
     except Exception as err:  # noqa: BLE001
@@ -284,7 +285,7 @@ if LANE5 and not INSIDE and not fast:
 
     if BASE is None:                                          # the writings alone: nothing stands behind them
         g = lane5.run(test, pack, weights, OUT, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV, width=WIDTH,
-                      rerank=RERANK if RERANK >= 0 else None, hold=HOLD)
+                      rerank=RERANK if RERANK >= 0 else None, hold=HOLD, conds=CONDS)
         print(f"ZINFER molecules that broke a step: {len(g['failed'])} | steps that fell back: {int(bool(g.get('fallback')))}", flush=True)
         print(f"ZINFER SUBMISSION written: {OUT.parent.name}/{OUT.name} ({g['molecules']:,} molecules, list {LIST})", flush=True)
         info, broke = g, len(g["failed"])
@@ -292,7 +293,7 @@ if LANE5 and not INSIDE and not fast:
         try:
             g = lane5.run(test, pack, weights, OUT, base=OUT, at=AT, take=TAKE, hours=max(left() - 0.2, 0.001), procs=cores, device=DEV,
                           sure=SURE, sure_at=SURE_AT, sure_take=SURE_TAKE, width=WIDTH,
-                          rerank=RERANK if RERANK >= 0 else None, hold=HOLD)
+                          rerank=RERANK if RERANK >= 0 else None, hold=HOLD, conds=CONDS)
             broke += len(g["failed"])
             print(f"ZINFER lane 5 molecules that broke: {len(g['failed'])}", flush=True)
         except Exception as err:  # noqa: BLE001

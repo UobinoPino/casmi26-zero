@@ -31,8 +31,11 @@ writing, and the log says TIME SHORT.
 
     python -m casmi26.zero.lane5 --test test.parquet --pack PACK --gen gen.pt --out submission.csv
                                  [--base submission_of_a_list.csv --at 3 --take 3 [--sure 0.9 --sure-at 1 --sure-take 1]]
-                                 [--rerank L] [--width W] [--hold]
+                                 [--rerank L] [--width W] [--hold] [--conds N]
 With --hold the beam is held to the query's mass as it writes (casmi26.zero.massbeam): every writing it ends has it.
+With --conds N a molecule is written N times, from N different readings of its query (condition_sets): the whole
+ensemble's bits, and the bits of N - 1 groups of its encoders, which disagree where the encoders do. The structures of
+all N are kept as one list, each with the best score it was given, and the whole ensemble orders them (--rerank).
 """
 from __future__ import annotations
 
@@ -53,6 +56,41 @@ LAMS = (0.0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0, float("inf"))   # th
 
 def _log(message: str, start: float) -> None:
     print(f"[lane5 {time.time() - start:7.0f}s] {message}", flush=True)
+
+
+def condition_sets(z: np.ndarray, parts: list | None, ab, conds: int) -> list:
+    """The bits a molecule is written from, one array per condition: the whole ensemble's first (the ones every run
+    uses), then those of `conds - 1` groups of its members, the members split into that many groups in order. The
+    groups are nearly as good as the whole and are wrong on other bits, so what they write differs where the encoders
+    disagree; the whole ensemble still orders every structure (`rerank`)."""
+    if conds <= 1:
+        return [z]
+    from casmi26.zero import ensemble
+
+    k = conds - 1
+    if not parts or len(parts) < 2:
+        raise ValueError(f"{conds} conditions need a pack of several encoders, and this one holds {len(parts or [1])}")
+    if len(parts) < k:
+        raise ValueError(f"{conds} conditions ask for {k} groups of members and the pack holds {len(parts)} encoders")
+    a, b = ab
+    out = [z]
+    for group in np.array_split(np.arange(len(parts)), k):
+        w = ensemble.mix([a[j] for j in group], [b[j] for j in group])["wz"]
+        zz = np.zeros_like(z)
+        for weight, j in zip(w, group.tolist()):
+            zz += float(weight) * parts[j]
+        out.append(zz.astype(np.float16).astype(np.float32))                   # as every prediction the rankers read
+    return out
+
+
+def union(frames: list) -> pd.DataFrame:
+    """The structures of several conditions as one table, the most probable first: a structure's score is the best of
+    the conditions that wrote it (casmi26.zero.gen.finish already added up the writings of one condition)."""
+    if len(frames) == 1:
+        return frames[0]
+    rows = pd.concat(frames, ignore_index=True)
+    best = rows.groupby("smiles", sort=False)["score"].max().reset_index()
+    return best.sort_values(["score", "smiles"], ascending=[False, True], kind="stable").reset_index(drop=True)
 
 
 def encoder_match(tower, z, e, smiles: list, procs: int = 1) -> np.ndarray:
@@ -80,10 +118,11 @@ def order_key(enc: np.ndarray, score: np.ndarray, lam: float) -> np.ndarray:
 
 
 def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: int = 0, device: str | None = None,
-          enveda: bool = True, rerank: float | None = None, hold: bool = False) -> dict:
+          enveda: bool = True, rerank: float | None = None, hold: bool = False, conds: int = 1) -> dict:
     """G's writings for the molecules of a query file, in the parquet file `out`. Returns what was done; a molecule
     that breaks is counted (failed) and has no writing. rerank: None keeps the generator's order. hold: the beam held
-    to the query's mass (casmi26.zero.massbeam)."""
+    to the query's mass (casmi26.zero.massbeam). conds: how many conditions a molecule is written from
+    (condition_sets; 1 is the whole ensemble alone)."""
     import torch
 
     from casmi26.zero import fp as zfp
@@ -106,9 +145,11 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
         raise ValueError(f"the encoder says {first.nbits} bits, the generator reads {zfp.NBITS}")
     queries = [store.query_rows(i, first.max_spec) for i in range(n)]
     failed: list = []
-    z, e, qmass, todo = infer.encode_queries(store, queries, members, dev, ab, failed)
+    parts: list | None = [] if conds > 1 else None
+    z, e, qmass, todo = infer.encode_queries(store, queries, members, dev, ab, failed, parts)
     todo = todo[np.isfinite(qmass[todo]) & (qmass[todo] > 0)]
     del members
+    zlist = condition_sets(z, parts, ab, conds)
     tower = lanes.Tower(Path(pack) / "enc_all.pt", str(dev)) if rerank is not None else None
     model, vocab, cfg, state = gen.load(ckpt, dev)
     fallback = None
@@ -118,32 +159,45 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
     tuned = state.get("tuned") or {}
     _log(f"{len(todo):,} of {n:,} molecules have a query the encoder read; generator {state.get('name') or cfg.kind} "
          f"(step {int(state.get('step', 0)):,}" + (f", tuned {tuned.get('steps'):,} steps on the encoder's own bits" if tuned else "")
-         + f") on {dev}, beam {width}" + (", held to the query's mass" if hold else ""), start)
+         + f") on {dev}, beam {width}" + (", held to the query's mass" if hold else "")
+         + (f", {len(zlist)} conditions" if len(zlist) > 1 else ""), start)
     limit_s = hours * 3600.0 if hours and hours > 0 else None
     rows, stats, left = [], [], 0
     took, moved = [], 0
+    def written(cond, mass: float, i: int):
+        """What G writes for one condition; a long molecule that fills the GPU is written once more, narrower."""
+        for w in (width, max(width // 4, 4)):
+            try:
+                return gen.generate(model, vocab, cfg.kind, cond, mass, state.get("canvas"), dev, w, hold=hold)
+            except Exception as err:  # noqa: BLE001
+                text = f"{type(err).__name__}: {err}"
+                if "out of memory" in text.lower() and w == width and dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                    continue
+                failed.append((i, "lane 5", text))
+                break
+        return None, None
+
     for count, i in enumerate(todo.tolist()):
         if limit_s is not None and time.time() - start > limit_s:
             left = len(todo) - count
             break
         t0 = time.time()
-        cond = gen.condition_from_logits(z[i])
-        df = st = None
-        for w in (width, max(width // 4, 4)):
-            try:
-                df, st = gen.generate(model, vocab, cfg.kind, cond, float(qmass[i]), state.get("canvas"), dev, w, hold=hold)
-                break
-            except Exception as err:  # noqa: BLE001
-                text = f"{type(err).__name__}: {err}"
-                if "out of memory" in text.lower() and w == width and dev.type == "cuda":
-                    torch.cuda.empty_cache()                       # a long molecule at the full width: once more, narrower
-                    continue
-                failed.append((i, "lane 5", text))
-                break
+        here = [gen.condition_from_logits(zc[i]) for zc in zlist]
+        frames, sts = [], []
+        for cond in here:
+            one, st = written(cond, float(qmass[i]), i)
+            if one is not None:
+                frames.append(one)
+                sts.append(st)
         took.append(time.time() - t0)
-        if df is None:
+        if not frames:
             continue
-        stats.append({"mol": i, "bits": int(len(cond[0])), **st, "kept": int(len(df))})
+        df = union(frames)
+        st = {"writings": int(sum(x["writings"] for x in sts)), "valid": float(np.mean([x["valid"] for x in sts])),
+              "right_mass": float(np.mean([x["right_mass"] for x in sts]))}
+        stats.append({"mol": i, "bits": int(len(here[0][0])), **st, "kept": int(len(df)), "conditions": len(frames),
+                      "alone": int(len(frames[0]))})
         df = df.assign(enc=np.nan)
         if tower is not None and len(df):
             try:
@@ -166,7 +220,8 @@ def write(test, pack, ckpt, out, hours: float = 0.0, width: int = WIDTH, limit: 
             "right_mass": float(st["right_mass"].mean()) if len(st) else 0.0, "bits": float(st["bits"].median()) if len(st) else 0.0,
             "width": int(width), "device": str(dev), "seconds": round(time.time() - start, 1),
             "each": round(float(np.mean(took)), 2) if took else 0.0, "left": int(left), "fallback": fallback,
-            "rerank": rerank, "new_firsts": int(moved), "hold": bool(hold),
+            "rerank": rerank, "new_firsts": int(moved), "hold": bool(hold), "conditions": len(zlist),
+            "structures_one": float(st["alone"].median()) if len(st) else 0.0,
             "generator": {"name": state.get("name"), "step": int(state.get("step", 0)), "tuned": tuned or None},
             "failed": [{"molecule": str(names[i]), "step": step, "error": text} for i, step, text in failed], "names": [str(x) for x in names]}
     return info
@@ -269,6 +324,10 @@ def lines(info: dict) -> list[str]:
               ", NOT tuned on the encoder's own bits")
            + f" | beam {info['width']} on {info['device']}" + (", held to the query's mass" if info.get("hold") else "")
            + f", {info['each']:.1f} s a molecule, {info['seconds'] / 60:.0f} minutes"]
+    if info.get("conditions", 1) > 1:
+        out.append(f"ZINFER lane 5 conditions: {info['conditions']} (the whole ensemble and {info['conditions'] - 1} groups of its "
+                   f"members); {info['structures_one']:.0f} structures from the whole ensemble alone, {info['structures']:.0f} from all "
+                   f"{info['conditions']} together (median)")
     if info.get("rerank") is not None:
         out.append(f"ZINFER lane 5 order: the encoder's match + {info['rerank']:g} x the generator's log-probability; "
                    f"{info['new_firsts']:,} of {info['written']:,} molecules have another first structure than the generator's")
@@ -296,12 +355,12 @@ def lines(info: dict) -> list[str]:
 
 def run(test, pack, ckpt, out, base=None, at: int = 3, take: int = 3, hours: float = 0.0, width: int = WIDTH, procs: int = 4,
         limit: int = 0, device: str | None = None, enveda: bool = True, sure: float = 0.0, sure_at: int = 1, sure_take: int = 1,
-        rerank: float | None = None, only: bool = False, hold: bool = False) -> dict:
+        rerank: float | None = None, only: bool = False, hold: bool = False, conds: int = 1) -> dict:
     """The writings of a query file and the submission made of them: alone, or inside the list `base`. `out` is the
     submission; the writings and what was done are written next to it (zgen_writings.parquet, zgen.json). only: the
     writings and no submission (casmi26.zero.infer takes them into its set D: run(..., writings=...))."""
     out = Path(out)
-    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank, hold)
+    info = write(test, pack, ckpt, out.with_name(FILE), hours, width, limit, device, enveda, rerank, hold, conds)
     names = info.pop("names")
     writings = pd.read_parquet(out.with_name(FILE))
     if only:
@@ -596,9 +655,10 @@ def cli(argv=None) -> None:
     p.add_argument("--device", default=None)
     p.add_argument("--only", action="store_true", help="the writings (zgen_writings.parquet next to --out) and no submission")
     p.add_argument("--hold", action="store_true", help="the beam held to the query's mass (casmi26.zero.massbeam)")
+    p.add_argument("--conds", type=int, default=1, help="conditions a molecule is written from: the whole ensemble's bits and groups of its members")
     a = p.parse_args(argv)
     run(a.test, a.pack, a.gen, a.out, a.base, a.at, a.take, a.hours, a.width, a.procs, a.limit, a.device, sure=a.sure, sure_at=a.sure_at,
-        sure_take=a.sure_take, rerank=a.rerank, only=a.only, hold=a.hold)
+        sure_take=a.sure_take, rerank=a.rerank, only=a.only, hold=a.hold, conds=a.conds)
 
 
 if __name__ == "__main__":

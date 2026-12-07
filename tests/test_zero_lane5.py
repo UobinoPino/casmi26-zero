@@ -134,6 +134,43 @@ def test_the_generator_is_shown_what_the_encoder_says_of_each_query(small, tmp_p
     assert not base.with_name(base.name + ".lane5").exists()
 
 
+def test_the_structures_of_several_conditions_become_one_list():
+    """casmi26.zero.lane5 union: a structure once, with the best score its conditions gave it, the most probable first."""
+    a = pd.DataFrame({"smiles": ["CCO", "COC"], "score": [-2.0, -3.0]})
+    b = pd.DataFrame({"smiles": ["CCO", "CCCO"], "score": [-1.0, -4.0]})
+    assert lane5.union([a]) is a
+    both = lane5.union([a, b])
+    assert both["smiles"].tolist() == ["CCO", "COC", "CCCO"] and both["score"].tolist() == [-1.0, -3.0, -4.0]
+
+
+def test_a_molecule_written_from_several_conditions(small, tmp_path, monkeypatch):
+    """With conds > 1 every condition is written from and their structures are kept as one list."""
+    k = small
+    monkeypatch.setattr(lane5, "condition_sets", lambda z, parts, ab, conds: [z, z + 1.0, z - 1.0][:conds])
+    frames = [(["CCO", "COC"], [-2.0, -3.0]), (["CCO", "CCCO"], [-1.0, -4.0]), ([], [])]
+    calls = []
+
+    def fake(model, vocab, kind, cond, mass, line, dev, width=256, *a, **kw):
+        smiles, score = frames[len(calls) % 3]
+        calls.append(float(np.asarray(cond[1], np.float64).sum()))
+        return pd.DataFrame({"smiles": smiles, "score": score}), {"writings": width, "valid": 1.0, "right_mass": 0.5,
+                                                                  "structures": len(smiles)}
+
+    monkeypatch.setattr(gen, "generate", fake)
+    info = lane5.run(k["test"], k["pack"], k["gen"], tmp_path / "c" / "submission.csv", device="cpu", procs=1, conds=3)
+    assert len(calls) == 3 * info["with_query"] and len(set(calls[:3])) == 3          # three readings of each query
+    assert info["conditions"] == 3 and info["structures"] == 3 and info["structures_one"] == 2
+    assert info["written"] == info["with_query"] and not info["failed"]
+    w = pd.read_parquet((tmp_path / "c" / "submission.csv").with_name(lane5.FILE))
+    one = w[w["mol"] == w["mol"].iloc[0]]
+    assert one["smiles"].tolist() == ["CCO", "COC", "CCCO"] and one["score"].tolist() == [-1.0, -3.0, -4.0]
+    assert "ZINFER lane 5 conditions: 3 (the whole ensemble and 2 groups of its members); 2 structures" in "\n".join(lane5.lines(info))
+    with pytest.raises(ValueError, match="pack of several encoders"):                 # this pack holds one encoder
+        monkeypatch.undo()
+        monkeypatch.setattr(gen, "generate", fake)
+        lane5.run(k["test"], k["pack"], k["gen"], tmp_path / "d" / "submission.csv", device="cpu", procs=1, conds=3)
+
+
 def test_a_generator_writes_on_a_query_file_and_stops_at_its_time(small, tmp_path, capsys):
     """The real beam search of a generator that knows nothing: every step runs, and the file is a submission."""
     k = small

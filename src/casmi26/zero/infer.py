@@ -308,9 +308,11 @@ def encode(model, cfg, dev, toks: list, batch: int = 64) -> tuple[np.ndarray, np
     return z.astype(np.float16).astype(np.float32), e.astype(np.float16).astype(np.float32), np.array([t["mass"] for t in toks], np.float64)
 
 
-def encode_queries(store, queries: list, members: list, dev, ab, failed: list | None = None):
+def encode_queries(store, queries: list, members: list, dev, ab, failed: list | None = None, parts: list | None = None):
     """(z, e, the query's mass, the molecules encoded) for the queries of a file (store.query_rows of each molecule),
-    by the encoders of load_encoders read as one: the files casmi26.zero.ensemble writes for the bench, on a query."""
+    by the encoders of load_encoders read as one: the files casmi26.zero.ensemble writes for the bench, on a query.
+    parts: a list the members' own bit predictions are appended to, one [n, bits] array each, in the order of
+    `members` (casmi26.zero.lane5 makes a condition of a few members out of them)."""
     n, first = len(queries), members[0][1]
     z = np.zeros((n, first.nbits), np.float32)
     e = np.zeros((n, sum(c.emb for _, c in members)), np.float32)
@@ -342,6 +344,11 @@ def encode_queries(store, queries: list, members: list, dev, ab, failed: list | 
             from casmi26.zero import ensemble
 
             z[todo], e[todo] = ensemble.combine(zs, es, *ab)
+        if parts is not None:
+            for one in zs:
+                whole = np.zeros_like(z)
+                whole[todo] = one
+                parts.append(whole)
     return z, e, qmass, todo
 
 

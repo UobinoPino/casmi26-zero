@@ -237,6 +237,30 @@ def test_kaggle_encodes_a_query_with_every_encoder_of_the_pack(pair):
         infer.load_encoders(tmp / "wrong.pt", "cpu")
 
 
+def test_the_conditions_of_the_members_for_lane_5(pair):
+    """casmi26.zero.lane5 condition_sets (--conds): the whole ensemble's bits, then those of groups of its members."""
+    from casmi26.zero import lane5
+
+    out, cfgs = pair["out"], pair["cfgs"]
+    members, dev, _, ab = infer.load_encoders(out / "enc_fold.pt", "cpu")
+    store = infer.Store(pair["test"])
+    queries = [store.query_rows(i, cfgs["base"].max_spec) for i in range(len(store.molecules))]
+    parts: list = []
+    z, _e, _mass, todo = infer.encode_queries(store, queries, members, dev, ab, None, parts)
+    assert len(parts) == 2 and all(p.shape == z.shape and not p[-1].any() for p in parts)
+    sets = lane5.condition_sets(z, parts, ab, 3)
+    assert len(sets) == 3 and sets[0] is z
+    for one, group in zip(parts, sets[1:]):                          # two members, two groups: each group is one member
+        assert np.array_equal(group, one.astype(np.float16).astype(np.float32))
+    w = np.asarray(ab[0], np.float64) / np.sum(ab[0])                # ... and the whole is their weighted mean
+    assert np.abs(z[todo] - (w[0] * parts[0] + w[1] * parts[1])[todo]).max() < 0.01
+    assert lane5.condition_sets(z, parts, ab, 1) == [z] and lane5.condition_sets(z, None, ab, 1) == [z]
+    with pytest.raises(ValueError, match="pack of several encoders"):
+        lane5.condition_sets(z, parts[:1], ab, 3)
+    with pytest.raises(ValueError, match="4 groups of members"):
+        lane5.condition_sets(z, parts, ab, 5)
+
+
 def test_kaggle_gives_every_candidate_what_the_bench_measured_with_two_encoders(pair):
     w, out, tmp, cache, asked = pair["w"], pair["out"], pair["tmp"], pair["cache"], pair["asked"]
     libev.run(cache, w["folds"], tmp / "bench", tmp / "rank", procs=2)
