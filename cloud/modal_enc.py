@@ -17,6 +17,14 @@ Where           the code is this repository's src/, added to the container as it
     modal run --detach -e ENV cloud/modal_enc.py --name NAME --args "--unfold 4"
     modal volume get -e ENV casmi-enc runs/enc-NAME .                   # the results, to bring home
 
+While it trains   runs/enc-NAME/metrics.csv on the volume grows a row at every log line and every evaluation (the
+                  volume is committed every minute): python cloud/watch.py NAME draws it on the laptop. The run stops
+                  early, keeping its best checkpoint and scoring the panel with it, when the Modal dict CONTROL says
+                  "stop" under its name (python cloud/watch.py NAME --stop), or on --patience in its --args.
+DreaMS            --args "--body dreams --dreams BUNDLE/dreams/dreams_ssl.pt ...": DreaMS's pretrained transformer
+                  fine-tuned with our heads (casmi26.zero.encoder, --body dreams); the bundle then holds
+                  dreams/dreams_ssl.pt (python -m casmi26.zero.dreams convert, on the cluster).
+
 In --args the word BUNDLE stands for the bundle's folder in the container: --subs BUNDLE/subs, --folds BUNDLE/folds.
 The GPU is the line GPU below (Modal reads it when the file is loaded, so it is a line of the file, not an option).
 """
@@ -29,6 +37,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,6 +45,8 @@ import modal
 
 APP = "casmi-enc"
 VOLUME = "casmi-enc"
+CONTROL = "casmi-ctl"             # a Modal dict: CONTROL[NAME] = "stop" stops the run NAME (python cloud/watch.py NAME --stop)
+POLL, COMMIT_EVERY = 20.0, 60.0   # seconds: how often the dict is read, how often the volume is committed while a run trains
 GPU = "A100-40GB"                 # or "L4" (the cluster's), "L40S", "A100-80GB", "H100"
 CPUS, MEMORY_MB, WORKERS = 16, 65536, 12
 PRICE_PER_HOUR = {"T4": 0.54, "L4": 0.74, "L40S": 1.99, "A100-40GB": 2.19, "A100-80GB": 2.69, "H100": 4.29}
@@ -72,11 +83,58 @@ def _bundle() -> dict:
     return {**have, "base": json.loads(base.read_text()) if base.exists() else None}
 
 
-def _command(out: Path, args: str, minutes: float, steps: int, eval_minutes: float, select: int) -> list[str]:
+def _command(out: Path, args: str, minutes: float, steps: int, eval_minutes: float, select: int, stop_file: Path | None = None) -> list[str]:
     extra = shlex.split(args.replace("BUNDLE", str(LOCAL)))
     return [sys.executable, "-m", "casmi26.zero.encoder", "train", "--cache", str(LOCAL / "cache"), "--out", str(out),
             "--copy", "fold", "--minutes", f"{minutes:g}", "--steps", str(steps), "--workers", str(WORKERS),
-            "--eval-minutes", f"{eval_minutes:g}", "--select", str(select), *extra]
+            "--eval-minutes", f"{eval_minutes:g}", "--select", str(select), *(["--stop-file", str(stop_file)] if stop_file else []), *extra]
+
+
+class _Watch:
+    """While the run trains: the volume committed every `commit` seconds (so that metrics.csv can be read from the
+    laptop), and the dict CONTROL read every `poll` seconds; "stop" under the run's name makes `stop_file`, which the
+    training reads at its next log line."""
+
+    def __init__(self, name: str, stop_file: Path):
+        self.name, self.stop_file, self.commit, self.poll = name, stop_file, COMMIT_EVERY, POLL
+        self.done = threading.Event()
+        try:
+            self.ctl = modal.Dict.from_name(CONTROL, create_if_missing=True)
+            self.ctl.pop(name, None)                           # a stop left from an earlier run of this name
+        except Exception as e:                                 # no dict: the run trains, it cannot be stopped from outside
+            print(f"MODAL warning: the dict {CONTROL} cannot be read ({type(e).__name__}): this run can only stop on its time or --patience", flush=True)
+            self.ctl = None
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self) -> None:
+        last_commit = time.time()
+        while not self.done.wait(self.poll):
+            if self.ctl is not None and not self.stop_file.exists():
+                try:
+                    if self.ctl.get(self.name) == "stop":
+                        self.stop_file.write_text("asked from the laptop\n")
+                        print(f"MODAL stop asked for {self.name}: the training ends at its next log line, with its best checkpoint", flush=True)
+                except Exception:
+                    pass
+            if time.time() - last_commit >= self.commit:
+                try:
+                    volume.commit()
+                except Exception:
+                    pass
+                last_commit = time.time()
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        self.thread.join(timeout=5)
+        if self.ctl is not None:
+            try:
+                self.ctl.pop(self.name, None)
+            except Exception:
+                pass
 
 
 def _run(cmd: list[str], log: Path | None) -> int:
@@ -179,7 +237,10 @@ def train(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_
     (run / "modal.json").write_text(json.dumps({"name": name, "args": args, "gpu": GPU, "steps": steps, "minutes": minutes,
                                                 "started": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1))
     volume.commit()
-    rc = _run(_command(run, args, minutes, steps, eval_minutes, select), run / "fold.log")
+    stop_file = Path("/tmp") / f"stop-{name}"
+    stop_file.unlink(missing_ok=True)
+    with _Watch(name, stop_file):
+        rc = _run(_command(run, args, minutes, steps, eval_minutes, select, stop_file), run / "fold.log")
     volume.commit()
     if rc:
         raise SystemExit(f"MODAL FAILED: the training (exit {rc}); its log is runs/enc-{name}/fold.log on the volume")
@@ -189,7 +250,9 @@ def train(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_
     volume.commit()
     for line in lines:
         print(line, flush=True)
-    print(f"MODAL done: runs/enc-{name} on the volume {VOLUME} ({res['steps']:,} steps in {res['minutes']:.0f} minutes)", flush=True)
+    why = {"asked": ", stopped from the laptop", "patience": ", stopped on --patience"}.get(res.get("stopped"), "")
+    print(f"MODAL done: runs/enc-{name} on the volume {VOLUME} ({res['steps']:,} steps in {res['minutes']:.0f} minutes{why}; "
+          f"best checkpoint at step {res.get('best_step', 0):,})", flush=True)
     return {"name": name, "steps": res["steps"], "minutes": res["minutes"], "best_score": res.get("best_score")}
 
 

@@ -249,8 +249,10 @@ class _Fourier(nn.Module):
         self.register_buffer("b", torch.zeros(1, n))
 
     def forward(self, x):
-        x = 2 * torch.pi * x @ self.b
-        return torch.cat((torch.cos(x), torch.sin(x)), dim=-1)
+        # in float32 also under autocast (fine-tuning in bfloat16): the high frequencies of an m/z need every digit
+        with torch.autocast(x.device.type, enabled=False):
+            x = 2 * torch.pi * x.float() @ self.b.float()
+            return torch.cat((torch.cos(x), torch.sin(x)), dim=-1)
 
 
 class DreamsNet(nn.Module):

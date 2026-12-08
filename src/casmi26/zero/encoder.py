@@ -49,6 +49,19 @@ More    five options, all off unless asked for (a model trained without them is 
                       decoy itself, so the checks on the margin and the panel read the windows they always read. A
                       structure of theirs is never drawn more often than a simulated natural product. Not an option
                       of the model: the checkpoint says nothing of it
+        --body dreams the body is not ours but DreaMS's pretrained transformer (casmi26.zero.dreams; --dreams FILE, its
+                      dreams_ssl.pt), fine-tuned with the heads and the losses of ours. A query's peaks are read as one
+                      spectrum the way DreaMS's preprocessing makes one (the 60 strongest, the precursor first); the
+                      adduct, instrument, energy and number of spectra, which DreaMS was never told, are added to its
+                      state through layers that start at zero. --body-lr F: its learning rate is F times the heads';
+                      --freeze N: it stays as pretrained for the first N steps, while the heads learn to read it. The
+                      checkpoint holds DreaMS's architecture (cfg.dreams), so it is a model by itself
+Curves  every run writes OUT/metrics.csv as it trains: a row `train` at every log line (the losses, the learning rate),
+        a row `eval` at every evaluation (the margin's MRR@25, the selection score, and with --train-eval N the same
+        MRR@25 on N training molecules read through their own offline queries: the gap between the two is the
+        overfitting). --patience K stops the run after K evaluations without a better margin score; --stop-file PATH
+        stops it as soon as PATH exists. Either way the run ends as a run that ran its time does: the best checkpoint
+        is the one written, and the panel is scored with it.
 Copies  --copy fold trains on the split's `train` molecules only: the panel and its margin are neither answers nor
         decoys. Its checkpoint is chosen on 1,500 margin molecules (never trained on, not in the panel); the panel is
         scored once at the end, out of fold, and its predictions are saved for the next stages.
@@ -69,6 +82,7 @@ Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the traini
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
         [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3] [--unfold 4]
+        [--body dreams --dreams dreams_ssl.pt --body-lr 0.1 --freeze 1000] [--train-eval 1500] [--patience 6] [--stop-file PATH]
         [--hold 0/2 --folds SPLIT [--hold-draws 4]]
     python -m casmi26.zero.encoder held --cache CACHE --folds SPLIT --hold 0/2 --members DIR DIR ... --out OUT
         [--draws 4] [--panel-pred ENS/panel_pred_fold.npz]   # OUT/held_cond_0.npz: the members as one encoder
@@ -171,6 +185,10 @@ class Config:
     sim_share: float = 0.0    # the chance that a training query is a simulated natural product (casmi26.zero.simspec)
     subs_weight: float = 0.0  # the weight of the substructure head (casmi26.zero.subs); 0: no head at all
     unfold: int = 0           # levels of the folded fingerprint said before the 4,096 bits (MIST's unfolding); 0: one head
+    body: str = "own"         # "own": the transformer of this file; "dreams": DreaMS's, pretrained (casmi26.zero.dreams)
+    dreams: str = ""          # body dreams: its architecture (dreams_skeleton), the weights being the checkpoint's
+    body_lr: float = 1.0      # body dreams: its learning rate as a share of the heads'
+    freeze: int = 0           # body dreams: the steps it stays as pretrained, while the heads learn to read it
 
 
 def log(message: str) -> None:
@@ -619,25 +637,11 @@ def build_model(cfg: Config):
             x = x + self.drop(self.proj(a.transpose(1, 2).reshape(b, t, d)))
             return x + self.drop(self.ff(self.n2(x)))
 
-    class Encoder(nn.Module):
-        def __init__(self):
-            super().__init__()
-            d, f = cfg.d, 2 * cfg.n_freq
-            lam = torch.logspace(math.log10(cfg.lam_lo), math.log10(cfg.lam_hi), cfg.n_freq, dtype=torch.float64)
-            self.register_buffer("freq", 2 * math.pi / lam)
-            self.peak = nn.Linear(2 * f + 2, d)
-            self.adduct = nn.Embedding(len(ADDUCTS), d)
-            self.inst = nn.Embedding(len(INSTRUMENTS) + (1 if cfg.sim_share > 0 else 0), d)   # one value more: a simulated spectrum
-            self.energy = nn.Linear(3, d)
-            self.first = nn.Linear(f + 1, d)
-            self.cls = nn.Parameter(torch.zeros(d))
-            self.norm_in = nn.LayerNorm(d)
-            if cfg.pair:
-                self.blocks = nn.ModuleList([Block() for _ in range(cfg.layers)])
-            else:
-                layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
-                self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
-            self.norm = nn.LayerNorm(d)
+    class Heads(nn.Module):
+        """What every body ends in: from the first token's state h, the fingerprint (one head, or unfolded), the
+        embedding, the element counts; the candidate's side (mol); the substructure head on the peaks' tokens."""
+
+        def make_heads(self, d):
             if not 0 <= cfg.unfold <= UNFOLD_MAX or cfg.nbits % (1 << cfg.unfold):
                 raise ValueError(f"unfold is a number of levels from 0 to {UNFOLD_MAX} that halve the {cfg.nbits} bits, not {cfg.unfold}")
             if cfg.unfold:      # the fingerprint said coarse to fine: the folded ones first, the 4,096 bits last
@@ -657,10 +661,6 @@ def build_model(cfg: Config):
             self.norm_peak = nn.LayerNorm(d) if cfg.subs_weight else None
             self.subs = nn.Linear(d, SUBS_CODES + len(fragtree.ELEMENTS)) if cfg.subs_weight else None
 
-        def sinus(self, x):
-            phase = x.double().unsqueeze(-1) * self.freq
-            return torch.cat([phase.sin(), phase.cos()], -1).float()
-
         def fingerprint(self, h):
             """(the logits of the coarser levels, coarsest first, the logits of the nbits bits). A level reads the hidden
             state and what the level before it said; a bit starts from its parent's logit, the bit of the coarser level
@@ -677,6 +677,51 @@ def build_model(cfg: Config):
                 said.append(logit)
                 prev = logit
             return said[:-1], said[-1]
+
+        def outputs(self, h, peak_tokens, peaks: bool, levels: bool):
+            coarse, z = self.fingerprint(h)
+            out = (z.float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float())
+            if not (peaks or levels):
+                return out
+            extra = {}
+            if peaks:
+                if self.subs is None or peak_tokens is None:
+                    raise RuntimeError("the model was built without the substructure head (subs_weight 0)")
+                said = self.subs(self.norm_peak(peak_tokens)).float()
+                extra["peaks"] = (said[..., :SUBS_CODES], said[..., SUBS_CODES:])
+            if levels:
+                if not coarse:
+                    raise RuntimeError("the model was built without the unfolding (unfold 0)")
+                extra["levels"] = [c.float() for c in coarse]
+            return (*out, extra)
+
+        def mol_embed(self, bits):
+            return nn.functional.normalize(self.mol(bits).float(), dim=-1)
+
+    class Encoder(Heads):
+        def __init__(self):
+            super().__init__()
+            d, f = cfg.d, 2 * cfg.n_freq
+            lam = torch.logspace(math.log10(cfg.lam_lo), math.log10(cfg.lam_hi), cfg.n_freq, dtype=torch.float64)
+            self.register_buffer("freq", 2 * math.pi / lam)
+            self.peak = nn.Linear(2 * f + 2, d)
+            self.adduct = nn.Embedding(len(ADDUCTS), d)
+            self.inst = nn.Embedding(len(INSTRUMENTS) + (1 if cfg.sim_share > 0 else 0), d)   # one value more: a simulated spectrum
+            self.energy = nn.Linear(3, d)
+            self.first = nn.Linear(f + 1, d)
+            self.cls = nn.Parameter(torch.zeros(d))
+            self.norm_in = nn.LayerNorm(d)
+            if cfg.pair:
+                self.blocks = nn.ModuleList([Block() for _ in range(cfg.layers)])
+            else:
+                layer = nn.TransformerEncoderLayer(d, cfg.heads, cfg.ff, cfg.dropout, activation="gelu", batch_first=True, norm_first=True)
+                self.body = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
+            self.norm = nn.LayerNorm(d)
+            self.make_heads(d)
+
+        def sinus(self, x):
+            phase = x.double().unsqueeze(-1) * self.freq
+            return torch.cat([phase.sin(), phase.cos()], -1).float()
 
         def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False):
             """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E]); with peaks or
@@ -700,26 +745,99 @@ def build_model(cfg: Config):
             else:
                 x = self.body(x, src_key_padding_mask=pad)
             h = self.norm(x[:, 0])
-            coarse, z = self.fingerprint(h)
-            out = (z.float(), nn.functional.normalize(self.emb(h).float(), dim=-1), self.elem(h).float())
-            if not (peaks or levels):
-                return out
-            extra = {}
+            return self.outputs(h, x[:, 1:], peaks, levels)        # the peaks' own tokens, the first one left out
+
+    class DreamsEncoder(Heads):
+        """DreaMS's pretrained transformer as the body (casmi26.zero.dreams), the heads of ours on its precursor token.
+        A query's peaks (up to 8 spectra, read as one) become DreaMS's input: the 60 strongest in m/z order, relative
+        intensities, the precursor first at intensity 1.1. What DreaMS was never told (adduct, instrument, collision
+        energy, how many spectra) is added to its state through layers that start at zero: at the first step the model
+        is DreaMS as it was pretrained, with heads of ours."""
+
+        def __init__(self):
+            super().__init__()
+            from casmi26.zero import dreams as zd
+
+            sk = json.loads(cfg.dreams)
+            self.net = zd.DreamsNet({k: torch.zeros(s) for k, s in sk["shapes"].items()}, sk["args"])  # its weights: load_dreams, or the checkpoint
+            d = self.net.d_model
+            self.n_peaks, self.prec_intens = zd.N_PEAKS, zd.PREC_INTENS
+            self.adduct = nn.Embedding(len(ADDUCTS), d)
+            self.inst = nn.Embedding(len(INSTRUMENTS) + (1 if cfg.sim_share > 0 else 0), d)
+            self.energy = nn.Linear(3, d)
+            self.count = nn.Linear(1, d)
+            for layer in (self.adduct, self.inst, self.energy, self.count):
+                for p in layer.parameters():
+                    nn.init.zeros_(p)
+            self.norm = nn.LayerNorm(d)
+            self.make_heads(d)
+
+        def spectrum(self, mz, nl, it, mask):
+            """[B, 61, 2]: the query as DreaMS's preprocessing makes one spectrum (casmi26.zero.dreams.tokens)."""
+            b, t = mz.shape
+            n = self.n_peaks
+            it = it.float()
+            valid = mask & (it > 0) & (mz > 0)
+            k = min(n, t)
+            top_it, idx = torch.where(valid, it, torch.full_like(it, -1.0)).topk(k, dim=1)
+            top_mz = mz.gather(1, idx).float()
+            keep = top_it > 0
+            order = torch.where(keep, top_mz, torch.full_like(top_mz, float("inf"))).argsort(1)
+            top_mz, top_it, keep = top_mz.gather(1, order), top_it.gather(1, order), keep.gather(1, order)
+            top_it = top_it.clamp(min=0) * keep
+            top_it = top_it / top_it.amax(1, keepdim=True).clamp(min=1e-12)
+            spec = torch.zeros((b, n + 1, 2), dtype=torch.float32, device=mz.device)
+            spec[:, 0, 0] = ((mz[:, 0] + nl[:, 0]) * mask[:, 0]).float()   # the precursor m/z of the query's first spectrum
+            spec[:, 0, 1] = self.prec_intens * mask[:, 0].float()
+            spec[:, 1 : k + 1, 0] = top_mz * keep
+            spec[:, 1 : k + 1, 1] = top_it
+            return spec
+
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False):
             if peaks:
-                if self.subs is None:
-                    raise RuntimeError("the model was built without the substructure head (subs_weight 0)")
-                said = self.subs(self.norm_peak(x[:, 1:])).float()  # the peaks' own tokens, the first one left out
-                extra["peaks"] = (said[..., :SUBS_CODES], said[..., SUBS_CODES:])
-            if levels:
-                if not coarse:
-                    raise RuntimeError("the model was built without the unfolding (unfold 0)")
-                extra["levels"] = [c.float() for c in coarse]
-            return (*out, extra)
+                raise RuntimeError("DreaMS's body has no substructure head: its tokens are not the query's peaks")
+            _, hidden = self.net(self.spectrum(mz, nl, it, mask))
+            e0 = en[:, 0].float()
+            known = (e0 >= 0).float()
+            e = torch.log1p(e0.clamp(min=0)) / 5
+            shown = (ins[:, 0] >= 0).unsqueeze(-1)
+            said = (self.adduct(ad[:, 0]) + self.inst(ins[:, 0].clamp(min=0)) * shown
+                    + self.energy(torch.stack([known, e * known, e * e * known], -1)) + self.count((nspec.float() / 8).unsqueeze(-1)))
+            return self.outputs(self.norm(hidden + said), None, False, levels)
 
-        def mol_embed(self, bits):
-            return nn.functional.normalize(self.mol(bits).float(), dim=-1)
-
+    if cfg.body == "dreams":
+        if not cfg.dreams:
+            raise ValueError("body dreams needs DreaMS's architecture in cfg.dreams (dreams_skeleton of dreams_ssl.pt: --dreams FILE)")
+        if cfg.subs_weight or cfg.pair:
+            raise ValueError("body dreams has neither the substructure head (subs_weight) nor the pair attention (pair)")
+        return DreamsEncoder()
+    if cfg.body != "own":
+        raise ValueError(f"body is 'own' or 'dreams', not {cfg.body!r}")
     return Encoder()
+
+
+def dreams_skeleton(path) -> str:
+    """cfg.dreams: what builds DreaMS's network without its weights (their names and shapes, its plain arguments), so
+    that a checkpoint of ours is a model by itself, on Kaggle too."""
+    import torch
+
+    ck = torch.load(str(path), map_location="cpu", weights_only=True)
+    if "state" not in ck or "args" not in ck:
+        raise ValueError(f"{path}: not a model of casmi26.zero.dreams (python -m casmi26.zero.dreams convert)")
+    plain = {k: v for k, v in ck["args"].items() if isinstance(v, (bool, int, float, str, list)) or v is None}
+    return json.dumps({"shapes": {k: list(v.shape) for k, v in ck["state"].items()}, "args": plain}, sort_keys=True)
+
+
+def load_dreams(model, path) -> int:
+    """DreaMS's pretrained weights into the body of a model built with body dreams; the number of tensors."""
+    import torch
+
+    ck = torch.load(str(path), map_location="cpu", weights_only=True)
+    want = {k: v for k, v in ck["state"].items() if k != "fourier_enc.Fourier frequencies"}
+    missing, unexpected = model.net.load_state_dict(want, strict=False)
+    if missing or unexpected:
+        raise ValueError(f"{path} does not fit the body: missing {missing[:5]}, unexpected {unexpected[:5]}")
+    return len(want)
 
 
 def to_device(batch: dict, dev) -> dict:
@@ -1080,7 +1198,7 @@ def gpu_memory(dev) -> str:
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
-          sim_extra: float = 0.0, subs=None) -> dict:
+          sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None) -> dict:
     import torch
 
     if copy not in ("fold", "all"):
@@ -1126,6 +1244,18 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError(f"unfold is a number of levels from 0 to {UNFOLD_MAX}, not {cfg.unfold}")
     if cfg.subs_weight > 0 and subs is None:
         raise ValueError("subs_weight > 0 needs the substructure labels (--subs DIR, python -m casmi26.zero.subs)")
+    if cfg.body not in ("own", "dreams"):
+        raise ValueError(f"body is 'own' or 'dreams', not {cfg.body!r}")
+    if dreams is not None and cfg.body != "dreams":
+        raise ValueError("--dreams FILE is DreaMS's weights for --body dreams")
+    if cfg.body == "dreams":
+        if dreams is None:
+            raise ValueError("body dreams needs DreaMS's pretrained weights (--dreams FILE: the dreams_ssl.pt of python -m casmi26.zero.dreams convert)")
+        if cfg.subs_weight or cfg.pair:
+            raise ValueError("body dreams has neither the substructure head (--subs-weight) nor the pair attention (--pair)")
+        cfg = replace(cfg, dreams=dreams_skeleton(dreams))
+    if cfg.body_lr < 0 or cfg.freeze < 0 or train_eval < 0 or patience < 0:
+        raise ValueError("body_lr, freeze, train_eval and patience are not negative")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
     if cfg.np_weight != 1.0:
         data.read_np(folds)
@@ -1151,6 +1281,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     margin = np.flatnonzero(has & (data.mol_role == "margin"))
     sel = np.sort(rng.choice(margin, min(select, len(margin)), replace=False)) if copy == "fold" and len(margin) else np.zeros(0, np.int64)
     panel = np.flatnonzero(has & np.isin(data.mol_role, PANEL) & (data.mol_fold != -1))
+    mine = stream.pool[has[stream.pool]] if copy == "fold" and len(sel) else np.zeros(0, np.int64)
+    tsel = np.sort(np.random.default_rng(seed + 7).choice(mine, min(train_eval, len(mine)), replace=False)) if train_eval and len(mine) else np.zeros(0, np.int64)
     log(f"copy {copy} on {dev}: {len(stream.pool):,} molecules to train on, {len(stream.allowed):,} known structures and "
         f"{len(data.bank_mass):,} PubChem structures as decoys; selection {len(sel):,} margin molecules; panel {len(panel):,}")
     if copy == "fold":  # the promise of the fold copy, checked on what it will actually draw
@@ -1193,7 +1325,13 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     if cfg.hide_inst > 0 or cfg.pair:
         log(f"the instrument is hidden in {cfg.hide_inst:.0%} of the training queries; mass differences in the attention: {'yes' if cfg.pair else 'no'}")
 
-    model = build_model(cfg).to(dev)
+    model = build_model(cfg)
+    if cfg.body == "dreams":
+        n_t = load_dreams(model, dreams)
+        log(f"the body is DreaMS ({dreams}: {n_t} tensors, {sum(p.numel() for p in model.net.parameters()) / 1e6:.1f}M parameters, "
+            f"{model.net.n_layers} layers {model.net.d_model} wide), pretrained; its learning rate {cfg.body_lr:g} x the heads', "
+            f"as pretrained for the first {cfg.freeze:,} steps")
+    model = model.to(dev)
     ema = copylib.deepcopy(model).requires_grad_(False)
     freq = torch.zeros(cfg.nbits, device=dev)
     rows = torch.from_numpy(data.mol_known[stream.pool]).to(dev)
@@ -1201,10 +1339,13 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         freq += zfp.unpack(known_fp[rows[i : i + 8192]]).sum(0)
     bit_w = (freq / max(1, len(rows)) + 1e-4).pow(-0.5)
     bit_w = (bit_w / bit_w.mean()).clamp(0.2, 5.0)
-    decay = [p for n, p in model.named_parameters() if p.ndim > 1]
-    plain = [p for n, p in model.named_parameters() if p.ndim <= 1]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg.wd}, {"params": plain, "weight_decay": 0.0}],
-                            lr=cfg.lr, betas=(0.9, 0.98), fused=amp)
+    groups = []
+    for in_body in (False, True):        # the pretrained body (body dreams) learns at a rate of its own
+        mine_p = [(n, p) for n, p in model.named_parameters() if (cfg.body == "dreams" and n.startswith("net.")) == in_body]
+        for wd, ps in ((cfg.wd, [p for n, p in mine_p if p.ndim > 1]), (0.0, [p for n, p in mine_p if p.ndim <= 1])):
+            if ps:
+                groups.append({"params": ps, "weight_decay": wd, "body": in_body})
+    opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=(0.9, 0.98), fused=amp)
     loader = torch.utils.data.DataLoader(stream, batch_size=None, num_workers=workers, prefetch_factor=4 if workers else None,
                                          multiprocessing_context="fork" if workers else None, pin_memory=amp)
     batches = iter(loader)
@@ -1215,6 +1356,19 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     step, last_log, last_eval, curve, best = 0, t0, t0, [], {"score": -1.0, "step": 0}
     agg: dict = {}
     skipped = bad = 0
+    since_best, stopped = 0, "time"
+    metrics = out / "metrics.csv"         # the curves, a row at a time: read while the run trains
+    cols = ("kind", "step", "minutes", "lr", "loss", "fp", "emb", "bit", "elem", "unf", "margin", "margin_fp", "margin_emb",
+            "margin_known", "train", "best")
+    metrics.write_text(",".join(cols) + "\n")
+
+    def record(**v) -> None:
+        with metrics.open("a") as f:
+            f.write(",".join("" if v.get(c) is None else (f"{v[c]:.6g}" if isinstance(v[c], float) else str(v[c])) for c in cols) + "\n")
+
+    if len(tsel):
+        log(f"curves: the margin's MRR@25 and the same on {len(tsel):,} training molecules (their own offline queries) at every "
+            f"evaluation, in {metrics}" + (f"; the run stops after {patience} evaluations without a better margin" if patience else ""))
     model.train()
 
     def save(state: dict, path: Path) -> None:                # whole or not at all, also when the job is cut
@@ -1223,7 +1377,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         tmp.replace(path)
 
     def evaluate(tag: str) -> None:
-        nonlocal best
+        nonlocal best, since_best
         state = {"model": ema.state_dict(), "cfg": asdict(cfg), "step": step, "copy": copy, "seed": seed,
                  "minutes": (time.time() - t0) / 60, "meta": {k: data.meta[k] for k in ("libs", "adducts", "instruments", "elements", "clean", "nbits")}}
         if copy == "all":
@@ -1239,12 +1393,22 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                          known=s["both_known"]["mrr25"], top1=s["both_all"]["top1"])
         else:
             point["score"] = float(step)                      # nothing to choose on: the last one is kept
+        if len(tsel):                                         # the same, on molecules it trains on: the gap is the overfitting
+            z, e, mass = embed(ema, data, tsel, cfg, dev, amp)
+            point["train"] = summarise(rank_answers(ema, data, known_fp, bank_fp, tsel, z, e, mass, cfg, dev))["every"]["both_all"]["mrr25"]
         curve.append(point)
         if point["score"] > best["score"]:
             best = {"score": point["score"], "step": step}
             save(state, out / "enc_fold.pt")
+            since_best = 0
+        else:
+            since_best += 1
         log(f"{tag}: step {step:,} | margin MRR@25 both {point.get('score', 0):.4f} (fp {point.get('fp', 0):.4f}, emb {point.get('emb', 0):.4f}; "
-            f"known only {point.get('known', 0):.4f}) | best {best['score']:.4f} at step {best['step']:,}")
+            f"known only {point.get('known', 0):.4f}) | best {best['score']:.4f} at step {best['step']:,}"
+            + (f" | training molecules {point['train']:.4f}" if "train" in point else ""))
+        if len(sel):
+            record(kind="eval", step=step, minutes=round(point["minutes"], 2), margin=point.get("score"), margin_fp=point.get("fp"),
+                   margin_emb=point.get("emb"), margin_known=point.get("known"), train=point.get("train"), best=best["score"])
         model.train()
 
     for batch in batches:
@@ -1253,8 +1417,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         if progress >= 1.0:
             break
         lr = cfg.lr * min(1.0, (step + 1) / cfg.warmup) * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
+        body_scale = 0.0 if step < cfg.freeze else cfg.body_lr
         for g in opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = lr * (body_scale if g["body"] else 1.0)
         b = to_device(batch, dev)
         loss, parts = losses(model, b, train_fp, bank_fp, bit_w, cfg, amp, hard_fp)
         opt.zero_grad(set_to_none=True)
@@ -1274,6 +1439,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                 pe.lerp_(pm, 1 - d)
         for k, v in parts.items():
             agg[k] = agg.get(k, 0.0) + float(v)
+        agg["total"] = agg.get("total", 0.0) + float(loss.detach())
         agg["n"] = agg.get("n", 0) + 1
         agg["tokens"] = agg.get("tokens", 0) + b["mask"].shape[1]
         if step % log_every == 0:
@@ -1285,18 +1451,29 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                 + (f" code {agg['code'] / n:.3f} comp {agg['comp'] / n:.4f}" if "code" in agg else "")
                 + f" | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
                 + (f" | {skipped} batches skipped" if skipped else ""))
+            record(kind="train", step=step, minutes=round(elapsed / 60, 2), lr=float(lr), loss=agg["total"] / n, fp=agg["fp"] / n,
+                   emb=agg["emb"] / n, bit=agg["bit"] / n, elem=agg["elem"] / n, unf=agg["unf"] / n if "unf" in agg else None)
             agg, last_log = {}, now
+            if stop_file and Path(stop_file).exists():
+                stopped = "asked"
+                log(f"stop asked ({stop_file} is there) at step {step:,}: the run ends here, with its best checkpoint")
+                break
         if time.time() - last_eval >= eval_minutes * 60:
             evaluate("eval")
             last_eval = time.time()
             if until and copy == "all" and step >= until:     # the checkpoint the fold copy's choice asks for is written
                 log(f"step {step:,} is past the step asked for ({until:,}): the all copy stops here")
                 break
+            if patience and len(sel) and since_best >= patience:
+                stopped = "patience"
+                log(f"stop: {patience} evaluations without a better margin score (best {best['score']:.4f} at step {best['step']:,}): "
+                    "the run ends here, with that checkpoint")
+                break
     del batches                                               # stops the workers of the endless stream
     evaluate("end")
 
     res = {"copy": copy, "steps": step, "minutes": round((time.time() - t0) / 60, 1), "curve": curve, "cfg": asdict(cfg),
-           "parameters": params, "seed": seed, "batches_skipped": skipped}
+           "parameters": params, "seed": seed, "batches_skipped": skipped, "stopped": stopped}
     if stream.ext_pool is not None:
         res["sim_extra"] = {"asked": float(sim_extra), "share": float(stream.p_ext), "structures": int(len(stream.ext_pool))}
     if copy == "fold":
@@ -1360,8 +1537,13 @@ def cli(argv=None) -> None:
     t.add_argument("--eval-minutes", type=float, default=20.0); t.add_argument("--select", type=int, default=1500)
     for name, kind in (("d", int), ("layers", int), ("heads", int), ("ff", int), ("batch", int), ("lr", float),
                        ("k-known", int), ("k-bank", int), ("warmup", int), ("max-tokens", int), ("k-hard", int), ("np-weight", float),
-                       ("hide-inst", float), ("pair", int), ("sim-share", float), ("subs-weight", float), ("unfold", int)):
+                       ("hide-inst", float), ("pair", int), ("sim-share", float), ("subs-weight", float), ("unfold", int),
+                       ("body", str), ("body-lr", float), ("freeze", int)):
         t.add_argument(f"--{name}", type=kind, default=None)
+    t.add_argument("--dreams", default=None, help="DreaMS's dreams_ssl.pt (python -m casmi26.zero.dreams convert), with --body dreams")
+    t.add_argument("--train-eval", type=int, default=0, help="at every evaluation, the MRR@25 of this many training molecules too (metrics.csv)")
+    t.add_argument("--patience", type=int, default=0, help="stop after this many evaluations without a better margin score")
+    t.add_argument("--stop-file", default=None, help="stop as soon as this file exists")
     t.add_argument("--sim", default=None, help="the folder of casmi26.zero.simspec (with --sim-share)")
     t.add_argument("--sim-extra", type=float, default=0.0, help="the chance, at most, of a simulated structure outside the known ones (simspec --extra)")
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
@@ -1383,12 +1565,12 @@ def cli(argv=None) -> None:
     if a.cmd == "train":
         cfg = Config()
         for name in ("d", "layers", "heads", "ff", "batch", "lr", "k_known", "k_bank", "warmup", "max_tokens", "k_hard", "np_weight",
-                     "hide_inst", "pair", "sim_share", "subs_weight", "unfold"):
+                     "hide_inst", "pair", "sim_share", "subs_weight", "unfold", "body", "body_lr", "freeze"):
             if getattr(a, name) is not None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
-              sim_extra=a.sim_extra, subs=a.subs)
+              sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":

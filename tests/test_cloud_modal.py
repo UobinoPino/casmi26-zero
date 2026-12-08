@@ -3,8 +3,9 @@ decorators, and the functions run as they run in the container.
 
 What must hold: the command it builds is one the encoder's own command line takes (the run trains, as many steps as the
 base run made unless told otherwise, BUNDLE in the arguments is the bundle's folder); the four files of a fold copy land
-in runs/enc-NAME next to the ZAB lines against the base run; a run that is whole is not trained over; a missing bundle
-says what to do.
+in runs/enc-NAME next to the ZAB lines against the base run, with metrics.csv; a run that is whole is not trained over;
+a missing bundle says what to do; "stop" in the dict ends a run early, with its best checkpoint. And cloud/watch.py
+reads metrics.csv into the verdict and the page.
 """
 from __future__ import annotations
 
@@ -53,6 +54,21 @@ def stand_in() -> types.ModuleType:
         def commit(self):
             Volume.commits += 1
 
+    class Dict:
+        answer = None                                         # what get() says, whatever the key
+        asked: list = []
+
+        @staticmethod
+        def from_name(*_, **__):
+            return Dict()
+
+        def get(self, key, default=None):
+            Dict.asked.append(key)
+            return Dict.answer
+
+        def pop(self, key, default=None):
+            return None
+
     class App:
         def __init__(self, *_, **__):
             pass
@@ -64,7 +80,7 @@ def stand_in() -> types.ModuleType:
             return lambda f: f
 
     mod = types.ModuleType("modal")
-    mod.Image, mod.Volume, mod.App = Image, Volume, App
+    mod.Image, mod.Volume, mod.App, mod.Dict = Image, Volume, App, Dict
     return mod
 
 
@@ -103,7 +119,7 @@ def test_a_run_trains_as_long_as_the_base_and_lands_on_the_volume(made, capsys):
     base = json.loads((vol / "bundle" / "base" / "enc_fold.json").read_text())
     assert got["steps"] == base["steps"] == 5                          # equal work: the base run's steps
     run = vol / "runs" / "enc-unf2"
-    for f in ("enc_fold.pt", "enc_fold.json", "panel_pred_fold.npz", "panel_ranks_fold.csv", "fold.log", "zab.txt", "modal.json"):
+    for f in ("enc_fold.pt", "enc_fold.json", "panel_pred_fold.npz", "panel_ranks_fold.csv", "fold.log", "zab.txt", "modal.json", "metrics.csv"):
         assert (run / f).exists() and (run / f).stat().st_size > 0, f
     res = json.loads((run / "enc_fold.json").read_text())
     assert res["cfg"]["unfold"] == 2 and res["cfg"]["d"] == 32
@@ -131,3 +147,49 @@ def test_without_a_bundle_it_says_how_to_put_one(made, tmp_path):
         m.VOL, m.LOCAL = was_vol, was_local
     lines = m.table(None, {"steps": 3, "panel": {}}, "x1")
     assert any("ZAB base       no result" in x for x in lines)
+
+
+def test_stop_in_the_dict_ends_the_run_with_its_best_checkpoint(made, capsys):
+    m = made["m"]
+    m.POLL = 0.05
+    m.modal.Dict.answer = "stop"
+    try:
+        got = m.train("halt", f"{TINY} --log-every 3", steps=100000, eval_minutes=1e9, select=20)
+    finally:
+        m.modal.Dict.answer = None
+    run = made["vol"] / "runs" / "enc-halt"
+    res = json.loads((run / "enc_fold.json").read_text())
+    assert res["stopped"] == "asked" and got["steps"] < 100000 and "halt" in m.modal.Dict.asked
+    assert (run / "panel_pred_fold.npz").exists() and (run / "zab.txt").exists()
+    assert "stopped from the laptop" in capsys.readouterr().out
+
+
+def _watch():
+    spec = importlib.util.spec_from_file_location("watch_under_test", ROOT / "cloud" / "watch.py")
+    w = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(w)
+    return w
+
+
+def test_the_watcher_says_learning_flat_or_overfitting(made, tmp_path):
+    w = _watch()
+    head = "kind,step,minutes,lr,loss,fp,emb,bit,elem,unf,margin,margin_fp,margin_emb,margin_known,train,best\n"
+    rows = ["train,200,1,0.0003,5.1,2,2,0.5,0.1,,,,,,,", "train,400,2,0.0003,4.2,2,2,0.5,0.1,,,,,,,"]
+    margin = [0.40, 0.45, 0.47, 0.46, 0.45, 0.44]
+    train_ = [0.45, 0.52, 0.58, 0.63, 0.69, 0.74]
+    ev = [f"eval,{(i + 1) * 1000},{i + 1},,,,,,,,{mv},,,,{tv},{max(margin[: i + 1])}" for i, (mv, tv) in enumerate(zip(margin, train_))]
+    t, e = w.parse(head + "\n".join(rows + ev[:3]) + "\n")
+    assert len(t) == 2 and len(e) == 3 and w.verdict(e)[0] == "learning"
+    t, e = w.parse(head + "\n".join(rows + ev) + "\n")
+    state, said = w.verdict(e)
+    assert state == "overfitting" and "step 3,000" in said
+    flat = [f"eval,{(i + 1) * 1000},{i + 1},,,,,,,,{0.40 if i == 0 else 0.39},,,,0.45,0.40" for i in range(5)]
+    assert w.verdict(w.parse(head + "\n".join(flat) + "\n")[1])[0] == "flat"
+    html = w.page("x", t, e, "12:00:00")
+    assert html.count("<svg") == 2 and "Overfitting." in html and "watch.py x --stop" in html
+    # a run's own file: the one the Modal test wrote
+    f = made["vol"] / "runs" / "enc-unf2" / "metrics.csv"
+    if not f.exists():                                         # this test alone
+        made["m"].train("unf2", f"{TINY} --unfold 2", eval_minutes=1e9, select=20)
+    assert w.main(["unf2", "--file", str(f), "--page", str(tmp_path / "p.html")]) == 0
+    assert (tmp_path / "p.html").read_text().startswith("<!doctype html>")
