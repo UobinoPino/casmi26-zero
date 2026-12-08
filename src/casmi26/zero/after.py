@@ -39,14 +39,22 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            D2_LIB or more) the gate's best derivative of a known structure (set D) goes to the second place when it is
            further down; the lists whose derivative the gate believed most, D2_SHARE of those that have one.
   lib      the first place to the library. The candidate the reference spectra match best, when that match is LIB_FROM
-           or more and better than the first one's by more than LIB_MARGIN, goes first; the others keep their order.
+           or more and better than the first one's, goes first; when it is LIB_SECOND or more (but under LIB_FROM) it
+           goes second and the first stays. A first place the library already matches at LIB_SHIELD or more is a
+           shield: nothing moves it. The others keep their order.
+  keep1    the first place the gate gave. The evidence weighed in before the cut (mass, documentation, NP-likeness:
+           casmi26.zero.evid) may have changed a list's first structure; keep1 gives the first place back to the
+           gate's, and no later step that sorts (net, adducts, uniq) or sinks (synth) moves it. Only swap and lib, whose
+           very purpose is the first place, still may. The thresholds of lib, keep1 and the guards of swap and d2 are
+           the public notebooks' (their rank-1 promotion of direct library hits, the shield, KEEP1, the guards).
 
 No step adds a structure to a list or takes one away: only the order changes, and a list no step has anything to say
 about keeps the gate's order. A candidate's score starts as the logarithm of the probability the gate gave it (the
 number the list is ordered by), so a first place the gate is sure of takes strong evidence to move, and
 one it was unsure of moves easily. A first place the library recognises (lib_best of FIRM or more) never moves. The steps
 run in this order whatever order they are named in: net and adducts add to the score, uniq reads the probabilities the
-score then stands for, synth moves places; then swap, d2 and lib move single candidates, lib last.
+score then stands for, synth moves places; then swap, d2 and lib move single candidates, lib last. keep1, when named,
+runs before all of them.
 
 The ideas are those of the public notebooks of the competition (a network inside the test, an adduct-pattern prior, a
 uniqueness constraint, the demotion of the synthetic library, the rank-1 swap by the neural scorers' agreement, an
@@ -65,7 +73,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("net", "adducts", "uniq", "synth", "swap", "d2", "lib")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -94,8 +102,9 @@ SWAP_LIB = 0.825    # ... not on a list with a candidate the library matches thi
 SWAP_MAX = 15       # ... at most this many lists of a file
 D2_LIB = 0.80       # d2: not on a list with a candidate the library matches this well
 D2_SHARE = 0.5      # ... the share of the lists with a derivative whose derivative goes to the second place
-LIB_FROM = 0.95     # lib: the library's match that takes the first place
-LIB_MARGIN = 0.005  # ... when it beats the first candidate's own match by more than this
+LIB_FROM = 0.80     # lib: the library's match that takes the first place
+LIB_SECOND = 0.72   # ... one this good (under LIB_FROM) takes the second place
+LIB_SHIELD = 0.90   # ... a first place the library matches this well is not moved
 
 
 def _say(text: str, start: float | None) -> None:
@@ -112,6 +121,7 @@ class State:
         self.ids = sorted(lists)
         self.smiles, self.key, self.key14, self.score, self.lib, self.kind, self.mass = {}, {}, {}, {}, {}, {}, {}
         self.cols: dict = {}          # swap: what each scorer of SWAP_COLS says of each candidate (NaN: nothing)
+        self.gate_first: dict = {}    # keep1: True for the candidate the gate put first (column gate_first; else the first row)
         for i in self.ids:
             g = lists[i]
             s = g[final].to_numpy(np.float64) if final in g else np.full(len(g), np.nan)
@@ -126,6 +136,7 @@ class State:
             self.lib[i] = g["lib_best"].to_numpy(np.float64) if "lib_best" in g else np.full(len(g), np.nan)
             self.kind[i] = g["set"].astype(object).tolist() if "set" in g else ["K"] * len(g)
             self.cols[i] = {c: g[c].to_numpy(np.float64) if c in g else np.full(len(g), np.nan) for c in SWAP_COLS}
+            self.gate_first[i] = (g["gate_first"].to_numpy(bool) if "gate_first" in g else np.arange(len(g)) == 0)
         self.order = {i: np.arange(len(self.smiles[i])) for i in self.ids}      # the list now, as places of the first list
         self.fixed = {i: bool(len(self.lib[i]) and np.isfinite(self.lib[i][0]) and self.lib[i][0] >= FIRM) for i in self.ids}
 
@@ -590,7 +601,7 @@ def swap(state: State, cols=SWAP_COLS, lib_from: float = SWAP_LIB, most: int = S
     read = 0
     for i in state.ids:
         order = state.order[i]
-        if len(order) < 2 or state.fixed[i]:
+        if len(order) < 2:
             continue
         top = _lib_max(state, i)
         if np.isfinite(top) and top >= lib_from:
@@ -641,10 +652,10 @@ def d2(state: State, lib_from: float = D2_LIB, share: float = D2_SHARE) -> dict:
             "lists_changed": int(moved), "firsts_changed": 0}
 
 
-def lib(state: State, start: float = LIB_FROM, margin: float = LIB_MARGIN) -> dict:
-    """The first place to the candidate the library matches best, when that match is `start` or more and beats the
-    first candidate's by more than `margin`."""
-    over, moved, kinds = 0, 0, {}
+def lib(state: State, start: float = LIB_FROM, second: float = LIB_SECOND, shield: float = LIB_SHIELD) -> dict:
+    """The candidate the library matches best goes first when that match is `start` or more and beats the first one's,
+    second when it is `second` or more; a first place matched at `shield` or more is not moved."""
+    over, moved, seconds, shielded, kinds = 0, 0, 0, 0, {}
     for i in state.ids:
         order = state.order[i]
         if not len(order):
@@ -652,15 +663,55 @@ def lib(state: State, start: float = LIB_FROM, margin: float = LIB_MARGIN) -> di
         lib_now = state.lib[i][order]
         known = np.where(np.isfinite(lib_now), lib_now, -np.inf)
         place = int(np.argmax(known))
-        if known[place] < start:
+        if known[place] < second:
             continue
         over += 1
-        if place > 0 and known[place] > known[0] + margin:
-            kinds[state.kind[i][order[0]]] = kinds.get(state.kind[i][order[0]], 0) + 1
-            _move(state, i, place, 0)
-            moved += 1
-    return {"over": int(over), "start": start, "margin": margin, "lists_changed": int(moved), "firsts_changed": int(moved),
+        if known[0] >= shield:
+            shielded += 1
+            continue
+        if known[place] >= start:
+            if place > 0 and known[place] > known[0]:
+                kinds[state.kind[i][order[0]]] = kinds.get(state.kind[i][order[0]], 0) + 1
+                _move(state, i, place, 0)
+                moved += 1
+        elif place >= 2:
+            _move(state, i, place, 1)
+            seconds += 1
+    return {"over": int(over), "start": start, "second": second, "shield": shield, "shielded": int(shielded),
+            "seconds": int(seconds), "lists_changed": int(moved + seconds), "firsts_changed": int(moved),
             "first_was": dict(sorted(kinds.items()))}
+
+
+def keep1(state: State) -> dict:
+    """The gate's first structure back to the first place, and the first place of every list held for the steps that
+    sort or sink."""
+    moved, lost = 0, 0
+    for i in state.ids:
+        order = state.order[i]
+        if not len(order):
+            continue
+        mine = np.flatnonzero(state.gate_first[i][order])
+        if not len(mine):
+            lost += 1                                  # the gate's first is not in the list the evidence left
+        elif mine[0] > 0:
+            _move(state, i, int(mine[0]), 0)
+            moved += 1
+        state.fixed[i] = True
+    return {"lists": int(len(state.ids)), "firsts_changed": int(moved), "lists_changed": int(moved), "not_in_the_list": int(lost)}
+
+
+def mark_gate_first(lists: dict, bare: dict | None) -> dict:
+    """The lists with the column gate_first: True for the structure (metric key) the list without the evidence (bare,
+    the gate's) has first; without bare, the list's own first row."""
+    out = {}
+    for i, g in lists.items():
+        b = (bare or {}).get(i)
+        if b is not None and len(b) and "metric_key" in g:
+            flag = (g["metric_key"].to_numpy(dtype=object) == b["metric_key"].iloc[0])
+        else:
+            flag = np.arange(len(g)) == 0
+        out[i] = g.assign(gate_first=flag)
+    return out
 
 
 # ---- all of them -------------------------------------------------------------------------------------------------------
@@ -712,6 +763,8 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
                 info[step] = swap(state)
             elif step == "d2":
                 info[step] = d2(state)
+            elif step == "keep1":
+                info[step] = keep1(state)
             else:
                 info[step] = lib(state)
             _say(f"after {step}: done", start)
@@ -760,8 +813,13 @@ def lines(info: dict) -> list[str]:
                        f"the {d['taken']:,} whose derivative the gate believed most take it second: {d['lists_changed']:,} lists changed")
         elif step == "lib":
             was = ", ".join(f"{k} {v}" for k, v in d["first_was"].items())
-            out.append(f"ZINFER after lib: {d['over']:,} lists have a library match of {d['start']:g} or more; it went first in "
-                       f"{d['firsts_changed']:,} of them" + (f" (the first was of {was})" if was else ""))
+            out.append(f"ZINFER after lib: {d['over']:,} lists have a library match of {d['second']:g} or more, {d['shielded']:,} of them "
+                       f"with a first place matched at {d['shield']:g} or more (shield); the match went first in {d['firsts_changed']:,} "
+                       f"(of {d['start']:g} or more" + (f"; the first was of {was}" if was else "") + f"), second in {d['seconds']:,}")
+        elif step == "keep1":
+            out.append(f"ZINFER after keep1: the gate's first structure back first in {d['firsts_changed']:,} of {d['lists']:,} lists"
+                       + (f" ({d['not_in_the_list']:,} lists no longer hold it)" if d["not_in_the_list"] else "")
+                       + "; no step that sorts or sinks moves a first place")
         else:
             out.append(f"ZINFER after synth: {d['synthetic_in_the_file']:,} molecules of the training file read as synthetic; "
                        f"{d['sunk_only_enveda']:,} candidates only Enveda's synthetic library measured and {d['sunk_public']:,} of the public "

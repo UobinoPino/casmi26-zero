@@ -1557,7 +1557,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 print(f"ZINFER FALLBACK: the step {step} after the gate failed ({type(err).__name__}: {err}): the lists are as they "
                       "were before it", flush=True)
 
-            final, info["after"] = zafter.apply(after, lists, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
+            marked = zafter.mark_gate_first(lists, bare) if "keep1" in after else lists   # keep1: the gate's first, before the evidence
+            final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
                                                 net_w=net_w or None)
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
@@ -1824,7 +1825,7 @@ def cli(argv=None) -> None:
     ap.add_argument("--errors", choices=ERRORS, default="molecule"); ap.add_argument("--device", default=None)
     ap.add_argument("--hours", type=float, default=0.0, help="the time the run may take (0: all it needs)")
     ap.add_argument("--writings", default=None, help="the generator's writings for the same file (casmi26.zero.lane5): they join the set D")
-    ap.add_argument("--after", default="", help="steps of casmi26.zero.after that order the finished lists again: net,uniq / adducts,synth")
+    ap.add_argument("--after", default="", help="steps of casmi26.zero.after that order the finished lists again: net,uniq / adducts,synth / keep1,swap,d2,lib")
     ap.add_argument("--mass", type=float, default=0.0, help="the weight of the mass evidence (casmi26.zero.evid; 0: not read)")
     ap.add_argument("--docs", default=None, help="docs.parquet of casmi26.zero.docs (cluster/zero_docs.sh)")
     ap.add_argument("--docs-weight", default="", help="the weight of the documentation inside the sets K and P: 0.3, or K:0.2,P:0.4")

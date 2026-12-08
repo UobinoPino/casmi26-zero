@@ -405,10 +405,10 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("net,adducts,uniq,synth,swap,d2,lib") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1") == after.STEPS and after.parse("net,net") == ("net",)
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
-    assert after.parse("lib,swap,d2,synth") == ("synth", "swap", "d2", "lib")
-    with pytest.raises(ValueError, match="--after names steps among net, adducts, uniq, synth, swap, d2, lib, not \\['sink'\\]"):
+    assert after.parse("lib,swap,d2,synth,keep1") == ("keep1", "synth", "swap", "d2", "lib")
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
@@ -536,15 +536,45 @@ def test_the_scorers_agreement_the_derivative_second_and_the_library_first(tmp_p
     assert info["d2"]["with_a_derivative"] == 3 and info["d2"]["taken"] == 2 and info["firsts_changed"] == 0
 
     lists = {
-        0: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.90), ("c", 0.1, "K", 0.97)]),               # the best match goes first
-        1: a_list([("a", 0.5, "K", 0.97), ("b", 0.2, "K", 0.974)]),                              # within the margin: stays
-        2: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.94)]),                                     # under LIB_FROM
-        3: a_list([("a", 0.5, "K", 0.96), ("b", 0.2, "K", 0.99), ("c", 0.1, "D")]),
+        0: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.70), ("c", 0.1, "K", 0.82)]),               # the best match goes first
+        1: a_list([("a", 0.5, "K", 0.91), ("b", 0.2, "K", 0.99)]),                               # the shield: it stays
+        2: a_list([("a", 0.5, "P"), ("b", 0.2), ("c", 0.1, "K", 0.75)]),                         # a weaker match goes second
+        3: a_list([("a", 0.5, "K", 0.85), ("b", 0.2, "K", 0.89), ("c", 0.1, "D")]),
+        4: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.71)]),                                     # under LIB_SECOND
+        5: a_list([("a", 0.5, "K", 0.86), ("b", 0.2, "K", 0.86)]),                               # a tie: the first stays
     }
     out, info = after.apply("lib", lists, None, tmp_path, ADDUCTS, N_TEST)
-    assert order(out) == {0: ["c", "a", "b"], 1: ["a", "b"], 2: ["a", "b"], 3: ["b", "a", "c"]}
-    assert info["lib"]["over"] == 3 and info["lib"]["first_was"] == {"K": 1, "P": 1} and info["firsts_changed"] == 2
+    assert order(out) == {0: ["c", "a", "b"], 1: ["a", "b"], 2: ["a", "c", "b"], 3: ["b", "a", "c"], 4: ["a", "b"], 5: ["a", "b"]}
+    d = info["lib"]
+    assert (d["over"], d["shielded"], d["seconds"], d["first_was"], info["firsts_changed"]) == (5, 1, 1, {"K": 1, "P": 1}, 2)
     said = after.lines(info)
-    assert said[0] == "ZINFER after lib: 3 lists have a library match of 0.95 or more; it went first in 2 of them (the first was of K 1, P 1)"
+    assert said[0] == ("ZINFER after lib: 5 lists have a library match of 0.72 or more, 1 of them with a first place matched at 0.9 or more "
+                       "(shield); the match went first in 2 (of 0.8 or more; the first was of K 1, P 1), second in 1")
     for i, g in lists.items():                                                         # the very rows, in another order
         assert out[i].loc[g.index].equals(g)
+
+
+def test_keep1_gives_the_first_place_back_to_the_gate(tmp_path):
+    bare = {0: a_list([("b", 0.5), ("a", 0.4)]), 1: a_list([("a", 0.5), ("b", 0.4)]), 2: a_list([("z", 0.9)])}
+    lists = {0: a_list([("a", 0.5), ("c", 0.3), ("b", 0.2)]),                     # the evidence put a first: b comes back
+             1: a_list([("a", 0.5), ("b", 0.4)]),                                 # the same first
+             2: a_list([("a", 0.5), ("b", 0.4)]),                                 # the gate's first is no longer listed
+             3: a_list([("a", 0.5)])}                                             # no list without the evidence: its own first
+    marked = after.mark_gate_first(lists, bare)
+    assert [marked[i]["gate_first"].tolist() for i in range(4)] == [[False, False, True], [True, False], [False, False], [True]]
+    assert after.mark_gate_first(lists, None)[0]["gate_first"].tolist() == [True, False, False]
+    out, info = after.apply("keep1", marked, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["b", "a", "c"], 1: ["a", "b"], 2: ["a", "b"], 3: ["a"]}
+    assert info["keep1"]["firsts_changed"] == 1 and info["keep1"]["not_in_the_list"] == 1
+    assert after.lines(info)[0] == ("ZINFER after keep1: the gate's first structure back first in 1 of 4 lists (1 lists no longer hold it); "
+                                    "no step that sorts or sinks moves a first place")
+    # then no step that sorts moves the first place, and lib still may
+    two = {0: a_list([("CCO", 0.1, "K", np.nan, "AAAAAAAAAAAAAA"), ("COC", 0.9, "K", 0.85)])}
+    pd.DataFrame([("AAAAAAAAAAAAAA", "enveda-180", -1.0, False)],
+                 columns=["inchikey14", "libs", "np_score", "in_coconut"]).to_parquet(tmp_path / "molecules.parquet")
+    out, _ = after.apply("synth", two, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["COC", "CCO"]}                                     # synth sinks the synthetic first
+    out, _ = after.apply("keep1,synth", two, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["CCO", "COC"]}                                     # keep1 holds it
+    out, _ = after.apply("keep1,synth,lib", two, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["COC", "CCO"]}                                     # lib still moves it
