@@ -128,7 +128,9 @@ def _subgrid(f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mesh = np.stack(np.meshgrid(*ranges, indexing="ij"), -1).reshape(-1, len(HEAVY))
     sub = np.zeros((len(mesh), len(ELEMENTS)), np.int16)
     sub[:, HEAVY] = mesh
-    return sub, sub.astype(np.float64) @ MASS
+    sm = sub.astype(np.float64) @ MASS
+    order = np.argsort(sm, kind="stable")                             # by mass: a peak reads only the window it can fall in
+    return sub[order], sm[order]
 
 
 def explain(f: np.ndarray, neutral: np.ndarray, tol: float | None = None, sub=None) -> tuple[np.ndarray, np.ndarray]:
@@ -143,7 +145,7 @@ def explain(f: np.ndarray, neutral: np.ndarray, tol: float | None = None, sub=No
     best = np.zeros((p, len(ELEMENTS)), np.int16)
     if not p:
         return hit, best
-    sub, sm = _subgrid(f) if sub is None else sub
+    sub, sm = _subgrid(f) if sub is None else sub                    # sm sorted (_subgrid)
     hmax = int(f[1])
     c, n, ph = sub[:, 0].astype(np.int64), sub[:, 2].astype(np.int64), sub[:, 4].astype(np.int64)
     x = sub[:, 6:].sum(1).astype(np.int64)
@@ -153,23 +155,38 @@ def explain(f: np.ndarray, neutral: np.ndarray, tol: float | None = None, sub=No
         live = np.isfinite(m)
         if not live.any():
             continue
-        rem = m[live][:, None] - sm[None, :]                          # [p', s]
+        idx = np.flatnonzero(live)
+        mm = m[live]
+        lim = np.maximum(TOL_DA, TOL_PPM * 1e-6 * np.abs(mm)) if tol is None else np.full(len(mm), float(tol))
+        # a piece explains the peak with h hydrogens, 0 <= h <= hmax: its heavy atoms weigh between m - hmax H and m
+        lo = np.searchsorted(sm, mm - hmax * H - lim, "left")
+        hi = np.searchsorted(sm, mm + lim, "right")
+        cnt = np.maximum(hi - lo, 0)
+        total = int(cnt.sum())
+        if not total:
+            continue
+        pi = np.repeat(np.arange(len(mm)), cnt)                        # every (peak, piece) pair of the windows
+        si = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt) + np.repeat(lo, cnt)
+        rem = mm[pi] - sm[si]
         h = np.rint(rem / H)
         e = np.abs(rem - h * H)
-        twice = 2 * c[None, :] + 2 + n[None, :] + ph[None, :] - h - x[None, :]
-        lim = (np.maximum(TOL_DA, TOL_PPM * 1e-6 * np.abs(m[live])) if tol is None else np.full(int(live.sum()), tol))[:, None]
-        ok = (e <= lim) & (h >= 0) & (h <= hmax) & (twice >= -1)
-        e = np.where(ok, e, np.inf)
-        j = np.argmin(e, 1)
-        ej = e[np.arange(len(j)), j]
-        idx = np.flatnonzero(live)
-        better = ej < best_err[idx]
+        twice = 2 * c[si] + 2 + n[si] + ph[si] - h - x[si]
+        ok = (e <= lim[pi]) & (h >= 0) & (h <= hmax) & (twice >= -1)
+        if not ok.any():
+            continue
+        pi, si, h, e = pi[ok], si[ok], h[ok], e[ok]
+        order = np.lexsort((si, e, pi))                                # each peak's smallest error first
+        pi, si, h, e = pi[order], si[order], h[order], e[order]
+        first = np.r_[True, pi[1:] != pi[:-1]]
+        pi, si, h, e = pi[first], si[first], h[first], e[first]
+        rows = idx[pi]
+        better = e < best_err[rows]
         if better.any():
-            rows = idx[better]
-            best_err[rows] = ej[better]
+            rows = rows[better]
+            best_err[rows] = e[better]
             hit[rows] = True
-            got = sub[j[better]].copy()
-            got[:, 1] = h[np.flatnonzero(better), j[better]].astype(np.int16)
+            got = sub[si[better]].copy()
+            got[:, 1] = h[better].astype(np.int16)
             best[rows] = got
     return hit, best
 
