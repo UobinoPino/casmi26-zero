@@ -297,3 +297,47 @@ def test_the_recipe_trains_both_copies_and_the_all_copy_stops_where_asked(made):
     assert encoder.pick(out).name == "enc_all_step0000003.pt" and (out / "enc_all.pt").exists()
     old = {k: v for k, v in state["cfg"].items() if k not in ("k_hard", "np_weight", "hide_inst", "pair")}
     assert encoder.Config(**old).pair == 0 and hasattr(encoder.build_model(encoder.Config(**old)), "body")   # a model saved before the options
+
+
+def test_the_known_decoys_are_half_chosen_by_the_model_and_half_at_random(made):
+    """--mine-known: a pool of known structures is drawn; of the k_known decoys the first `top` are the ones the model
+    ranks highest (no near-twin of the answer), the others random ones of the rest of the pool, each structure once.
+    With the hard decoys and the mined PubChem ones in the same run, and nothing of it in the checkpoint."""
+    cache, tmp = made["cache"], made["tmp"]
+    cfg = encoder.Config(**CFG)
+    data = encoder.Data(cache)
+    known_fp = torch.from_numpy(np.load(cache / "known_fp.npy"))
+    wide = encoder.make_stream(data, cfg, "fold", 0, known=3 * cfg.k_known)
+    mols = [int(m) for m in wide.pool[:4]]
+    assert len(wide.sample(mols[0], np.random.default_rng(0))["neg"]) == 3 * cfg.k_known
+    b = {k: torch.from_numpy(v) for k, v in encoder.collate([wide.sample(m, np.random.default_rng(m)) for m in mols]).items()}
+    model = encoder.build_model(cfg)
+    with torch.no_grad():
+        z, e, _ = encoder.run_model(model, b)
+    pool, top = b["neg"], cfg.k_known // 2
+    kept, above = encoder.mine_bank(model, z, e, pool, known_fp[b["pos"]], known_fp, cfg.k_known, top=top)
+    best, _ = encoder.mine_bank(model, z, e, pool, known_fp[b["pos"]], known_fp, top)
+    assert kept.shape == (len(mols), cfg.k_known) and 0.0 <= float(above) <= 1.0
+    assert torch.equal(kept[:, :top], best)                             # the chosen ones: the model's best, as for PubChem
+    for i in range(len(mols)):
+        got = [int(x) for x in kept[i] if x >= 0]
+        assert len(set(got)) == len(got)                                # every structure once, chosen or random
+        assert set(got) <= {int(x) for x in pool[i] if x >= 0}
+        free = len({int(x) for x in pool[i] if x >= 0} - {int(x) for x in best[i] if x >= 0})
+        assert int((kept[i, top:] >= 0).sum()) == min(cfg.k_known - top, free)
+    again, _ = encoder.mine_bank(model, z, e, pool, known_fp[b["pos"]], known_fp, cfg.k_known, top=top)
+    assert torch.equal(again[:, :top], kept[:, :top])                  # only the random half changes from draw to draw
+
+    out = tmp / "mined-known"
+    hcfg = encoder.Config(**CFG, k_hard=4)
+    res = encoder.train(cache, out, "fold", minutes=0, steps=12, workers=0, cfg=hcfg, device="cpu", eval_minutes=1e9, select=20,
+                        log_every=4, hard=tmp / "hard", folds=made["w"]["folds"], mine_pool=24, mine_known_pool=3 * cfg.k_known)
+    assert res["steps"] == 12 and res["cfg"] == encoder.asdict(hcfg) and res["cfg"]["k_hard"] == 4
+    assert res["mine_known"] == {"pool": 3 * cfg.k_known, "keep": cfg.k_known, "chosen": top, "max_sim": 0.9,
+                                 "from_step": cfg.warmup}
+    state = torch.load(out / "enc_fold.pt", map_location="cpu", weights_only=False)
+    encoder.build_model(encoder.Config(**state["cfg"])).load_state_dict(state["model"])
+    with pytest.raises(ValueError, match="more than --k-known"):
+        encoder.train(cache, out, "fold", minutes=0, steps=1, workers=0, cfg=cfg, device="cpu", mine_known_pool=cfg.k_known)
+    with pytest.raises(ValueError, match="share"):
+        encoder.train(cache, out, "fold", minutes=0, steps=1, workers=0, cfg=cfg, device="cpu", mine_known_pool=24, mine_known_share=0.0)

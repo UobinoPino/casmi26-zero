@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--gen-hours H] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -66,7 +66,11 @@
 #   --fast      the fast commit: outside Kaggle's scoring run the kernel only checks what it attaches and writes as its
 #               submission the list the cluster rehearsed with the pack, in minutes; the scoring run makes the list
 #               itself. Nothing of that run is checked here (its log cannot be read): for a pack whose kind of list
-#               has already run whole on Kaggle with this wheel. Not with gen
+#               has already run whole on Kaggle with this wheel. Not with gen. With --ext too: the fast commit's
+#               list is then the cluster's without the public libraries (only a placeholder: the scoring run makes the
+#               real one with them)
+#   --gen-hours H  the hours lane 5 has for itself on Kaggle (1.5 when left out), like --gen-hours 3: chain5 with 6
+#               conditions takes about 23 s a molecule on a T4, so 3 hours reach about 460 molecules
 #   --no-wheel  the wheel on Kaggle is already this working tree's (a second list right after the first)
 #   --resume V  version V of the kernel is already running or done: wait for it, check it, submit it
 #   --run NAME  the pack of ZENC_RUN=NAME (dataset casmi26-zero-NAME, kernels casmi26-z-LIST-NAME)
@@ -84,13 +88,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 FAST=0 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 GENH=1.5 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--gen-hours H] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
     --submit) SUBMIT=1; shift ;;
     --fast) FAST=1; shift ;;
+    --gen-hours) GENH="${2:-}"; shift 2 ;;
     --no-wheel) WHEEL=0; shift ;;
     --resume) RESUME="${2:-}"; WHEEL=0; shift 2 ;;
     --run) RUN="${2:-}"; shift 2 ;;
@@ -126,6 +131,10 @@ GATED=0; case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) GATED
 SURE=$(awk -v x="$SURE" 'BEGIN { printf "%g", x }')          # as the kernel's log writes it
 if [[ "$SURE" == 0 && "$TAKE" == 0 ]]; then echo "--take 0 needs --sure: nothing would come into any list"; exit 2; fi
 [[ "$SURE" == 0 ]] && SURE_PY=0.0 || SURE_PY="$SURE"
+[[ "$GENH" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] && awk -v x="$GENH" 'BEGIN { exit !(x >= 0.25 && x <= 6) }' || { echo "--gen-hours is lane 5's hours on Kaggle, from 0.25 to 6, like 3"; exit 2; }
+GENH=$(awk -v x="$GENH" 'BEGIN { printf "%g", x }')
+[[ "$GENH" == 1.5 || "$LIST" == gen || "$LIST" == chain4g || "$LIST" == chain5 ]] || { echo "--gen-hours is for a list with lane 5: gen, chain4g, chain5"; exit 2; }
+GENH_PY=$(awk -v x="$GENH" 'BEGIN { printf "%.6f", x }')
 [[ "$WIDTH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "--width is the beam's width, a whole number up to 9999"; exit 2; }
 RERANK_PY=-1.0
 if [[ -n "$RERANK" ]]; then
@@ -194,7 +203,7 @@ say() { printf '\n==> %s\n' "$*"; }
 FAST_PY=False
 if (( FAST )); then
   [[ -n "$BASE" ]] || { echo "--fast is for a list the cluster rehearsed with the pack: not gen"; exit 2; }
-  (( ! EXT )) || { echo "--fast writes the list the cluster rehearsed, which was made without the public libraries: not with --ext"; exit 2; }
+  (( ! EXT )) || echo "note: --fast with --ext: the fast commit writes the cluster's list, made without the public libraries; the scoring run makes the list with them"
   FAST_PY=True
 fi
 
@@ -281,9 +290,10 @@ if [[ -z "$RESUME" ]]; then
     -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
     -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
     -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" -e "s/^EXT = [A-Za-z]*/EXT = $EXT_PY/" \
-    -e "s/^HOLD = [A-Za-z]*/HOLD = $HOLD_PY/" -e "s/^CONDS = [0-9]*/CONDS = $CONDS/" kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?|HOLD = $HOLD_PY( .*)?|CONDS = $CONDS( .*)?)$" "$K/zero.py") != 18 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W, EXT, HOLD and CONDS lines to set"; exit 1
+    -e "s/^HOLD = [A-Za-z]*/HOLD = $HOLD_PY/" -e "s/^CONDS = [0-9]*/CONDS = $CONDS/" \
+    -e "s/^GEN_HOURS = [0-9.]*/GEN_HOURS = $GENH_PY/" kaggle/zero/zero.py > "$K/zero.py"
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?|HOLD = $HOLD_PY( .*)?|CONDS = $CONDS( .*)?|GEN_HOURS = $GENH_PY( .*)?)$" "$K/zero.py") != 19 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W, EXT, HOLD, CONDS and GEN_HOURS lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
@@ -327,7 +337,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$GENH" != 1.5 ]] && echo " --gen-hours $GENH" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -402,6 +412,10 @@ if (( FAST )); then   # the fast commit: what the kernel attaches, and the clust
   fi
   if [[ -n "$AFTER" ]]; then expect "the steps after the gate were asked" "| after the gate: $AFTER"; fi
   if [[ -n "$NETW" ]]; then expect "the weight of the step net was asked" "| net weight $NETW"; fi
+  if (( EXT )); then
+    expect "the public libraries were asked" " | external library"
+    expect "the public libraries' table is attached" "ZINFER external library table: "
+  fi
   if (( G5 )); then
     expect "the generator as the cluster wrote it" "gen.pt of the size the cluster wrote"
     refuse "the kernel had a GPU" "GPU: NONE"

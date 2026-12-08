@@ -25,6 +25,10 @@ More    five options, all off unless asked for (a model trained without them is 
                       highest are the decoys, from the end of the warm-up on. Never one whose Tanimoto to the answer is
                       above --mine-sim (0.9): that is a tautomer, or the answer under another key. It changes what the
                       training sees, not the model: the checkpoint is the model it would be without it
+        --mine-known N the same for the known decoys: N known structures of the window are drawn, and of the
+                      --k-known decoys the share --mine-known-share (0.5) are the ones the model ranks highest (none
+                      above --mine-sim to the answer), the rest drawn at random from the others of the pool: the random
+                      ones keep the loss on the whole window the lists rank, the mined ones on its top
         --pair 1      the attention of every layer reads the mass difference of every two peaks (a neutral loss), as a
                       Fourier series of it learnt per layer and head; the first token stands at the neutral mass
         --sim-share P with chance P a training query is not a measured molecule but a natural product of COCONUT that
@@ -483,16 +487,17 @@ def collate(samples: list[dict]) -> dict:
 
 
 def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | None = None, held: np.ndarray | None = None,
-                sim_extra: float = 0.0, bank: int = 0):
+                sim_extra: float = 0.0, bank: int = 0, known: int = 0):
     """An endless stream of training batches (a torch IterableDataset: one independent stream per worker). sim: the
     simulated natural products a query is drawn from with the chance cfg.sim_share. held: one flag per molecule, the
     ones a part of a cross-fit leaves out (--hold): neither answers nor decoys. sim_extra: the chance, at most, that
     a query is a simulated structure outside the known ones (their answers are rows after the known structures').
     bank: PubChem structures drawn per query, when more than cfg.k_bank are wanted (--mine: the pool the loss chooses
-    its decoys from)."""
+    its decoys from). known: the same for the known structures (--mine-known)."""
     import torch
 
     kb = max(int(cfg.k_bank), int(bank))
+    kk = max(int(cfg.k_known), int(known))
 
     class Stream(torch.utils.data.IterableDataset):
         def __init__(self):
@@ -560,7 +565,7 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
         def sample(self, mol: int, rng) -> dict:
             s = data.tokens(data.train_rows(mol, cfg.max_spec, rng), cfg, rng)
             pos = int(data.mol_known[mol])
-            neg = draw_decoys(self.allowed_mass, data.mol_mass[mol], cfg.k_known, cfg.ppm, rng)
+            neg = draw_decoys(self.allowed_mass, data.mol_mass[mol], kk, cfg.ppm, rng)
             neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
             neg[neg == pos] = -1
             s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, data.mol_mass[mol], kb, cfg.ppm, rng),
@@ -575,7 +580,7 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
             file's molecules: it has none."""
             s = sim.tokens(sim.train_rows(j, cfg.max_spec, rng), self.sim_cfg, rng)
             pos, mass = int(sim.mol_known[j]), float(sim.mol_mass[j])
-            neg = draw_decoys(self.allowed_mass, mass, cfg.k_known, cfg.ppm, rng)
+            neg = draw_decoys(self.allowed_mass, mass, kk, cfg.ppm, rng)
             neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
             neg[neg == pos] = -1
             s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, mass, kb, cfg.ppm, rng), elem=sim.mol_elem[j])
@@ -858,16 +863,19 @@ def run_model(model, b: dict, peaks: bool = False, levels: bool = False):
     return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks, levels)
 
 
-def mine_bank(model, z, e, pool, answer_fp, bank_fp, keep: int, max_sim: float = 0.9, chunk: int = 32):
+def mine_bank(model, z, e, pool, answer_fp, bank_fp, keep: int, max_sim: float = 0.9, chunk: int = 32, top: int | None = None):
     """--mine: of every query's pool of PubChem structures (rows of bank_fp, -1 where it has none), the `keep` the model
     ranks highest as it is now, by the score the lists read (the fingerprint's and the embedding's, each over its spread
     in that query's pool). A structure whose Tanimoto to the answer is above max_sim is never kept: it is a tautomer of
     it, or the answer under another key, and the loss would teach the model to push the answer down. No gradient flows.
     Gives the rows kept ([n, keep], -1 where the pool held fewer) and the share of them the model puts above the
-    answer, which is the number to watch: it falls as the model learns to tell them apart."""
+    answer, which is the number to watch: it falls as the model learns to tell them apart. top: only that many of the
+    `keep` are the model's (the first columns); the others are drawn at random from the rest of the pool (any structure
+    of it but the answer's twin, which the loss masks), as without mining (--mine-known)."""
     import torch
 
     out = torch.full((len(pool), keep), -1, dtype=pool.dtype, device=pool.device)
+    top = keep if top is None else max(0, min(int(top), keep))
     above = []
     with torch.no_grad():
         for i in range(0, len(pool), chunk):
@@ -889,19 +897,25 @@ def mine_bank(model, z, e, pool, answer_fp, bank_fp, keep: int, max_sim: float =
 
             sf, se = spread(s_fp), spread(s_emb)
             both = (s_fp / sf[:, None] + s_emb / se[:, None]).masked_fill(~ok, float("-inf"))
-            k = min(keep, both.shape[1])
-            top, idx = both.topk(k, dim=1)
-            fin = torch.isfinite(top)
+            k = min(top, both.shape[1])
+            best, idx = both.topk(k, dim=1)
+            fin = torch.isfinite(best)
             out[i : i + chunk, :k] = torch.gather(p, 1, idx).masked_fill(~fin, -1)
+            if keep > top:                                    # the rest at random, of what the model did not choose
+                free = (p >= 0).scatter(1, idx, torch.zeros_like(fin)) if k else (p >= 0)
+                r = torch.rand(p.shape, device=p.device).masked_fill(~free, -1.0)
+                kr = min(keep - top, p.shape[1])
+                rv, ridx = r.topk(kr, dim=1)
+                out[i : i + chunk, top : top + kr] = torch.gather(p, 1, ridx).masked_fill(rv < 0, -1)
             a_fp = (ans * zz).sum(-1)
             a_emb = (model.mol_embed(ans).float() * ee).sum(-1)
             answer = a_fp / sf + a_emb / se
-            above.append(((top > answer[:, None]) & fin).float().sum() / fin.float().sum().clamp(min=1.0))
+            above.append(((best > answer[:, None]) & fin).float().sum() / fin.float().sum().clamp(min=1.0))
     return out, (torch.stack(above).mean() if above else z.new_zeros(()))
 
 
 def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None, mine: bool = False,
-           mine_sim: float = 0.9):
+           mine_sim: float = 0.9, mine_known: int = 0):
     import torch
     import torch.nn.functional as F
 
@@ -921,7 +935,14 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
                 negb, mined = mine_bank(model, z, e, negb, known_fp[b["pos"].clamp(min=0)], bank_fp, cfg.k_bank, mine_sim)
             else:                                                # the warm-up: the pool's first k_bank, drawn at random
                 negb = negb[:, : cfg.k_bank]
-        cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
+        neg, mined_known = b["neg"], None
+        if neg.shape[1] > cfg.k_known:                           # --mine-known: the same for the known decoys
+            if mine_known > 0:
+                neg, mined_known = mine_bank(model, z, e, neg, known_fp[b["pos"].clamp(min=0)], known_fp, cfg.k_known, mine_sim,
+                                             top=mine_known)
+            else:
+                neg = neg[:, : cfg.k_known]
+        cand = torch.cat([b["pos"].unsqueeze(1), neg], 1)
         packed = known_fp[cand.clamp(min=0)]
         valid = cand >= 0
         if negb.shape[1] and len(bank_fp):
@@ -952,6 +973,8 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     parts = {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
     if mined is not None:
         parts["mine"] = mined
+    if mined_known is not None:
+        parts["mine_known"] = mined_known
     if unfolded:     # every folded level against the answer's fingerprint folded as much: the Morgan fingerprint of that size
         each = []
         for logit in extra["levels"]:
@@ -1260,7 +1283,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
           sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None,
-          finish: bool = False, mine_pool: int = 0, mine_sim: float = 0.9) -> dict:
+          finish: bool = False, mine_pool: int = 0, mine_sim: float = 0.9, mine_known_pool: int = 0,
+          mine_known_share: float = 0.5) -> dict:
     """finish: no training. The best checkpoint a fold copy cut short left in OUT (enc_fold.pt, the same options) is
     scored as the end of a run is: the margin, the panel, enc_fold.json; metrics.csv is kept and gets its last row."""
     import torch
@@ -1327,6 +1351,11 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                          "and --k-bank is above 0")
     if not 0.0 < mine_sim <= 1.0:
         raise ValueError("--mine-sim is a Tanimoto: above 0 and at most 1")
+    if mine_known_pool and mine_known_pool <= cfg.k_known:
+        raise ValueError(f"--mine-known is the pool the {cfg.k_known} known decoys are chosen from: it is more than --k-known")
+    if not 0.0 < mine_known_share <= 1.0:
+        raise ValueError("--mine-known-share is the share of the known decoys the model chooses: above 0 and at most 1")
+    known_top = max(1, round(cfg.k_known * mine_known_share)) if mine_known_pool else 0
     if cfg.body_lr < 0 or cfg.freeze < 0 or train_eval < 0 or patience < 0:
         raise ValueError("body_lr, freeze, train_eval and patience are not negative")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
@@ -1339,7 +1368,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             f"every peak's token says its code and the piece's composition, weight {cfg.subs_weight:g}")
     simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
     held = data.read_parts(folds, h_parts) == h_part if hold else None
-    stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra, bank=mine_pool)
+    stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra, bank=mine_pool, known=mine_known_pool)
     train_fp = known_fp                                        # what `pos` and `neg` of a batch are rows of
     if stream.ext_pool is not None:
         train_fp = torch.cat([known_fp, torch.from_numpy(simulated.extra_fp).to(dev)])
@@ -1392,6 +1421,10 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         log(f"mined decoys: {mine_pool} PubChem structures of the window drawn a query, of which the {cfg.k_bank} this model ranks "
             f"highest are its decoys, from step {cfg.warmup:,} on (none with a Tanimoto above {mine_sim:g} to the answer). The log line "
             "`mined above the answer` is the share of them the model puts above the answer: it falls as it learns to tell them apart")
+    if mine_known_pool:
+        log(f"mined known decoys: {mine_known_pool} known structures of the window drawn a query; of the {cfg.k_known} decoys, the "
+            f"{known_top} this model ranks highest and {cfg.k_known - known_top} of the others at random, from step {cfg.warmup:,} on "
+            f"(none of the chosen with a Tanimoto above {mine_sim:g} to the answer); the log line says `known above the answer`")
     if stream.p is not None:
         share = float(data.mol_np[stream.pool].mean())
         log(f"natural products: {share:.1%} of the pool, drawn {cfg.np_weight:g} times as often: "
@@ -1510,7 +1543,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             g["lr"] = lr * (body_scale if g["body"] else 1.0)
         b = to_device(batch, dev)
         loss, parts = losses(model, b, train_fp, bank_fp, bit_w, cfg, amp, hard_fp,
-                             mine=bool(mine_pool) and step >= cfg.warmup, mine_sim=mine_sim)
+                             mine=bool(mine_pool) and step >= cfg.warmup, mine_sim=mine_sim,
+                             mine_known=known_top if step >= cfg.warmup else 0)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1542,6 +1576,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                 + (f" unf {agg['unf'] / n:.4f}" if "unf" in agg else "")
                 + (f" code {agg['code'] / n:.3f} comp {agg['comp'] / n:.4f}" if "code" in agg else "")
                 + (f" | mined above the answer {agg['mine'] / n:.2f}" if "mine" in agg else "")
+                + (f" | known above the answer {agg['mine_known'] / n:.2f}" if "mine_known" in agg else "")
                 + f" | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
                 + (f" | {skipped} batches skipped" if skipped else ""))
             record(kind="train", step=step, minutes=round(elapsed / 60, 2), lr=float(lr), loss=agg["total"] / n, fp=agg["fp"] / n,
@@ -1566,6 +1601,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
            "parameters": params, "seed": seed, "batches_skipped": skipped, "stopped": stopped}
     if mine_pool:
         res["mine"] = {"pool": int(mine_pool), "keep": int(cfg.k_bank), "max_sim": float(mine_sim), "from_step": int(cfg.warmup)}
+    if mine_known_pool:
+        res["mine_known"] = {"pool": int(mine_known_pool), "keep": int(cfg.k_known), "chosen": int(known_top),
+                             "max_sim": float(mine_sim), "from_step": int(cfg.warmup)}
     if stream.ext_pool is not None:
         res["sim_extra"] = {"asked": float(sim_extra), "share": float(stream.p_ext), "structures": int(len(stream.ext_pool))}
     if copy == "fold":
@@ -1645,6 +1683,9 @@ def cli(argv=None) -> None:
     t.add_argument("--mine", type=int, default=0,
                    help="PubChem structures drawn per query, of which the --k-bank the model ranks highest are its decoys")
     t.add_argument("--mine-sim", type=float, default=0.9, help="--mine: never a decoy whose Tanimoto to the answer is above this")
+    t.add_argument("--mine-known", type=int, default=0,
+                   help="known structures drawn per query, of which --mine-known-share of the --k-known decoys are the ones the model ranks highest")
+    t.add_argument("--mine-known-share", type=float, default=0.5, help="--mine-known: the share of the known decoys the model chooses (the rest at random)")
     t.add_argument("--until", type=int, default=0, help="copy all: stop at this step, with its checkpoint (the step the fold copy chose)")
     t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
     t.add_argument("--hold-draws", type=int, default=4, help="conditions written for every held molecule (the first: its offline query)")
@@ -1667,7 +1708,8 @@ def cli(argv=None) -> None:
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
               sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file,
-              finish=a.finish, mine_pool=a.mine, mine_sim=a.mine_sim)
+              finish=a.finish, mine_pool=a.mine, mine_sim=a.mine_sim, mine_known_pool=a.mine_known,
+              mine_known_share=a.mine_known_share)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":

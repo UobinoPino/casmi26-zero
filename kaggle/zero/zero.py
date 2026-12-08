@@ -84,7 +84,7 @@ HOLD = False                                                                # la
 CONDS = 1                                                                   # conditions lane 5 writes a molecule from (1: the whole ensemble's bits alone)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
 GEN = "casmi26-zero-gen"                                                    # the generator's dataset
-GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5
+GEN_HOURS = 1.5                                                             # of HOURS, what is kept for lane 5 (ship_zero.sh --gen-hours)
 INSIDE = LIST == "chain5"                                                   # lane 5 inside chain4: the writings join the set D, the rankers read them
 LANE5 = LIST == "gen" or LIST.endswith("g") or INSIDE                       # a list with lane 5: gen, chain5, or another list's name and a g
 BASE = None if LIST == "gen" else "chain4" if INSIDE else LIST[:-1] if LANE5 else LIST   # the list casmi26.zero.infer writes (None: none)
