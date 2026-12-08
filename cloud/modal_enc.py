@@ -248,6 +248,13 @@ def train(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_
         steps = int(base["steps"])
         print(f"as many steps as the base run: {steps:,}", flush=True)
     if run.exists():
+        if (run / "enc_fold.pt").exists() and not again:
+            # Modal starts the function again from its first line when it preempts the container: the attempt before this one
+            # left its best checkpoint and its curves on the volume, and training from step 0 would throw them away
+            print(f"MODAL: runs/enc-{name} holds the best checkpoint of an attempt that was cut short (Modal preempted its container "
+                  "and started the function again): it is scored as --finish scores it, nothing is trained again (--again trains "
+                  "the run from step 0)", flush=True)
+            return _finish(name, args, select, have)
         shutil.rmtree(run)
     run.mkdir(parents=True)
     (run / "modal.json").write_text(json.dumps({"name": name, "args": args, "gpu": GPU, "steps": steps, "minutes": minutes,
@@ -283,7 +290,12 @@ def finish_run(name: str, args: str = "", select: int = 1500) -> dict:
     if not (run / "enc_fold.pt").exists():
         raise SystemExit(f"MODAL FAILED: runs/enc-{name} has no checkpoint (enc_fold.pt): the run never reached its first evaluation")
     print(f"GPU: {_gpu()}", flush=True)
-    have = _bundle()
+    return _finish(name, args, select, _bundle())
+
+
+def _finish(name: str, args: str, select: int, have: dict) -> dict:
+    """The best checkpoint of runs/enc-NAME scored as the end of a run (finish_run, and train after a preemption)."""
+    run = VOL / "runs" / f"enc-{name}"
     rc = _run(_command(run, args, 0.0, 0, 8.0, select) + ["--finish"], run / "fold.log")
     volume.commit()
     if rc:

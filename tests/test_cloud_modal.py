@@ -213,6 +213,27 @@ def test_a_run_cut_short_is_finished_from_its_best_checkpoint(made, capsys):
         m.finish_run("never", TINY)
 
 
+def test_a_preempted_run_started_again_is_finished_not_trained_over(made, capsys):
+    """Modal starts the function again from its first line when it preempts the container: the checkpoint the cut
+    attempt left is scored, not wiped by a training from step 0."""
+    m, vol = made["m"], made["vol"]
+    m.train("pre", f"{TINY} --train-eval 10", steps=8, eval_minutes=1e9, select=20)
+    run = vol / "runs" / "enc-pre"
+    whole = json.loads((run / "enc_fold.json").read_text())
+    for f in ("enc_fold.json", "panel_pred_fold.npz", "panel_ranks_fold.csv", "zab.txt"):   # what the preempted attempt leaves
+        (run / f).unlink()
+    step = torch.load(run / "enc_fold.pt", map_location="cpu", weights_only=False)["step"]
+    capsys.readouterr()
+    got = m.train("pre", f"{TINY} --train-eval 10", steps=8, eval_minutes=1e9, select=20)   # the same call, made again by Modal
+    said = capsys.readouterr().out
+    assert "an attempt that was cut short" in said and "finished from its checkpoint of step" in said
+    assert got["best_step"] == whole["best_step"] == step                                   # the checkpoint the attempt left
+    assert json.loads((run / "enc_fold.json").read_text())["stopped"] == "finished" and (run / "zab.txt").exists()
+    (run / "enc_fold.json").unlink()
+    again = m.train("pre", f"{TINY} --train-eval 10", steps=8, eval_minutes=1e9, select=20, again=True)   # --again: from step 0
+    assert again["steps"] == 8 and "an attempt that was cut short" not in capsys.readouterr().out
+
+
 def test_the_all_copy_trains_the_fold_runs_options_up_to_its_chosen_step(made, capsys, monkeypatch):
     m, vol = made["m"], made["vol"]
     m.train("full", f"{TINY} --unfold 2 --train-eval 10", steps=12, eval_minutes=0.0, select=20)
