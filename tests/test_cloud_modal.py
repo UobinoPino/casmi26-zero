@@ -213,6 +213,48 @@ def test_a_run_cut_short_is_finished_from_its_best_checkpoint(made, capsys):
         m.finish_run("never", TINY)
 
 
+def test_the_all_copy_trains_the_fold_runs_options_up_to_its_chosen_step(made, capsys, monkeypatch):
+    m, vol = made["m"], made["vol"]
+    m.train("full", f"{TINY} --unfold 2 --train-eval 10", steps=12, eval_minutes=0.0, select=20)
+    run = vol / "runs" / "enc-full"
+    fold = json.loads((run / "enc_fold.json").read_text())
+    before = {f: (run / f).read_bytes() for f in ("enc_fold.pt", "enc_fold.json", "metrics.csv")}
+    plan = m.all_plan(run)
+    assert plan == {"args": f"{TINY} --unfold 2 --train-eval 10", "steps": 12, "minutes": 0.0, "until": fold["best_step"]}
+    got = m.train_all("full")
+    assert got["step"] == got["until"] == fold["best_step"]
+    state = torch.load(run / "enc_all.pt", map_location="cpu", weights_only=False)
+    assert state["copy"] == "all" and state["step"] == fold["best_step"] and state["cfg"] == torch.load(
+        run / "enc_fold.pt", map_location="cpu", weights_only=False)["cfg"]          # what cluster/zero_ens.sh checks
+    assert json.loads((run / "enc_all.json").read_text())["copy"] == "all" and (run / "all.log").exists()
+    assert not (run / "all").exists() and before == {f: (run / f).read_bytes() for f in before}   # the fold copy untouched
+    assert "the all copy at step" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="all copy already"):
+        m.train_all("full")
+    # another volume: no modal.json, no enc_fold.json; the options said on the command line
+    with pytest.raises(SystemExit, match="modal.json"):
+        m.all_plan(vol / "runs" / "enc-none")
+    with pytest.raises(SystemExit, match="--until"):
+        m.all_plan(vol / "runs" / "enc-none", TINY, steps=10)
+    assert m.all_plan(vol / "runs" / "enc-none", TINY, steps=10, until=4)["until"] == 4
+    with pytest.raises(SystemExit, match="past"):
+        m.all_plan(run, until=50)
+    calls = []
+
+    class Fn:
+        def spawn(self, *a):
+            calls.append(a)
+            return types.SimpleNamespace(object_id="fc-2")
+
+    monkeypatch.setattr(m, "train_all", Fn())
+    m.main("e2bsub", copy="all")
+    assert calls == [("e2bsub", "", 0, 0.0, 0, False)] and "trains its all copy" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="fold or all"):
+        m.main("e2bsub", copy="every")
+    with pytest.raises(SystemExit, match="not with --copy all"):
+        m.main("e2bsub", copy="all", finish=True)
+
+
 def _watch():
     spec = importlib.util.spec_from_file_location("watch_under_test", ROOT / "cloud" / "watch.py")
     w = importlib.util.module_from_spec(spec)

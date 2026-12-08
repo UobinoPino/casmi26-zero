@@ -232,7 +232,7 @@ def test_the_recipe_trains_both_copies_and_the_all_copy_stops_where_asked(made):
 
     every = encoder.train(cache, out, "all", minutes=0, steps=60, workers=2, cfg=cfg, device="cpu", eval_minutes=0.0, log_every=20,
                           hard=tmp / "hard", folds=made["w"]["folds"], until=3)
-    assert 3 <= every["steps"] < 60                                                         # stopped at the first checkpoint past step 3
-    assert encoder.pick(out) is not None and (out / "enc_all.pt").exists()
+    assert every["steps"] == 3                                                              # stopped at step 3 itself
+    assert encoder.pick(out).name == "enc_all_step0000003.pt" and (out / "enc_all.pt").exists()
     old = {k: v for k, v in state["cfg"].items() if k not in ("k_hard", "np_weight", "hide_inst", "pair")}
     assert encoder.Config(**old).pair == 0 and hasattr(encoder.build_model(encoder.Config(**old)), "body")   # a model saved before the options

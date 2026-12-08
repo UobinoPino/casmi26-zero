@@ -25,6 +25,13 @@ A run cut short (its container cancelled, its time out) keeps on the volume its 
     modal run --detach -e ENV cloud/modal_enc.py --name NAME --finish --args "...the run's own..."
 scores that checkpoint as the end of a run does (the margin, the panel, enc_fold.json, zab.txt), in a few minutes.
 
+The all copy (the model Kaggle reads: every molecule, the panel's too) of a fold copy trained here:
+    modal run --detach -e ENV cloud/modal_enc.py --name NAME --copy all
+the fold copy's own options and schedule (runs/enc-NAME/modal.json), stopped at the very step the fold copy chose
+(enc_fold.json): it costs what the fold copy cost up to that step. It writes runs/enc-NAME/enc_all.pt, enc_all.json and
+all.log, which cluster/zero_ens.sh puts in the whole's enc_all.pt once they are home. Without the fold run on this
+volume (another account, the bundle alone): --args "...the run's own..." --steps N --until STEP.
+
 While it trains   runs/enc-NAME/metrics.csv on the volume grows a row at every log line and every evaluation (the
                   volume is committed every minute): python cloud/watch.py NAME draws it on the laptop. The run stops
                   early, keeping its best checkpoint and scoring the panel with it, when the Modal dict CONTROL says
@@ -91,10 +98,11 @@ def _bundle() -> dict:
     return {**have, "base": json.loads(base.read_text()) if base.exists() else None}
 
 
-def _command(out: Path, args: str, minutes: float, steps: int, eval_minutes: float, select: int, stop_file: Path | None = None) -> list[str]:
+def _command(out: Path, args: str, minutes: float, steps: int, eval_minutes: float, select: int, stop_file: Path | None = None,
+             copy: str = "fold") -> list[str]:
     extra = shlex.split(args.replace("BUNDLE", str(LOCAL)))
     return [sys.executable, "-m", "casmi26.zero.encoder", "train", "--cache", str(LOCAL / "cache"), "--out", str(out),
-            "--copy", "fold", "--minutes", f"{minutes:g}", "--steps", str(steps), "--workers", str(WORKERS),
+            "--copy", copy, "--minutes", f"{minutes:g}", "--steps", str(steps), "--workers", str(WORKERS),
             "--eval-minutes", f"{eval_minutes:g}", "--select", str(select), *(["--stop-file", str(stop_file)] if stop_file else []), *extra]
 
 
@@ -290,14 +298,97 @@ def finish_run(name: str, args: str = "", select: int = 1500) -> dict:
     return {"name": name, "best_step": res.get("best_step"), "best_score": res.get("best_score")}
 
 
+def all_plan(run: Path, args: str = "", steps: int = 0, minutes: float = 0.0, until: int = 0) -> dict:
+    """How the all copy of the fold run in `run` trains: the run's own options and schedule (modal.json), up to the step
+    its fold copy chose (enc_fold.json); what is given here wins."""
+    meta = json.loads((run / "modal.json").read_text()) if (run / "modal.json").exists() else {}
+    fold = json.loads((run / "enc_fold.json").read_text()) if (run / "enc_fold.json").exists() else {}
+    if not args and not meta:
+        raise SystemExit(f"MODAL FAILED: no runs/{run.name}/modal.json on the volume to read the fold run's options from: "
+                         "give them (--args \"...\" --steps N --until STEP)")
+    args = args or str(meta.get("args", ""))
+    if not steps and not minutes:
+        steps, minutes = int(meta.get("steps") or 0), float(meta.get("minutes") or 0.0)
+        if not steps and fold.get("steps"):     # a fold run on a time budget: its steps, so that the schedule is the same on any GPU
+            steps, minutes = int(fold["steps"]), 0.0
+        if not steps and not minutes:
+            raise SystemExit(f"MODAL FAILED: the schedule of {run.name} is not known: --steps N (the fold run's)")
+    until = int(until or fold.get("best_step") or 0)
+    if until <= 0:
+        raise SystemExit(f"MODAL FAILED: no runs/{run.name}/enc_fold.json says which step the fold copy chose: --until STEP")
+    if steps and until > steps:
+        raise SystemExit(f"MODAL FAILED: --until {until:,} is past the run's {steps:,} steps")
+    return {"args": args, "steps": steps, "minutes": minutes, "until": until}
+
+
+@app.function(gpu=GPU, cpu=CPUS, memory=MEMORY_MB, timeout=23 * 3600, volumes={str(VOL): volume})
+def train_all(name: str, args: str = "", steps: int = 0, minutes: float = 0.0, until: int = 0, again: bool = False) -> dict:
+    """The all copy of a fold run: every molecule, the run's options and schedule, stopped at the step its fold copy chose."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name) or name == "base":
+        raise SystemExit(f"MODAL FAILED: {name!r} is not a run name (letters, digits, _; not base)")
+    run = VOL / "runs" / f"enc-{name}"
+    if (run / "enc_all.pt").exists() and not again:
+        raise SystemExit(f"MODAL FAILED: runs/enc-{name} has its all copy already (enc_all.pt; --again to train it once more)")
+    plan = all_plan(run, args, steps, minutes, until)
+    print(f"GPU: {_gpu()}", flush=True)
+    _bundle()
+    out = run / "all"                                  # the all copy's checkpoints; the fold copy's files are not touched
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    (out / "enc_fold.json").write_text(json.dumps({"best_step": plan["until"]}) + "\n")   # what `pick` reads
+    (run / "modal_all.json").write_text(json.dumps({"name": name, **plan, "gpu": GPU, "started": time.strftime("%Y-%m-%d %H:%M:%S")}, indent=1))
+    budget = f", {plan['minutes']:g} minutes" if plan["minutes"] else ""
+    print(f"all copy of {name}: a schedule of {plan['steps']:,} steps{budget}, stopped at step {plan['until']:,} (the fold copy's "
+          f"choice); options: {plan['args']}", flush=True)
+    volume.commit()
+    stop_file = Path("/tmp") / f"stop-{name}"
+    stop_file.unlink(missing_ok=True)
+    with _Watch(name, stop_file):
+        rc = _run(_command(out, plan["args"], plan["minutes"], plan["steps"], 1e6, 1500, stop_file, copy="all") + ["--until", str(plan["until"])],
+                 run / "all.log")
+    if rc == 0:
+        rc = _run([sys.executable, "-m", "casmi26.zero.encoder", "pick", "--out", str(out)], run / "all.log")
+    if rc or not (out / "enc_all.pt").exists():
+        volume.commit()
+        raise SystemExit(f"MODAL FAILED: the all copy (exit {rc}); its log is runs/enc-{name}/all.log on the volume")
+    res = json.loads((out / "enc_all.json").read_text())
+    got = int(torch_step(out / "enc_all.pt"))
+    for f in ("enc_all.pt", "enc_all.json"):
+        shutil.copyfile(out / f, run / f"{f}.tmp")
+        (run / f"{f}.tmp").replace(run / f)
+    shutil.rmtree(out)                                 # the other checkpoints: nothing reads them
+    volume.commit()
+    print(f"MODAL done: runs/enc-{name}/enc_all.pt, the all copy at step {got:,} (the fold copy chose {plan['until']:,}; "
+          f"{res['minutes']:.0f} minutes)" + ("" if got == plan["until"] else " | NOT the fold copy's step (stopped from the laptop?)"), flush=True)
+    return {"name": name, "step": got, "until": plan["until"], "minutes": res["minutes"]}
+
+
+def torch_step(path: Path) -> int:
+    import torch
+
+    return int(torch.load(path, map_location="cpu", weights_only=False)["step"])
+
+
 @app.local_entrypoint()
 def main(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_minutes: float = 8.0, again: bool = False,
-         wait: bool = False, finish: bool = False):
-    fn, call_args = (finish_run, (name, args, 1500)) if finish else (train, (name, args, minutes, steps, eval_minutes, 1500, again))
+         wait: bool = False, finish: bool = False, copy: str = "fold", until: int = 0):
+    if copy not in ("fold", "all"):
+        raise SystemExit(f"--copy is fold or all, not {copy!r}")
+    if copy == "all" and finish:
+        raise SystemExit("--finish scores a fold copy cut short: not with --copy all")
+    if until and copy != "all":
+        raise SystemExit("--until is for --copy all")
+    if copy == "all":
+        fn, call_args = train_all, (name, args, steps, minutes, until, again)
+    else:
+        fn, call_args = (finish_run, (name, args, 1500)) if finish else (train, (name, args, minutes, steps, eval_minutes, 1500, again))
     if wait:                                       # attached: the run lives as long as this terminal's connection
         print(fn.remote(*call_args))
         return
     call = fn.spawn(*call_args)
-    print(f"MODAL spawned: {name} {'is finished' if finish else 'trains'} in Modal's cloud (call {call.object_id}); this terminal may be closed. Its curves: "
-          f"python cloud/watch.py {name}; its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its results, at the "
-          f"end: runs/enc-{name}/ on the volume {VOLUME} (zab.txt, fold.log)", flush=True)
+    what = "trains its all copy" if copy == "all" else "is finished" if finish else "trains"
+    files = "enc_all.pt, enc_all.json, all.log" if copy == "all" else "zab.txt, fold.log"
+    curves = "" if copy == "all" else f" Its curves: python cloud/watch.py {name};"
+    print(f"MODAL spawned: {name} {what} in Modal's cloud (call {call.object_id}); this terminal may be closed.{curves} its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its results, at the "
+          f"end: runs/enc-{name}/ on the volume {VOLUME} ({files})", flush=True)

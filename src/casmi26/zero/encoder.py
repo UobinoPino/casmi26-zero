@@ -67,8 +67,9 @@ Copies  --copy fold trains on the split's `train` molecules only: the panel and 
         scored once at the end, out of fold, and its predictions are saved for the next stages.
         --copy all trains on everything for the same time and keeps a checkpoint at every evaluation: `pick` then
         takes the one nearest to the step the fold copy chose. It is the model for Kaggle: no offline number of it
-        means anything. With --until STEP it stops at the first checkpoint at or after that step (the fold copy's
-        choice, when the fold copy trained first): the hours after it would be thrown away.
+        means anything. With --until STEP it stops at that very step and writes its checkpoint there (the fold copy's
+        choice, when the fold copy trained first): `pick` then takes exactly the step the fold copy chose, and the
+        hours after it are not spent.
 Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the training molecules: the copy also leaves out,
         as answers and as decoys, the trainable molecules of part P of N, and at the end writes what it predicts for
         them (held_cond.npz: for every one the bits it would show a generator, casmi26.zero.gen.condition_from_logits,
@@ -1455,6 +1456,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             d = min(cfg.ema, (1 + step) / (10 + step))
             for pe, pm in zip(ema.parameters(), model.parameters()):
                 pe.lerp_(pm, 1 - d)
+        if until and copy == "all" and step >= until:         # the fold copy's own step: the checkpoint `end` writes is that one
+            log(f"step {step:,} is the step asked for ({until:,}): the all copy stops here")
+            break
         for k, v in parts.items():
             agg[k] = agg.get(k, 0.0) + float(v)
         agg["total"] = agg.get("total", 0.0) + float(loss.detach())
@@ -1479,9 +1483,6 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         if time.time() - last_eval >= eval_minutes * 60:
             evaluate("eval")
             last_eval = time.time()
-            if until and copy == "all" and step >= until:     # the checkpoint the fold copy's choice asks for is written
-                log(f"step {step:,} is past the step asked for ({until:,}): the all copy stops here")
-                break
             if patience and len(sel) and since_best >= patience:
                 stopped = "patience"
                 log(f"stop: {patience} evaluations without a better margin score (best {best['score']:.4f} at step {best['step']:,}): "
@@ -1568,7 +1569,7 @@ def cli(argv=None) -> None:
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
     t.add_argument("--subs", default=None, help="the substructure labels of casmi26.zero.subs (with --subs-weight)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
-    t.add_argument("--until", type=int, default=0, help="copy all: stop at the first checkpoint at or after this step")
+    t.add_argument("--until", type=int, default=0, help="copy all: stop at this step, with its checkpoint (the step the fold copy chose)")
     t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
     t.add_argument("--hold-draws", type=int, default=4, help="conditions written for every held molecule (the first: its offline query)")
     t.add_argument("--log-every", type=int, default=200, help="a line of the log every so many steps")
