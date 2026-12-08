@@ -405,9 +405,10 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("net,adducts,uniq,synth") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("net,adducts,uniq,synth,swap,d2,lib") == after.STEPS and after.parse("net,net") == ("net",)
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
-    with pytest.raises(ValueError, match="--after names steps among net, adducts, uniq, synth, not \\['sink'\\]"):
+    assert after.parse("lib,swap,d2,synth") == ("synth", "swap", "d2", "lib")
+    with pytest.raises(ValueError, match="--after names steps among net, adducts, uniq, synth, swap, d2, lib, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
@@ -498,3 +499,52 @@ def test_no_step_adds_or_takes_a_structure(tmp_path):
         assert sorted(out[i]["smiles"]) == sorted(g["smiles"]) and list(out[i].columns) == list(g.columns)
         assert out[i].loc[g.index].equals(g)                                     # the very rows, in another order
     assert [x.split(":")[0] for x in after.lines(info)] == ["ZINFER after net", "ZINFER after uniq", "ZINFER after synth", "ZINFER after (net, uniq, synth)"]
+
+
+def with_scores(g: pd.DataFrame, scores: dict) -> pd.DataFrame:
+    """The list with the scorers' columns of swap: {column: values in the list's order}."""
+    for c in after.SWAP_COLS:
+        g[c] = list(scores.get(c, np.zeros(len(g))))[: len(g)]
+    return g
+
+
+def test_the_scorers_agreement_the_derivative_second_and_the_library_first(tmp_path):
+    up = {c: [0.0, 0.5, 1.0, 2.0] for c in after.SWAP_COLS}                       # every scorer prefers the last ones
+    lists = {
+        0: with_scores(a_list([("CCO", 0.4), ("CCCC", 0.3), ("COC", 0.2), ("OCC", 0.1)]), dict(up)),       # COC: same formula, all agree
+        1: with_scores(a_list([("CCO", 0.4), ("CCCC", 0.3), ("COC", 0.2)]), {**up, "x": [0.0, 0.5, -1.0]}),   # x does not agree
+        2: with_scores(a_list([("CCO", 0.4, "K", 0.83), ("CCCC", 0.3), ("COC", 0.2)]), dict(up)),      # the library knows it
+        3: with_scores(a_list([("CCO", 0.4), ("CCCC", 0.3), ("CCCCO", 0.2)]), dict(up)),               # no candidate of its formula
+    }
+    out, info = after.apply("swap", lists, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["COC", "CCO", "CCCC", "OCC"], 1: ["CCO", "CCCC", "COC"], 2: ["CCO", "CCCC", "COC"], 3: ["CCO", "CCCC", "CCCCO"]}
+    assert info["swap"]["read"] == 3 and info["swap"]["agreed"] == 1 and info["firsts_changed"] == 1
+    many = {i: with_scores(a_list([("CCO", 0.5), ("COC", 0.1 + 0.01 * i)]), {c: [0.0, 1.0] for c in after.SWAP_COLS}) for i in range(20)}
+    out, info = after.apply("swap", many, None, tmp_path, ADDUCTS, N_TEST)
+    moved = sorted(i for i, g in out.items() if g["smiles"].iloc[0] == "COC")
+    assert moved == list(range(20 - after.SWAP_MAX, 20)) and info["swap"]["agreed"] == 20      # the ones believed most
+
+    lists = {
+        0: a_list([("a", 0.5), ("b", 0.2), ("c", 0.1), ("d", 0.05, "D")]),                       # its derivative goes second
+        1: a_list([("a", 0.5), ("b", 0.2, "D"), ("c", 0.1), ("d", 0.05, "D")]),                  # already second
+        2: a_list([("a", 0.5, "K", 0.85), ("b", 0.2), ("c", 0.1), ("d", 0.05, "D")]),            # the library knows it
+        3: a_list([("a", 0.5), ("b", 0.2), ("c", 0.1), ("d", 0.001, "D")]),                       # believed least: not taken
+        4: a_list([("a", 0.5), ("b", 0.2), ("c", 0.1)]),                                         # no derivative
+    }
+    out, info = after.apply("d2", lists, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["a", "d", "b", "c"], 1: ["a", "b", "c", "d"], 2: ["a", "b", "c", "d"], 3: ["a", "b", "c", "d"], 4: ["a", "b", "c"]}
+    assert info["d2"]["with_a_derivative"] == 3 and info["d2"]["taken"] == 2 and info["firsts_changed"] == 0
+
+    lists = {
+        0: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.90), ("c", 0.1, "K", 0.97)]),               # the best match goes first
+        1: a_list([("a", 0.5, "K", 0.97), ("b", 0.2, "K", 0.974)]),                              # within the margin: stays
+        2: a_list([("a", 0.5, "P"), ("b", 0.2, "K", 0.94)]),                                     # under LIB_FROM
+        3: a_list([("a", 0.5, "K", 0.96), ("b", 0.2, "K", 0.99), ("c", 0.1, "D")]),
+    }
+    out, info = after.apply("lib", lists, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["c", "a", "b"], 1: ["a", "b"], 2: ["a", "b"], 3: ["b", "a", "c"]}
+    assert info["lib"]["over"] == 3 and info["lib"]["first_was"] == {"K": 1, "P": 1} and info["firsts_changed"] == 2
+    said = after.lines(info)
+    assert said[0] == "ZINFER after lib: 3 lists have a library match of 0.95 or more; it went first in 2 of them (the first was of K 1, P 1)"
+    for i, g in lists.items():                                                         # the very rows, in another order
+        assert out[i].loc[g.index].equals(g)

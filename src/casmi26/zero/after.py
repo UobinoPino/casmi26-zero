@@ -29,16 +29,28 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            file holds, that COCONUT does not list, that Enveda did not file as a natural product and whose NP-likeness
            is zero or less goes to the end of the list: from any place when only Enveda's synthetic library measured
            it, from the second place on otherwise.
+  swap     the first place by the members' agreement. Each candidate carries what the scorers the rankers read say of
+           it on their own: the encoder's fingerprint score (fp), its embedding's cosine (emb), the simulator s and the
+           reader X (x). When every one of them rates a candidate further down the list above the first one, and the
+           two have the same formula, the scorers agree against the ranker: that candidate goes first and the first one
+           second. Only on lists the library does not recognise (no candidate with lib_best of SWAP_LIB or more), the
+           nearest such candidate, and at most SWAP_MAX lists of the file, those whose candidate the gate believed most.
+  d2       the second place for a derivative. On a list the library does not recognise (no candidate with lib_best of
+           D2_LIB or more) the gate's best derivative of a known structure (set D) goes to the second place when it is
+           further down; the lists whose derivative the gate believed most, D2_SHARE of those that have one.
+  lib      the first place to the library. The candidate the reference spectra match best, when that match is LIB_FROM
+           or more and better than the first one's by more than LIB_MARGIN, goes first; the others keep their order.
 
 No step adds a structure to a list or takes one away: only the order changes, and a list no step has anything to say
 about keeps the gate's order. A candidate's score starts as the logarithm of the probability the gate gave it (the
 number the list is ordered by), so a first place the gate is sure of takes strong evidence to move, and
 one it was unsure of moves easily. A first place the library recognises (lib_best of FIRM or more) never moves. The steps
 run in this order whatever order they are named in: net and adducts add to the score, uniq reads the probabilities the
-score then stands for, synth moves places last.
+score then stands for, synth moves places; then swap, d2 and lib move single candidates, lib last.
 
 The ideas are those of the public notebooks of the competition (a network inside the test, an adduct-pattern prior, a
-uniqueness constraint, the demotion of the synthetic library); the code, the features, the classifiers and the way the
+uniqueness constraint, the demotion of the synthetic library, the rank-1 swap by the neural scorers' agreement, an
+analogue at the second place, the lock of a library match); the code, the features, the classifiers and the way the
 evidence joins the gate's probabilities are written here, and nothing of theirs is read. None of the steps can be
 measured on the bench (its molecules are not one file of relatives, and all of them are in the training file): the
 board says what each is worth, next to the list without it.
@@ -53,7 +65,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("net", "adducts", "uniq", "synth")       # the order they run in
+STEPS = ("net", "adducts", "uniq", "synth", "swap", "d2", "lib")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -77,6 +89,14 @@ NBITS = 1024        # ... the width of the structure's count fingerprint
 SAME = 0.8          # uniq: how sure it is that two molecules of a file do not share a structure
 ROUNDS = 2
 
+SWAP_COLS = ("fp", "emb", "s", "x")   # swap: the scorers that must all rate the candidate above the first one
+SWAP_LIB = 0.825    # ... not on a list with a candidate the library matches this well
+SWAP_MAX = 15       # ... at most this many lists of a file
+D2_LIB = 0.80       # d2: not on a list with a candidate the library matches this well
+D2_SHARE = 0.5      # ... the share of the lists with a derivative whose derivative goes to the second place
+LIB_FROM = 0.95     # lib: the library's match that takes the first place
+LIB_MARGIN = 0.005  # ... when it beats the first candidate's own match by more than this
+
 
 def _say(text: str, start: float | None) -> None:
     print(f"[{time.time() - start:7.1f}s] {text}" if start is not None else text, flush=True)
@@ -91,6 +111,7 @@ class State:
         """final: the column the lists are ordered by, the logarithm of the probability the gate gave each candidate."""
         self.ids = sorted(lists)
         self.smiles, self.key, self.key14, self.score, self.lib, self.kind, self.mass = {}, {}, {}, {}, {}, {}, {}
+        self.cols: dict = {}          # swap: what each scorer of SWAP_COLS says of each candidate (NaN: nothing)
         for i in self.ids:
             g = lists[i]
             s = g[final].to_numpy(np.float64) if final in g else np.full(len(g), np.nan)
@@ -104,6 +125,7 @@ class State:
             self.mass[i] = float(np.clip(p.sum(), FLOOR, 1.0))           # what the gate gave the listed candidates together
             self.lib[i] = g["lib_best"].to_numpy(np.float64) if "lib_best" in g else np.full(len(g), np.nan)
             self.kind[i] = g["set"].astype(object).tolist() if "set" in g else ["K"] * len(g)
+            self.cols[i] = {c: g[c].to_numpy(np.float64) if c in g else np.full(len(g), np.nan) for c in SWAP_COLS}
         self.order = {i: np.arange(len(self.smiles[i])) for i in self.ids}      # the list now, as places of the first list
         self.fixed = {i: bool(len(self.lib[i]) and np.isfinite(self.lib[i][0]) and self.lib[i][0] >= FIRM) for i in self.ids}
 
@@ -537,6 +559,110 @@ def synth(state: State, pack: Path, table: dict | None = None) -> dict:
             "lists_changed": int(lists_changed), "firsts_changed": int(firsts)}
 
 
+# ---- swap, d2, lib: single candidates moved -----------------------------------------------------------------------------
+def _move(state: State, i: int, at: int, to: int) -> None:
+    """The candidate at place `at` of list i goes to place `to`; the others keep their order."""
+    order = list(state.order[i])
+    c = order.pop(at)
+    order.insert(to, c)
+    state.order[i] = np.array(order, dtype=state.order[i].dtype)
+
+
+def _lib_max(state: State, i: int) -> float:
+    lib = state.lib[i]
+    return float(np.nanmax(lib)) if len(lib) and np.isfinite(lib).any() else float("nan")
+
+
+def _formula(smiles: str) -> str | None:
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem import rdMolDescriptors
+
+    RDLogger.DisableLog("rdApp.*")
+    mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) and smiles else None
+    return rdMolDescriptors.CalcMolFormula(mol) if mol is not None else None
+
+
+def swap(state: State, cols=SWAP_COLS, lib_from: float = SWAP_LIB, most: int = SWAP_MAX) -> dict:
+    """The first place to the nearest candidate of the same formula that every scorer of cols rates above it (the first
+    one goes second), on the lists without a library match of lib_from or more; at most `most` lists, those whose
+    candidate the gate believed most."""
+    found = []                                         # (the gate's chance of the candidate, list, place)
+    read = 0
+    for i in state.ids:
+        order = state.order[i]
+        if len(order) < 2 or state.fixed[i]:
+            continue
+        top = _lib_max(state, i)
+        if np.isfinite(top) and top >= lib_from:
+            continue
+        read += 1
+        lead = order[0]
+        have = [state.cols[i][c] for c in cols]
+        if not all(np.isfinite(v[lead]) for v in have):
+            continue
+        formula = _formula(state.smiles[i][lead])
+        if formula is None:
+            continue
+        prob = state.prob(i)
+        for place in range(1, len(order)):
+            c = order[place]
+            if all(np.isfinite(v[c]) and v[c] > v[lead] for v in have) and _formula(state.smiles[i][c]) == formula:
+                found.append((float(prob[c]), i, place))
+                break
+    found.sort(key=lambda x: -x[0])
+    for _, i, place in found[:most]:
+        _move(state, i, place, 0)
+    return {"read": int(read), "agreed": int(len(found)), "moved": int(min(len(found), most)), "most": int(most),
+            "lib": lib_from, "scorers": list(cols), "firsts_changed": int(min(len(found), most)),
+            "lists_changed": int(min(len(found), most))}
+
+
+def d2(state: State, lib_from: float = D2_LIB, share: float = D2_SHARE) -> dict:
+    """The gate's best derivative to the second place, on the lists without a library match of lib_from or more: the
+    share of the lists with a derivative whose derivative the gate believed most (those already first or second count
+    among them and stay)."""
+    found = []                                         # (the gate's chance of the derivative, list, place)
+    for i in state.ids:
+        order = state.order[i]
+        top = _lib_max(state, i)
+        if len(order) < 3 or (np.isfinite(top) and top >= lib_from):
+            continue
+        places = [p for p in range(len(order)) if state.kind[i][order[p]] == "D"]
+        if places:
+            found.append((float(state.prob(i)[order[places[0]]]), i, places[0]))
+    found.sort(key=lambda x: -x[0])
+    take = int(np.ceil(share * len(found)))
+    moved = 0
+    for _, i, place in found[:take]:
+        if place >= 2:
+            _move(state, i, place, 1)
+            moved += 1
+    return {"with_a_derivative": int(len(found)), "taken": int(take), "lib": lib_from, "share": share,
+            "lists_changed": int(moved), "firsts_changed": 0}
+
+
+def lib(state: State, start: float = LIB_FROM, margin: float = LIB_MARGIN) -> dict:
+    """The first place to the candidate the library matches best, when that match is `start` or more and beats the
+    first candidate's by more than `margin`."""
+    over, moved, kinds = 0, 0, {}
+    for i in state.ids:
+        order = state.order[i]
+        if not len(order):
+            continue
+        lib_now = state.lib[i][order]
+        known = np.where(np.isfinite(lib_now), lib_now, -np.inf)
+        place = int(np.argmax(known))
+        if known[place] < start:
+            continue
+        over += 1
+        if place > 0 and known[place] > known[0] + margin:
+            kinds[state.kind[i][order[0]]] = kinds.get(state.kind[i][order[0]], 0) + 1
+            _move(state, i, place, 0)
+            moved += 1
+    return {"over": int(over), "start": start, "margin": margin, "lists_changed": int(moved), "firsts_changed": int(moved),
+            "first_was": dict(sorted(kinds.items()))}
+
+
 # ---- all of them -------------------------------------------------------------------------------------------------------
 def parse(text) -> tuple:
     """The steps named in 'net,uniq' (or a list), in the order they run. An unknown name is an error."""
@@ -580,8 +706,14 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
                 info[step] = adducts(state, store, Path(pack), adduct_names, procs, failed, start)
             elif step == "uniq":
                 info[step] = uniq(state)
-            else:
+            elif step == "synth":
                 info[step] = synth(state, Path(pack))
+            elif step == "swap":
+                info[step] = swap(state)
+            elif step == "d2":
+                info[step] = d2(state)
+            else:
+                info[step] = lib(state)
             _say(f"after {step}: done", start)
         except Exception as err:  # noqa: BLE001
             state.score, state.order = keep
@@ -619,6 +751,17 @@ def lines(info: dict) -> list[str]:
         elif step == "uniq":
             out.append(f"ZINFER after uniq: {d['structures_in_several_lists']:,} structures are in more than one list, {d['first_in_several_lists']:,} "
                        f"are first in more than one; another molecule's belief counts at {d['same']}: {d['firsts_changed']:,} first places changed")
+        elif step == "swap":
+            out.append(f"ZINFER after swap: {d['read']:,} lists without a library match of {d['lib']:g} or more; on {d['agreed']:,} of them "
+                       f"{', '.join(d['scorers'])} all rate a candidate of the same formula above the first: {d['moved']:,} first places "
+                       f"changed (at most {d['most']})")
+        elif step == "d2":
+            out.append(f"ZINFER after d2: {d['with_a_derivative']:,} lists without a library match of {d['lib']:g} or more have a derivative; "
+                       f"the {d['taken']:,} whose derivative the gate believed most take it second: {d['lists_changed']:,} lists changed")
+        elif step == "lib":
+            was = ", ".join(f"{k} {v}" for k, v in d["first_was"].items())
+            out.append(f"ZINFER after lib: {d['over']:,} lists have a library match of {d['start']:g} or more; it went first in "
+                       f"{d['firsts_changed']:,} of them" + (f" (the first was of {was})" if was else ""))
         else:
             out.append(f"ZINFER after synth: {d['synthetic_in_the_file']:,} molecules of the training file read as synthetic; "
                        f"{d['sunk_only_enveda']:,} candidates only Enveda's synthetic library measured and {d['sunk_public']:,} of the public "
