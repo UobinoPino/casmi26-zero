@@ -1198,7 +1198,10 @@ def gpu_memory(dev) -> str:
 def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0, workers: int = 8, seed: int = 0,
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
-          sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None) -> dict:
+          sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None,
+          finish: bool = False) -> dict:
+    """finish: no training. The best checkpoint a fold copy cut short left in OUT (enc_fold.pt, the same options) is
+    scored as the end of a run is: the margin, the panel, enc_fold.json; metrics.csv is kept and gets its last row."""
     import torch
 
     if copy not in ("fold", "all"):
@@ -1254,6 +1257,10 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         if cfg.subs_weight or cfg.pair:
             raise ValueError("body dreams has neither the substructure head (--subs-weight) nor the pair attention (--pair)")
         cfg = replace(cfg, dreams=dreams_skeleton(dreams))
+    if finish and copy != "fold":
+        raise ValueError("--finish scores the best checkpoint of a fold copy")
+    if finish and not (Path(out) / "enc_fold.pt").exists():
+        raise ValueError(f"--finish needs the checkpoint the run left: no enc_fold.pt in {out}")
     if cfg.body_lr < 0 or cfg.freeze < 0 or train_eval < 0 or patience < 0:
         raise ValueError("body_lr, freeze, train_eval and patience are not negative")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
@@ -1332,6 +1339,14 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             f"{model.net.n_layers} layers {model.net.d_model} wide), pretrained; its learning rate {cfg.body_lr:g} x the heads', "
             f"as pretrained for the first {cfg.freeze:,} steps")
     model = model.to(dev)
+    left = None
+    if finish:                                                 # the run that was cut short: its best weights, its options
+        left = torch.load(out / "enc_fold.pt", map_location=dev, weights_only=False)
+        if left.get("cfg") != asdict(cfg):
+            diff = sorted(k for k in set(left.get("cfg", {})) | set(asdict(cfg)) if left.get("cfg", {}).get(k) != asdict(cfg).get(k))
+            raise ValueError(f"--finish: the checkpoint in {out} was trained with other options ({', '.join(diff)}): give the run's own --args")
+        model.load_state_dict(left["model"])
+        log(f"finish: the checkpoint of step {left['step']:,} in {out} is scored, nothing is trained")
     ema = copylib.deepcopy(model).requires_grad_(False)
     freq = torch.zeros(cfg.nbits, device=dev)
     rows = torch.from_numpy(data.mol_known[stream.pool]).to(dev)
@@ -1360,7 +1375,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
     metrics = out / "metrics.csv"         # the curves, a row at a time: read while the run trains
     cols = ("kind", "step", "minutes", "lr", "loss", "fp", "emb", "bit", "elem", "unf", "margin", "margin_fp", "margin_emb",
             "margin_known", "train", "best")
-    metrics.write_text(",".join(cols) + "\n")
+    if not (finish and metrics.exists()):                       # a run that is finished keeps its curves
+        metrics.write_text(",".join(cols) + "\n")
 
     def record(**v) -> None:
         with metrics.open("a") as f:
@@ -1411,7 +1427,9 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                    margin_emb=point.get("emb"), margin_known=point.get("known"), train=point.get("train"), best=best["score"])
         model.train()
 
-    for batch in batches:
+    if left is not None:
+        step, stopped = int(left["step"]), "finished"
+    for batch in batches if left is None else ():
         elapsed = time.time() - t0
         progress = min(1.0, max(elapsed / budget if budget > 0 else 0.0, step / steps if steps else 0.0))
         if progress >= 1.0:
@@ -1544,6 +1562,7 @@ def cli(argv=None) -> None:
     t.add_argument("--train-eval", type=int, default=0, help="at every evaluation, the MRR@25 of this many training molecules too (metrics.csv)")
     t.add_argument("--patience", type=int, default=0, help="stop after this many evaluations without a better margin score")
     t.add_argument("--stop-file", default=None, help="stop as soon as this file exists")
+    t.add_argument("--finish", action="store_true", help="no training: score the best checkpoint a cut fold copy left in --out (its own options)")
     t.add_argument("--sim", default=None, help="the folder of casmi26.zero.simspec (with --sim-share)")
     t.add_argument("--sim-extra", type=float, default=0.0, help="the chance, at most, of a simulated structure outside the known ones (simspec --extra)")
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
@@ -1570,7 +1589,8 @@ def cli(argv=None) -> None:
                 setattr(cfg, name, getattr(a, name))
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
-              sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file)
+              sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file,
+              finish=a.finish)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":

@@ -131,3 +131,21 @@ def test_patience_and_the_stop_file_end_a_run_as_its_time_does(world):
     with pytest.raises(ValueError, match="--body dreams"):
         zenc.train(world["cache"], world["tmp"] / "x", "fold", minutes=0, steps=1, workers=0, cfg=zenc.Config(**TINY),
                    device="cpu", dreams=world["ssl"])
+
+
+def test_a_dreams_run_cut_short_is_finished_from_its_checkpoint(world):
+    out = world["tmp"] / "cutd"
+    whole = zenc.train(world["cache"], out, "fold", minutes=0, steps=5, workers=0, cfg=zenc.Config(**TINY, body="dreams"),
+                       device="cpu", eval_minutes=1e9, select=20, dreams=world["ssl"])
+    (out / "enc_fold.json").unlink()
+    (out / "panel_pred_fold.npz").unlink()
+    res = zenc.train(world["cache"], out, "fold", minutes=0, steps=0, workers=0, cfg=zenc.Config(**TINY, body="dreams"),
+                     device="cpu", select=20, dreams=world["ssl"], finish=True)
+    assert res["stopped"] == "finished" and res["steps"] == res["best_step"] == whole["best_step"] == 5
+    assert abs(res["best_score"] - whole["best_score"]) < 1e-6 and (out / "panel_pred_fold.npz").exists()
+    with pytest.raises(ValueError, match="other options"):                       # the body's learning rate is an option of the run
+        zenc.train(world["cache"], out, "fold", minutes=0, steps=0, workers=0, cfg=zenc.Config(**TINY, body="dreams", body_lr=0.5),
+                   device="cpu", select=20, dreams=world["ssl"], finish=True)
+    with pytest.raises(ValueError, match="no enc_fold.pt"):
+        zenc.train(world["cache"], world["tmp"] / "none", "fold", minutes=0, steps=0, workers=0, cfg=zenc.Config(**TINY, body="dreams"),
+                   device="cpu", select=20, dreams=world["ssl"], finish=True)

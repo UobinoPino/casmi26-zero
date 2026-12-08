@@ -21,6 +21,9 @@ The run is spawned: `modal run --detach` returns at once and the training goes o
 the laptop's terminal or its connection (a training the laptop waited for was cancelled when its connection dropped).
 Its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its curves: python cloud/watch.py NAME. --wait keeps
 the terminal attached to the run as before (and the run then dies with the connection).
+A run cut short (its container cancelled, its time out) keeps on the volume its best checkpoint and its curves:
+    modal run --detach -e ENV cloud/modal_enc.py --name NAME --finish --args "...the run's own..."
+scores that checkpoint as the end of a run does (the margin, the panel, enc_fold.json, zab.txt), in a few minutes.
 
 While it trains   runs/enc-NAME/metrics.csv on the volume grows a row at every log line and every evaluation (the
                   volume is committed every minute): python cloud/watch.py NAME draws it on the laptop. The run stops
@@ -261,13 +264,40 @@ def train(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_
     return {"name": name, "steps": res["steps"], "minutes": res["minutes"], "best_score": res.get("best_score")}
 
 
+@app.function(gpu=GPU, cpu=CPUS, memory=MEMORY_MB, timeout=3600, volumes={str(VOL): volume})
+def finish_run(name: str, args: str = "", select: int = 1500) -> dict:
+    """A run cut short: its best checkpoint (runs/enc-NAME/enc_fold.pt) scored as the end of the run, nothing trained."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", name) or name == "base":
+        raise SystemExit(f"MODAL FAILED: {name!r} is not a run name (letters, digits, _; not base)")
+    run = VOL / "runs" / f"enc-{name}"
+    if (run / "enc_fold.json").exists():
+        raise SystemExit(f"MODAL FAILED: runs/enc-{name} is already whole on the volume: nothing to finish")
+    if not (run / "enc_fold.pt").exists():
+        raise SystemExit(f"MODAL FAILED: runs/enc-{name} has no checkpoint (enc_fold.pt): the run never reached its first evaluation")
+    print(f"GPU: {_gpu()}", flush=True)
+    have = _bundle()
+    rc = _run(_command(run, args, 0.0, 0, 8.0, select) + ["--finish"], run / "fold.log")
+    volume.commit()
+    if rc:
+        raise SystemExit(f"MODAL FAILED: the scoring (exit {rc}); its log is runs/enc-{name}/fold.log on the volume")
+    res = json.loads((run / "enc_fold.json").read_text())
+    lines = table(have["base"], res, name)
+    (run / "zab.txt").write_text("\n".join(lines) + "\n")
+    volume.commit()
+    for line in lines:
+        print(line, flush=True)
+    print(f"MODAL done: runs/enc-{name} finished from its checkpoint of step {res.get('best_step', 0):,}", flush=True)
+    return {"name": name, "best_step": res.get("best_step"), "best_score": res.get("best_score")}
+
+
 @app.local_entrypoint()
 def main(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_minutes: float = 8.0, again: bool = False,
-         wait: bool = False):
+         wait: bool = False, finish: bool = False):
+    fn, call_args = (finish_run, (name, args, 1500)) if finish else (train, (name, args, minutes, steps, eval_minutes, 1500, again))
     if wait:                                       # attached: the run lives as long as this terminal's connection
-        print(train.remote(name, args, minutes, steps, eval_minutes, 1500, again))
+        print(fn.remote(*call_args))
         return
-    call = train.spawn(name, args, minutes, steps, eval_minutes, 1500, again)
-    print(f"MODAL spawned: {name} trains in Modal's cloud (call {call.object_id}); this terminal may be closed. Its curves: "
+    call = fn.spawn(*call_args)
+    print(f"MODAL spawned: {name} {'is finished' if finish else 'trains'} in Modal's cloud (call {call.object_id}); this terminal may be closed. Its curves: "
           f"python cloud/watch.py {name}; its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its results, at the "
           f"end: runs/enc-{name}/ on the volume {VOLUME} (zab.txt, fold.log)", flush=True)

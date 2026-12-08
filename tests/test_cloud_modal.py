@@ -154,6 +154,9 @@ def test_the_run_is_spawned_so_the_laptop_may_go(made, capsys, monkeypatch):
     assert "MODAL spawned: e2ssub" in capsys.readouterr().out
     m.main("e2ssub", wait=True)
     assert calls[-1][0] == "remote"
+    monkeypatch.setattr(m, "finish_run", Fn())
+    m.main("dreams1", "--body dreams", finish=True)
+    assert calls[-1] == ("spawn", ("dreams1", "--body dreams", 1500))
 
 
 def test_without_a_bundle_it_says_how_to_put_one(made, tmp_path):
@@ -182,6 +185,32 @@ def test_stop_in_the_dict_ends_the_run_with_its_best_checkpoint(made, capsys):
     assert res["stopped"] == "asked" and got["steps"] < 100000 and "halt" in m.modal.Dict.asked
     assert (run / "panel_pred_fold.npz").exists() and (run / "zab.txt").exists()
     assert "stopped from the laptop" in capsys.readouterr().out
+
+
+def test_a_run_cut_short_is_finished_from_its_best_checkpoint(made, capsys):
+    m, vol = made["m"], made["vol"]
+    m.train("cut", f"{TINY} --train-eval 10", steps=8, eval_minutes=1e9, select=20)
+    run = vol / "runs" / "enc-cut"
+    whole = json.loads((run / "enc_fold.json").read_text())
+    pred = dict(np.load(run / "panel_pred_fold.npz", allow_pickle=False))
+    for f in ("enc_fold.json", "panel_pred_fold.npz", "panel_ranks_fold.csv", "zab.txt"):   # what a cancelled container leaves
+        (run / f).unlink()
+    rows = (run / "metrics.csv").read_text().count("\n")
+    with pytest.raises(SystemExit, match="scoring"):                   # other options: refused, the checkpoint untouched
+        m.finish_run("cut", f"{TINY} --d 48")
+    assert not (run / "enc_fold.json").exists()
+    got = m.finish_run("cut", f"{TINY} --train-eval 10", select=20)
+    res = json.loads((run / "enc_fold.json").read_text())
+    assert res["stopped"] == "finished" and res["steps"] == res["best_step"] == whole["best_step"] == got["best_step"]
+    assert abs(res["best_score"] - whole["best_score"]) < 1e-6
+    again = np.load(run / "panel_pred_fold.npz", allow_pickle=False)
+    assert np.array_equal(again["mol"], pred["mol"]) and np.allclose(again["z"].astype(np.float32), pred["z"].astype(np.float32), atol=1e-2)
+    assert (run / "metrics.csv").read_text().count("\n") == rows + 1 and (run / "zab.txt").exists()
+    assert "finished from its checkpoint of step 8" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="already whole"):
+        m.finish_run("cut", TINY)
+    with pytest.raises(SystemExit, match="no checkpoint"):
+        m.finish_run("never", TINY)
 
 
 def _watch():
