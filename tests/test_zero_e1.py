@@ -211,6 +211,67 @@ def test_the_attention_reads_the_mass_difference_it_says_it_reads(made):
     assert torch.isfinite(zh).all() and not torch.allclose(zh, z, atol=1e-4)                # a hidden instrument is read as none
 
 
+def test_the_mined_decoys_are_the_ones_this_model_ranks_highest(made):
+    """--mine: the stream draws a pool of PubChem structures, the loss keeps the k_bank the model ranks highest, a
+    near-twin of the answer is never kept, and none of it reaches the model: the checkpoint is what it would be anyway."""
+    cache, tmp = made["cache"], made["tmp"]
+    cfg = encoder.Config(**CFG)                                        # k_bank 6
+    data = encoder.Data(cache)
+    bank_fp = torch.from_numpy(np.load(cache / "bank_fp.npy"))
+    known_fp = torch.from_numpy(np.load(cache / "known_fp.npy"))
+
+    wide = encoder.make_stream(data, cfg, "fold", 0, bank=24)          # the pool is drawn, not the 6 of k_bank
+    narrow = encoder.make_stream(data, cfg, "fold", 0)
+    mols = [int(m) for m in wide.pool[:4]]
+    assert len(wide.sample(mols[0], np.random.default_rng(0))["negb"]) == 24
+    assert len(narrow.sample(mols[0], np.random.default_rng(0))["negb"]) == cfg.k_bank
+
+    samples = [wide.sample(m, np.random.default_rng(m)) for m in mols]
+    b = {k: torch.from_numpy(v) for k, v in encoder.collate(samples).items()}
+    model = encoder.build_model(cfg)
+    with torch.no_grad():
+        z, e, _ = encoder.run_model(model, b)
+    pool = b["negb"]
+    kept, above = encoder.mine_bank(model, z, e, pool, known_fp[b["pos"]], bank_fp, cfg.k_bank)
+    assert kept.shape == (len(mols), cfg.k_bank) and 0.0 <= float(above) <= 1.0
+    for i in range(len(mols)):
+        got = [int(x) for x in kept[i] if x >= 0]
+        assert len(set(got)) == len(got)                               # every structure once
+        assert set(got) <= {int(x) for x in pool[i] if x >= 0}          # out of that query's own pool
+
+    # they are the best of the pool by the score the lists read, with the near-twins of the answer left out
+    bits = zfp.unpack(bank_fp[pool[0].clamp(min=0)])
+    ans = zfp.unpack(known_fp[b["pos"][0] : b["pos"][0] + 1])[0]
+    with torch.no_grad():
+        s_fp = bits @ z[0].float()
+        s_emb = model.mol_embed(bits).float() @ e[0].float()
+    inter = bits @ ans
+    tani = inter / (bits.sum(-1) + ans.sum() - inter).clamp(min=1.0)
+    ok = (pool[0] >= 0) & (tani <= 0.9)
+    both = (s_fp / s_fp[ok].std() + s_emb / s_emb[ok].std()).masked_fill(~ok, float("-inf"))
+    want = {int(pool[0][j]) for j in both.topk(min(cfg.k_bank, int(ok.sum()))).indices}
+    assert {int(x) for x in kept[0] if x >= 0} == want
+
+    tight, _ = encoder.mine_bank(model, z, e, pool, known_fp[b["pos"]], bank_fp, cfg.k_bank, max_sim=0.0)
+    for i in range(len(mols)):                                          # with max_sim 0, only a disjoint fingerprint stays
+        own = zfp.unpack(known_fp[b["pos"][i] : b["pos"][i] + 1])[0]
+        for x in (int(v) for v in tight[i] if v >= 0):
+            assert float((zfp.unpack(bank_fp[x : x + 1])[0] * own).sum()) == 0.0
+
+    out = tmp / "mined"
+    res = encoder.train(cache, out, "fold", minutes=0, steps=12, workers=0, cfg=cfg, device="cpu", eval_minutes=1e9,
+                        select=20, log_every=4, mine_pool=24, folds=made["w"]["folds"])
+    assert res["mine"] == {"pool": 24, "keep": cfg.k_bank, "max_sim": 0.9, "from_step": cfg.warmup}
+    assert res["cfg"] == encoder.asdict(cfg) and "mine" not in res["cfg"]        # not part of the model
+    state = torch.load(out / "enc_fold.pt", map_location="cpu", weights_only=False)
+    encoder.build_model(encoder.Config(**state["cfg"])).load_state_dict(state["model"])
+    assert res["steps"] == 12
+    with pytest.raises(ValueError, match="more than --k-bank"):
+        encoder.train(cache, out, "fold", minutes=0, steps=1, workers=0, cfg=cfg, device="cpu", mine_pool=cfg.k_bank)
+    with pytest.raises(ValueError, match="Tanimoto"):
+        encoder.train(cache, out, "fold", minutes=0, steps=1, workers=0, cfg=cfg, device="cpu", mine_pool=24, mine_sim=0.0)
+
+
 def test_the_recipe_trains_both_copies_and_the_all_copy_stops_where_asked(made):
     cache, tmp = made["cache"], made["tmp"]
     cfg = encoder.Config(**CFG, k_hard=4, np_weight=3.0, hide_inst=0.15, pair=1)

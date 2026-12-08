@@ -20,6 +20,11 @@ More    five options, all off unless asked for (a model trained without them is 
         --np-weight W a natural product (COCONUT lists it, or RDKit's NP-likeness is above 0; --folds SPLIT says which)
                       is drawn W times as often as another molecule: the test is natural products
         --hide-inst P the instrument of a training query is hidden with chance P
+        --mine N      the PubChem decoys chosen by the model itself (hard negative mining): N structures of the
+                      molecule's window are drawn, the model scores them without gradient, and the --k-bank it ranks
+                      highest are the decoys, from the end of the warm-up on. Never one whose Tanimoto to the answer is
+                      above --mine-sim (0.9): that is a tautomer, or the answer under another key. It changes what the
+                      training sees, not the model: the checkpoint is the model it would be without it
         --pair 1      the attention of every layer reads the mass difference of every two peaks (a neutral loss), as a
                       Fourier series of it learnt per layer and head; the first token stands at the neutral mass
         --sim-share P with chance P a training query is not a measured molecule but a natural product of COCONUT that
@@ -478,12 +483,16 @@ def collate(samples: list[dict]) -> dict:
 
 
 def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | None = None, held: np.ndarray | None = None,
-                sim_extra: float = 0.0):
+                sim_extra: float = 0.0, bank: int = 0):
     """An endless stream of training batches (a torch IterableDataset: one independent stream per worker). sim: the
     simulated natural products a query is drawn from with the chance cfg.sim_share. held: one flag per molecule, the
     ones a part of a cross-fit leaves out (--hold): neither answers nor decoys. sim_extra: the chance, at most, that
-    a query is a simulated structure outside the known ones (their answers are rows after the known structures')."""
+    a query is a simulated structure outside the known ones (their answers are rows after the known structures').
+    bank: PubChem structures drawn per query, when more than cfg.k_bank are wanted (--mine: the pool the loss chooses
+    its decoys from)."""
     import torch
+
+    kb = max(int(cfg.k_bank), int(bank))
 
     class Stream(torch.utils.data.IterableDataset):
         def __init__(self):
@@ -554,7 +563,7 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
             neg = draw_decoys(self.allowed_mass, data.mol_mass[mol], cfg.k_known, cfg.ppm, rng)
             neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
             neg[neg == pos] = -1
-            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, data.mol_mass[mol], cfg.k_bank, cfg.ppm, rng),
+            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, data.mol_mass[mol], kb, cfg.ppm, rng),
                      elem=data.mol_elem[mol])
             if cfg.k_hard:
                 s["negh"] = self.hard(mol, rng)
@@ -569,7 +578,7 @@ def make_stream(data: Data, cfg: Config, copy: str, seed: int, sim: Simulated | 
             neg = draw_decoys(self.allowed_mass, mass, cfg.k_known, cfg.ppm, rng)
             neg = np.where(neg >= 0, self.allowed[np.maximum(neg, 0)], -1)
             neg[neg == pos] = -1
-            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, mass, cfg.k_bank, cfg.ppm, rng), elem=sim.mol_elem[j])
+            s.update(pos=pos, neg=neg, negb=draw_decoys(data.bank_mass, mass, kb, cfg.ppm, rng), elem=sim.mol_elem[j])
             if cfg.k_hard:
                 s["negh"] = np.full(cfg.k_hard, -1, np.int64)
             if data.sub_code is not None:    # the pieces of a simulated molecule were never cut: the batch keeps the keys, the loss skips them
@@ -849,7 +858,50 @@ def run_model(model, b: dict, peaks: bool = False, levels: bool = False):
     return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks, levels)
 
 
-def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None):
+def mine_bank(model, z, e, pool, answer_fp, bank_fp, keep: int, max_sim: float = 0.9, chunk: int = 32):
+    """--mine: of every query's pool of PubChem structures (rows of bank_fp, -1 where it has none), the `keep` the model
+    ranks highest as it is now, by the score the lists read (the fingerprint's and the embedding's, each over its spread
+    in that query's pool). A structure whose Tanimoto to the answer is above max_sim is never kept: it is a tautomer of
+    it, or the answer under another key, and the loss would teach the model to push the answer down. No gradient flows.
+    Gives the rows kept ([n, keep], -1 where the pool held fewer) and the share of them the model puts above the
+    answer, which is the number to watch: it falls as the model learns to tell them apart."""
+    import torch
+
+    out = torch.full((len(pool), keep), -1, dtype=pool.dtype, device=pool.device)
+    above = []
+    with torch.no_grad():
+        for i in range(0, len(pool), chunk):
+            p = pool[i : i + chunk]
+            bits = zfp.unpack(bank_fp[p.clamp(min=0)])                        # [c, pool, nbits]
+            ans = zfp.unpack(answer_fp[i : i + chunk])                        # [c, nbits]
+            inter = torch.einsum("cpn,cn->cp", bits, ans)
+            tani = inter / (bits.sum(-1) + ans.sum(-1, keepdim=True) - inter).clamp(min=1.0)
+            ok = (p >= 0) & (tani <= max_sim)
+            zz, ee = z[i : i + chunk].detach().float(), e[i : i + chunk].detach().float()
+            s_fp = torch.einsum("cpn,cn->cp", bits, zz)
+            s_emb = torch.einsum("cpd,cd->cp", model.mol_embed(bits).float(), ee)
+            w = ok.float()
+            n = w.sum(-1).clamp(min=2.0)
+
+            def spread(s):
+                mu = (s * w).sum(-1) / n
+                return (((s - mu[:, None]) ** 2 * w).sum(-1) / (n - 1)).sqrt().clamp(min=1e-6)
+
+            sf, se = spread(s_fp), spread(s_emb)
+            both = (s_fp / sf[:, None] + s_emb / se[:, None]).masked_fill(~ok, float("-inf"))
+            k = min(keep, both.shape[1])
+            top, idx = both.topk(k, dim=1)
+            fin = torch.isfinite(top)
+            out[i : i + chunk, :k] = torch.gather(p, 1, idx).masked_fill(~fin, -1)
+            a_fp = (ans * zz).sum(-1)
+            a_emb = (model.mol_embed(ans).float() * ee).sum(-1)
+            answer = a_fp / sf + a_emb / se
+            above.append(((top > answer[:, None]) & fin).float().sum() / fin.float().sum().clamp(min=1.0))
+    return out, (torch.stack(above).mean() if above else z.new_zeros(()))
+
+
+def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, hard_fp=None, mine: bool = False,
+           mine_sim: float = 0.9):
     import torch
     import torch.nn.functional as F
 
@@ -863,12 +915,18 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
         out = run_model(model, b, said, unfolded)
         z, e, el = out[:3]
         extra = out[3] if len(out) > 3 else {}
+        negb, mined = b["negb"], None
+        if negb.shape[1] > cfg.k_bank:                           # --mine: a pool was drawn, of which k_bank are decoys
+            if mine and len(bank_fp):
+                negb, mined = mine_bank(model, z, e, negb, known_fp[b["pos"].clamp(min=0)], bank_fp, cfg.k_bank, mine_sim)
+            else:                                                # the warm-up: the pool's first k_bank, drawn at random
+                negb = negb[:, : cfg.k_bank]
         cand = torch.cat([b["pos"].unsqueeze(1), b["neg"]], 1)
         packed = known_fp[cand.clamp(min=0)]
         valid = cand >= 0
-        if b["negb"].shape[1] and len(bank_fp):
-            packed = torch.cat([packed, bank_fp[b["negb"].clamp(min=0)]], 1)
-            valid = torch.cat([valid, b["negb"] >= 0], 1)
+        if negb.shape[1] and len(bank_fp):
+            packed = torch.cat([packed, bank_fp[negb.clamp(min=0)]], 1)
+            valid = torch.cat([valid, negb >= 0], 1)
         if hard is not None:
             packed = torch.cat([packed, hard], 1)
             valid = torch.cat([valid, b["negh"] >= 0], 1)
@@ -892,6 +950,8 @@ def losses(model, b: dict, known_fp, bank_fp, bit_w, cfg: Config, amp: bool, har
     l_el = F.mse_loss(el, b["elem"].float())
     total = l_fp + l_emb + cfg.bit_weight * l_bit + cfg.elem_weight * l_el
     parts = {"fp": l_fp.detach(), "emb": l_emb.detach(), "bit": l_bit.detach(), "elem": l_el.detach()}
+    if mined is not None:
+        parts["mine"] = mined
     if unfolded:     # every folded level against the answer's fingerprint folded as much: the Morgan fingerprint of that size
         each = []
         for logit in extra["levels"]:
@@ -1200,7 +1260,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
           cfg: Config | None = None, device: str | None = None, eval_minutes: float = 20.0, select: int = 1500,
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
           sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None,
-          finish: bool = False) -> dict:
+          finish: bool = False, mine_pool: int = 0, mine_sim: float = 0.9) -> dict:
     """finish: no training. The best checkpoint a fold copy cut short left in OUT (enc_fold.pt, the same options) is
     scored as the end of a run is: the margin, the panel, enc_fold.json; metrics.csv is kept and gets its last row."""
     import torch
@@ -1262,6 +1322,11 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError("--finish scores the best checkpoint of a fold copy")
     if finish and not (Path(out) / "enc_fold.pt").exists():
         raise ValueError(f"--finish needs the checkpoint the run left: no enc_fold.pt in {out}")
+    if mine_pool and (mine_pool <= cfg.k_bank or cfg.k_bank <= 0):
+        raise ValueError(f"--mine is the pool the {cfg.k_bank} PubChem decoys are chosen from: it is more than --k-bank, "
+                         "and --k-bank is above 0")
+    if not 0.0 < mine_sim <= 1.0:
+        raise ValueError("--mine-sim is a Tanimoto: above 0 and at most 1")
     if cfg.body_lr < 0 or cfg.freeze < 0 or train_eval < 0 or patience < 0:
         raise ValueError("body_lr, freeze, train_eval and patience are not negative")
     hard_fp = torch.from_numpy(data.read_hard(hard)) if cfg.k_hard else None   # in memory, not on the GPU: millions of decoys are gigabytes
@@ -1274,7 +1339,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             f"every peak's token says its code and the piece's composition, weight {cfg.subs_weight:g}")
     simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
     held = data.read_parts(folds, h_parts) == h_part if hold else None
-    stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra)
+    stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra, bank=mine_pool)
     train_fp = known_fp                                        # what `pos` and `neg` of a batch are rows of
     if stream.ext_pool is not None:
         train_fp = torch.cat([known_fp, torch.from_numpy(simulated.extra_fp).to(dev)])
@@ -1323,6 +1388,10 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             if copy == "fold" else own
         log(f"hard decoys: {cfg.k_hard} per molecule from a table of {len(hard_fp):,}; a molecule of the pool has {float(np.mean(free)):.1f} "
             f"to draw from, {float((free == 0).mean()):.1%} have none")
+    if mine_pool:
+        log(f"mined decoys: {mine_pool} PubChem structures of the window drawn a query, of which the {cfg.k_bank} this model ranks "
+            f"highest are its decoys, from step {cfg.warmup:,} on (none with a Tanimoto above {mine_sim:g} to the answer). The log line "
+            "`mined above the answer` is the share of them the model puts above the answer: it falls as it learns to tell them apart")
     if stream.p is not None:
         share = float(data.mol_np[stream.pool].mean())
         log(f"natural products: {share:.1%} of the pool, drawn {cfg.np_weight:g} times as often: "
@@ -1440,7 +1509,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         for g in opt.param_groups:
             g["lr"] = lr * (body_scale if g["body"] else 1.0)
         b = to_device(batch, dev)
-        loss, parts = losses(model, b, train_fp, bank_fp, bit_w, cfg, amp, hard_fp)
+        loss, parts = losses(model, b, train_fp, bank_fp, bit_w, cfg, amp, hard_fp,
+                             mine=bool(mine_pool) and step >= cfg.warmup, mine_sim=mine_sim)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -1471,6 +1541,7 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
                 f"elem {agg['elem'] / n:.4f}"
                 + (f" unf {agg['unf'] / n:.4f}" if "unf" in agg else "")
                 + (f" code {agg['code'] / n:.3f} comp {agg['comp'] / n:.4f}" if "code" in agg else "")
+                + (f" | mined above the answer {agg['mine'] / n:.2f}" if "mine" in agg else "")
                 + f" | {n / (now - last_log):.2f} steps/s | padded length {agg['tokens'] / n:.0f} | lr {lr:.2e}"
                 + (f" | {skipped} batches skipped" if skipped else ""))
             record(kind="train", step=step, minutes=round(elapsed / 60, 2), lr=float(lr), loss=agg["total"] / n, fp=agg["fp"] / n,
@@ -1493,6 +1564,8 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
 
     res = {"copy": copy, "steps": step, "minutes": round((time.time() - t0) / 60, 1), "curve": curve, "cfg": asdict(cfg),
            "parameters": params, "seed": seed, "batches_skipped": skipped, "stopped": stopped}
+    if mine_pool:
+        res["mine"] = {"pool": int(mine_pool), "keep": int(cfg.k_bank), "max_sim": float(mine_sim), "from_step": int(cfg.warmup)}
     if stream.ext_pool is not None:
         res["sim_extra"] = {"asked": float(sim_extra), "share": float(stream.p_ext), "structures": int(len(stream.ext_pool))}
     if copy == "fold":
@@ -1569,6 +1642,9 @@ def cli(argv=None) -> None:
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
     t.add_argument("--subs", default=None, help="the substructure labels of casmi26.zero.subs (with --subs-weight)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
+    t.add_argument("--mine", type=int, default=0,
+                   help="PubChem structures drawn per query, of which the --k-bank the model ranks highest are its decoys")
+    t.add_argument("--mine-sim", type=float, default=0.9, help="--mine: never a decoy whose Tanimoto to the answer is above this")
     t.add_argument("--until", type=int, default=0, help="copy all: stop at this step, with its checkpoint (the step the fold copy chose)")
     t.add_argument("--hold", default="", help="PART/PARTS: the fold copy also leaves out that part of the training molecules and writes what it says of them")
     t.add_argument("--hold-draws", type=int, default=4, help="conditions written for every held molecule (the first: its offline query)")
@@ -1591,7 +1667,7 @@ def cli(argv=None) -> None:
         train(a.cache, a.out, a.copy, a.minutes, a.steps, a.workers, a.seed, cfg, eval_minutes=a.eval_minutes, select=a.select,
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
               sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file,
-              finish=a.finish)
+              finish=a.finish, mine_pool=a.mine, mine_sim=a.mine_sim)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":
