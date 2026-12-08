@@ -813,7 +813,7 @@ def test_the_steps_after_the_gate(kaggle, monkeypatch):
 
     tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
     how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
-    with pytest.raises(ValueError, match="--after names steps among net, adducts, uniq, synth"):   # said before anything is read or written
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth"):   # said before anything is read or written
         infer.run(test, pack, tmp / "a_bad" / "submission.csv", after="net,sink", errors="raise", **how)
     with pytest.raises(ValueError, match="--after is for a list that goes through the gate"):
         infer.run(test, pack, tmp / "a_bad" / "submission.csv", which="known", after="net", errors="raise", **how)

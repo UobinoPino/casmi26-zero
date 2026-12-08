@@ -227,6 +227,18 @@ class Store:
 
         return Data.tokens(self, rows, cfg)                                  # the very code that reads the cache
 
+    def pform_labels(self) -> dict:
+        """The subformula of every peak (casmi26.zero.pform), read from the spectra as the training's were: Data.tokens
+        asks for them when an encoder reads them (pform 1). One process: the file is a few hundred molecules."""
+        from casmi26.zero import pform as zpf
+
+        start = time.time()
+        self.pf_peak, self.pf_hit, self.pf_row, info = zpf.label(self, procs=1, start=start)
+        info["minutes"] = round((time.time() - start) / 60.0, 2)
+        for line in zpf.lines(info, "query file"):
+            print(line, flush=True)
+        return info
+
     def query(self, lib: libev.Library, rows: np.ndarray) -> libev.Query:
         """The query as the library compares it (casmi26.zero.libev.Library.query, on this file's spectra)."""
         rows = np.asarray(rows, np.int64)
@@ -318,6 +330,8 @@ def encode_queries(store, queries: list, members: list, dev, ab, failed: list | 
     e = np.zeros((n, sum(c.emb for _, c in members)), np.float32)
     qmass = np.full(n, np.nan)
     reads = {c.max_tokens: c for _, c in reversed(members)}                    # the members' ways of reading a query
+    if any(getattr(c, "pform", 0) for _, c in members):
+        store.pf_always = True                         # every query carries its subformulas: a member without pform leaves them
     toks: dict = {cap: {} for cap in reads}
     for i in range(n):
         if not len(queries[i]):

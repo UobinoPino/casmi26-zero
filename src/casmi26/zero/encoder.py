@@ -58,6 +58,13 @@ More    five options, all off unless asked for (a model trained without them is 
                       decoy itself, so the checks on the margin and the panel read the windows they always read. A
                       structure of theirs is never drawn more often than a simulated natural product. Not an option
                       of the model: the checkpoint says nothing of it
+        --pform DIR   every peak also carries its subformula (casmi26.zero.pform, the folder it wrote: DIR/cache, and
+                      DIR/sim-fold or DIR/sim-all with --sim-share): the counts of the piece of the molecule's formula
+                      that explains it, the neutral loss (the formula less the piece) and whether one does, through a
+                      linear layer added to the peak's token; the formula itself on the first token. The formula is
+                      chosen from the spectra, the same way on the test (casmi26.zero.infer labels a query file itself),
+                      never read from the answer. MIST reads a peak as its subformula; here the m/z stays as it was and
+                      the subformula comes on top
         --body dreams the body is not ours but DreaMS's pretrained transformer (casmi26.zero.dreams; --dreams FILE, its
                       dreams_ssl.pt), fine-tuned with the heads and the losses of ours. A query's peaks are read as one
                       spectrum the way DreaMS's preprocessing makes one (the 60 strongest, the precursor first); the
@@ -91,7 +98,7 @@ Hold    --hold P/N (the fold copy only) is a part of a cross-fit over the traini
 
     python -m casmi26.zero.encoder train --cache CACHE --out OUT --copy fold [--minutes 300] [--workers 12]
         [--k-hard 24 --hard DIR] [--np-weight 3 --folds SPLIT] [--hide-inst 0.15] [--pair 1] [--until STEP]
-        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3] [--unfold 4]
+        [--sim-share 0.25 --sim DIR [--sim-extra 0.1]] [--subs DIR --subs-weight 0.3] [--unfold 4] [--pform DIR]
         [--body dreams --dreams dreams_ssl.pt --body-lr 0.1 --freeze 1000] [--train-eval 1500] [--patience 6] [--stop-file PATH]
         [--hold 0/2 --folds SPLIT [--hold-draws 4]]
     python -m casmi26.zero.encoder held --cache CACHE --folds SPLIT --hold 0/2 --members DIR DIR ... --out OUT
@@ -195,6 +202,7 @@ class Config:
     sim_share: float = 0.0    # the chance that a training query is a simulated natural product (casmi26.zero.simspec)
     subs_weight: float = 0.0  # the weight of the substructure head (casmi26.zero.subs); 0: no head at all
     unfold: int = 0           # levels of the folded fingerprint said before the 4,096 bits (MIST's unfolding); 0: one head
+    pform: int = 0            # 1: every peak also carries its subformula (casmi26.zero.pform), the first token the formula
     body: str = "own"         # "own": the transformer of this file; "dreams": DreaMS's, pretrained (casmi26.zero.dreams)
     dreams: str = ""          # body dreams: its architecture (dreams_skeleton), the weights being the checkpoint's
     body_lr: float = 1.0      # body dreams: its learning rate as a share of the heads'
@@ -216,6 +224,8 @@ class Data:
     """The cache of casmi26.zero.encdata, with what a query and a training sample need."""
 
     sub_code = sub_frag = sub_comp = None                      # the substructure labels (read_subs); a Simulated has none
+    pf_peak = pf_hit = pf_row = None                           # the subformulas of the peaks (read_pform)
+    pf_always = False                                          # tokens carry them whatever the configuration says (a query file)
 
     def __init__(self, cache: str | Path):
         cache = Path(cache)
@@ -271,6 +281,13 @@ class Data:
 
         self.sub_code, self.sub_frag, self.sub_comp = zsubs.read(folder, self)
         return json.loads((Path(folder) / "subs.json").read_text())
+
+    def read_pform(self, folder: str | Path) -> dict:
+        """The subformula of every peak and the formula of every spectrum (casmi26.zero.pform), for these spectra."""
+        from casmi26.zero import pform as zpf
+
+        self.pf_peak, self.pf_hit, self.pf_row = zpf.read(folder, self)
+        return json.loads((Path(folder) / "pform.json").read_text())
 
     def read_hard(self, hard: str | Path):
         """The table of casmi26.zero.hard: the packed fingerprints (returned: they live on the model's device), and here
@@ -343,13 +360,22 @@ class Data:
         # and holds no labels) reads the peaks as it always did
         labels = rng is not None and getattr(self, "sub_code", None) is not None
         codes, pieces = [], []
+        # the subformulas (casmi26.zero.pform): they are read from the spectra, not the answer, so every query has them
+        pf = bool(getattr(cfg, "pform", 0)) or bool(getattr(self, "pf_always", False))
+        if pf and getattr(self, "pf_peak", None) is None:
+            if not hasattr(self, "pform_labels"):
+                raise RuntimeError(f"the model reads the peaks' subformulas (pform) and {getattr(self, 'cache', 'these spectra')} has none: "
+                                   "--pform DIR (python -m casmi26.zero.pform)")
+            self.pform_labels()                                # a query file labels itself
+        pf_c, pf_l, pf_h, pf_f = [], [], [], None
         for r in rows:
             a, b = self.off[r], self.off[r + 1]
             mz = np.asarray(self.mz[a:b], np.float64)
             it = np.asarray(self.it[a:b], np.float32)
             prec = self.row_prec[r] * shift
             limit = cap
-            kept = np.arange(b - a) if labels else None        # which peaks of the row survive, for their labels
+            track = labels or pf
+            kept = np.arange(b - a) if track else None         # which peaks of the row survive, for their labels
             if rng is not None and len(mz):
                 mz = mz * (shift + rng.normal(0.0, 1e-6, len(mz)))
                 it = it * np.exp(rng.normal(0.0, 0.25, len(it))).astype(np.float32)
@@ -357,7 +383,7 @@ class Data:
                     keep = rng.random(len(mz)) > rng.uniform(0.0, 0.25)
                     keep[int(np.argmax(it))] = True
                     mz, it = mz[keep], it[keep]
-                    if labels:
+                    if track:
                         kept = kept[keep]
                 if len(mz) > 8 and rng.random() < 0.3:
                     limit = min(cap, int(rng.integers(8, 65)))
@@ -365,11 +391,20 @@ class Data:
             if len(mz) > limit:
                 top = np.argpartition(-it, limit - 1)[:limit]
                 mz, it = mz[top], it[top]
-                if labels:
+                if track:
                     kept = kept[top]
             if labels:
                 codes.append(np.asarray(self.sub_code[a:b], np.int64)[kept])
                 pieces.append(np.asarray(self.sub_frag[a:b], np.int64)[kept])
+            if pf:
+                whole = np.asarray(self.pf_row[r], np.float32)
+                piece = np.asarray(self.pf_peak[a:b], np.float32)[kept]
+                hit = np.asarray(self.pf_hit[a:b], np.float32)[kept]
+                pf_c.append(piece / ELEMENT_SCALE)
+                pf_l.append(np.clip(whole[None, :] - piece, 0, None) * hit[:, None] / ELEMENT_SCALE)
+                pf_h.append(hit)
+                if pf_f is None or not pf_f.any():
+                    pf_f = whole
             n = len(mz)
             mzs.append(mz); nls.append(prec - mz); its.append(it)
             ads.append(np.full(n, self.row_adduct[r])); ens.append(np.full(n, self.row_energy[r], np.float32))
@@ -382,6 +417,10 @@ class Data:
         if labels:
             out["scode"] = cat(codes)
             out["scomp"] = self.sub_comp[cat(pieces)]
+        if pf:
+            out["pf"] = np.concatenate([cat(pf_c), cat(pf_l), cat(pf_h)[:, None]], 1).astype(np.float32)
+            f = pf_f if pf_f is not None else np.zeros(len(ELEMENTS), np.float32)
+            out["pfp"] = np.append(f / ELEMENT_SCALE, float(f.any())).astype(np.float32)
         return out
 
 
@@ -476,6 +515,11 @@ def collate(samples: list[dict]) -> dict:
     for key in ("pos", "neg", "negb", "negh", "elem"):
         if key in samples[0]:
             out[key] = np.stack([s[key] for s in samples])
+    if "pf" in samples[0]:                                    # the subformulas: a padded peak has none
+        out["pf"] = np.zeros((n, width, samples[0]["pf"].shape[1]), np.float32)
+        out["pfp"] = np.stack([s["pfp"] for s in samples])
+        for i, s in enumerate(samples):
+            out["pf"][i, : len(s["mz"])] = s["pf"]
     if "scode" in samples[0]:                                 # the substructure labels: a padded peak has none
         out["scode"] = np.full((n, width), SUBS_IGNORE, np.int64)
         out["scomp"] = np.zeros((n, width, samples[0]["scomp"].shape[1]), np.int8)
@@ -724,6 +768,9 @@ def build_model(cfg: Config):
             self.inst = nn.Embedding(len(INSTRUMENTS) + (1 if cfg.sim_share > 0 else 0), d)   # one value more: a simulated spectrum
             self.energy = nn.Linear(3, d)
             self.first = nn.Linear(f + 1, d)
+            # the subformulas (pform): the piece, the loss and the flag on a peak; the formula and its flag on the first token
+            self.pf_peak = nn.Linear(2 * len(ELEMENTS) + 1, d) if cfg.pform else None
+            self.pf_first = nn.Linear(len(ELEMENTS) + 1, d) if cfg.pform else None
             self.cls = nn.Parameter(torch.zeros(d))
             self.norm_in = nn.LayerNorm(d)
             if cfg.pair:
@@ -738,7 +785,7 @@ def build_model(cfg: Config):
             phase = x.double().unsqueeze(-1) * self.freq
             return torch.cat([phase.sin(), phase.cos()], -1).float()
 
-        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False):
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False, pf=None, pfp=None):
             """(fingerprint logits [B, nbits], embedding [B, emb] of unit length, element counts [B, E]); with peaks or
             levels a fourth value, a dict: "peaks", (the code logits [B, T, 4], the composition [B, T, E']) of every
             peak; "levels", the logits of the folded fingerprints the unfolding says first, coarsest first."""
@@ -750,6 +797,11 @@ def build_model(cfg: Config):
             shown = (ins >= 0).unsqueeze(-1)                       # -1: the instrument is hidden (training only)
             x = x + self.adduct(ad) + self.inst(ins.clamp(min=0)) * shown + self.energy(torch.stack([known, e * known, e * e * known], -1))
             first = self.first(torch.cat([self.sinus(mass), (nspec.float() / 8).unsqueeze(-1)], -1)) + self.cls
+            if self.pf_peak is not None:
+                if pf is None or pfp is None:
+                    raise RuntimeError("the model reads the peaks' subformulas (pform 1) and the batch has none")
+                x = x + self.pf_peak(pf.float())
+                first = first + self.pf_first(pfp.float())
             x = self.norm_in(torch.cat([first.unsqueeze(1), x], 1))
             pad = torch.cat([torch.zeros_like(mask[:, :1]), ~mask], 1)
             if cfg.pair:
@@ -808,7 +860,7 @@ def build_model(cfg: Config):
             spec[:, 1 : k + 1, 1] = top_it
             return spec
 
-        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False):
+        def forward(self, mz, nl, it, ad, en, ins, mask, mass, nspec, peaks: bool = False, levels: bool = False, pf=None, pfp=None):
             if peaks:
                 raise RuntimeError("DreaMS's body has no substructure head: its tokens are not the query's peaks")
             _, hidden = self.net(self.spectrum(mz, nl, it, mask))
@@ -823,8 +875,8 @@ def build_model(cfg: Config):
     if cfg.body == "dreams":
         if not cfg.dreams:
             raise ValueError("body dreams needs DreaMS's architecture in cfg.dreams (dreams_skeleton of dreams_ssl.pt: --dreams FILE)")
-        if cfg.subs_weight or cfg.pair:
-            raise ValueError("body dreams has neither the substructure head (subs_weight) nor the pair attention (pair)")
+        if cfg.subs_weight or cfg.pair or getattr(cfg, "pform", 0):
+            raise ValueError("body dreams has neither the substructure head (subs_weight), the pair attention (pair) nor the subformulas (pform)")
         return DreamsEncoder()
     if cfg.body != "own":
         raise ValueError(f"body is 'own' or 'dreams', not {cfg.body!r}")
@@ -860,7 +912,8 @@ def to_device(batch: dict, dev) -> dict:
 
 
 def run_model(model, b: dict, peaks: bool = False, levels: bool = False):
-    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks, levels)
+    more = {"pf": b["pf"], "pfp": b["pfp"]} if "pf" in b else {}     # the subformulas: a model without pform leaves them
+    return model(b["mz"], b["nl"], b["it"], b["ad"], b["en"], b["ins"], b["mask"], b["mass"], b["nspec"], peaks, levels, **more)
 
 
 def mine_bank(model, z, e, pool, answer_fp, bank_fp, keep: int, max_sim: float = 0.9, chunk: int = 32, top: int | None = None):
@@ -1284,8 +1337,10 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
           log_every: int = 200, hard=None, folds=None, until: int = 0, sim=None, hold: str = "", hold_draws: int = 4,
           sim_extra: float = 0.0, subs=None, dreams=None, train_eval: int = 0, patience: int = 0, stop_file=None,
           finish: bool = False, mine_pool: int = 0, mine_sim: float = 0.9, mine_known_pool: int = 0,
-          mine_known_share: float = 0.5) -> dict:
-    """finish: no training. The best checkpoint a fold copy cut short left in OUT (enc_fold.pt, the same options) is
+          mine_known_share: float = 0.5, pform=None) -> dict:
+    """pform: the folder of casmi26.zero.pform (its cache/ and, with simulated spectra, sim-COPY/): the model reads the
+    peaks' subformulas (cfg.pform = 1).
+    finish: no training. The best checkpoint a fold copy cut short left in OUT (enc_fold.pt, the same options) is
     scored as the end of a run is: the margin, the panel, enc_fold.json; metrics.csv is kept and gets its last row."""
     import torch
 
@@ -1336,6 +1391,12 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
         raise ValueError(f"body is 'own' or 'dreams', not {cfg.body!r}")
     if dreams is not None and cfg.body != "dreams":
         raise ValueError("--dreams FILE is DreaMS's weights for --body dreams")
+    if pform is not None:
+        cfg = replace(cfg, pform=1)
+    if cfg.pform and pform is None:
+        raise ValueError("pform 1 needs the subformulas of the peaks (--pform DIR, python -m casmi26.zero.pform)")
+    if cfg.pform and cfg.body != "own":
+        raise ValueError("--pform is for the body of this file (body own)")
     if cfg.body == "dreams":
         if dreams is None:
             raise ValueError("body dreams needs DreaMS's pretrained weights (--dreams FILE: the dreams_ssl.pt of python -m casmi26.zero.dreams convert)")
@@ -1367,6 +1428,15 @@ def train(cache, out, copy: str = "fold", minutes: float = 300.0, steps: int = 0
             f"{said['explained_by_intensity']:.1%} of the intensity, {said['pieces_per_molecule']:.1f} pieces a molecule; a linear head on "
             f"every peak's token says its code and the piece's composition, weight {cfg.subs_weight:g}")
     simulated = Simulated(sim, data, copy) if cfg.sim_share > 0 else None
+    if cfg.pform:
+        said = data.read_pform(Path(pform) / "cache")
+        log(f"subformulas ({pform}): {said['with_a_formula']:,} of {said['molecules']:,} molecules with a formula"
+            + (f" (the answer's for {said['right']:.1%})" if "right" in said else "")
+            + f"; {said['explained_by_count']:.1%} of the peaks, {said['explained_by_intensity']:.1%} of the intensity explained")
+        if simulated is not None:
+            said = simulated.read_pform(Path(pform) / f"sim-{copy}")
+            log(f"subformulas of the simulated spectra: {said['with_a_formula']:,} of {said['molecules']:,} molecules with a formula, "
+                f"{said['explained_by_intensity']:.1%} of the intensity explained")
     held = data.read_parts(folds, h_parts) == h_part if hold else None
     stream = make_stream(data, cfg, copy, seed, simulated, held, sim_extra, bank=mine_pool, known=mine_known_pool)
     train_fp = known_fp                                        # what `pos` and `neg` of a batch are rows of
@@ -1679,6 +1749,7 @@ def cli(argv=None) -> None:
     t.add_argument("--sim-extra", type=float, default=0.0, help="the chance, at most, of a simulated structure outside the known ones (simspec --extra)")
     t.add_argument("--hard", default=None, help="the table of casmi26.zero.hard (with --k-hard)")
     t.add_argument("--subs", default=None, help="the substructure labels of casmi26.zero.subs (with --subs-weight)")
+    t.add_argument("--pform", default=None, help="the subformulas of casmi26.zero.pform: every peak carries its own (the model's pform 1)")
     t.add_argument("--folds", default=None, help="the split (with --np-weight: it says which molecules are natural products)")
     t.add_argument("--mine", type=int, default=0,
                    help="PubChem structures drawn per query, of which the --k-bank the model ranks highest are its decoys")
@@ -1709,7 +1780,7 @@ def cli(argv=None) -> None:
               log_every=a.log_every, hard=a.hard, folds=a.folds, until=a.until, sim=a.sim, hold=a.hold, hold_draws=a.hold_draws,
               sim_extra=a.sim_extra, subs=a.subs, dreams=a.dreams, train_eval=a.train_eval, patience=a.patience, stop_file=a.stop_file,
               finish=a.finish, mine_pool=a.mine, mine_sim=a.mine_sim, mine_known_pool=a.mine_known,
-              mine_known_share=a.mine_known_share)
+              mine_known_share=a.mine_known_share, pform=a.pform)
     elif a.cmd == "held":
         held_whole(a.cache, a.folds, a.hold, a.members, a.out, a.draws, a.seed, a.device, a.panel_pred)
     elif a.cmd == "pick":
