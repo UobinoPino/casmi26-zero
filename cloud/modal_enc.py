@@ -17,6 +17,11 @@ Where           the code is this repository's src/, added to the container as it
     modal run --detach -e ENV cloud/modal_enc.py --name NAME --args "--unfold 4"
     modal volume get -e ENV casmi-enc runs/enc-NAME .                   # the results, to bring home
 
+The run is spawned: `modal run --detach` returns at once and the training goes on in Modal's cloud, whatever happens to
+the laptop's terminal or its connection (a training the laptop waited for was cancelled when its connection dropped).
+Its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its curves: python cloud/watch.py NAME. --wait keeps
+the terminal attached to the run as before (and the run then dies with the connection).
+
 While it trains   runs/enc-NAME/metrics.csv on the volume grows a row at every log line and every evaluation (the
                   volume is committed every minute): python cloud/watch.py NAME draws it on the laptop. The run stops
                   early, keeping its best checkpoint and scoring the panel with it, when the Modal dict CONTROL says
@@ -257,5 +262,12 @@ def train(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_
 
 
 @app.local_entrypoint()
-def main(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_minutes: float = 8.0, again: bool = False):
-    print(train.remote(name, args, minutes, steps, eval_minutes, 1500, again))
+def main(name: str, args: str = "", minutes: float = 0.0, steps: int = 0, eval_minutes: float = 8.0, again: bool = False,
+         wait: bool = False):
+    if wait:                                       # attached: the run lives as long as this terminal's connection
+        print(train.remote(name, args, minutes, steps, eval_minutes, 1500, again))
+        return
+    call = train.spawn(name, args, minutes, steps, eval_minutes, 1500, again)
+    print(f"MODAL spawned: {name} trains in Modal's cloud (call {call.object_id}); this terminal may be closed. Its curves: "
+          f"python cloud/watch.py {name}; its log: modal app logs -e ENV APP_ID (modal app list -e ENV); its results, at the "
+          f"end: runs/enc-{name}/ on the volume {VOLUME} (zab.txt, fold.log)", flush=True)

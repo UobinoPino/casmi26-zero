@@ -136,6 +136,26 @@ def test_a_run_trains_as_long_as_the_base_and_lands_on_the_volume(made, capsys):
         m.train("base", TINY)
 
 
+def test_the_run_is_spawned_so_the_laptop_may_go(made, capsys, monkeypatch):
+    m, calls = made["m"], []
+
+    class Fn:                                                          # Modal's function, as the laptop holds it
+        def spawn(self, *a):
+            calls.append(("spawn", a))
+            return types.SimpleNamespace(object_id="fc-1")
+
+        def remote(self, *a):
+            calls.append(("remote", a))
+            return {"name": a[0]}
+
+    monkeypatch.setattr(m, "train", Fn())
+    m.main("e2ssub", "--sim-share 0.25", steps=82267)
+    assert calls == [("spawn", ("e2ssub", "--sim-share 0.25", 0.0, 82267, 8.0, 1500, False))]
+    assert "MODAL spawned: e2ssub" in capsys.readouterr().out
+    m.main("e2ssub", wait=True)
+    assert calls[-1][0] == "remote"
+
+
 def test_without_a_bundle_it_says_how_to_put_one(made, tmp_path):
     m = made["m"]
     was_vol, was_local = m.VOL, m.LOCAL
