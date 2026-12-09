@@ -37,7 +37,12 @@
 #               pack's own name casmi26-zero, was answered 409 Conflict.
 #   --after STEPS  steps of casmi26.zero.after that order the finished list again by evidence no ranker reads, like
 #               --after net,uniq (the file as a network, one structure per molecule) or --after adducts,synth (the
-#               adducts a molecule showed and did not show, the training file's synthetic compounds to the end).
+#               adducts a molecule showed and did not show, the training file's synthetic compounds to the end), or
+#               --after keep1,lib (the public notebooks' thresholds: the gate's first place back before the evidence
+#               moved it; the best library match of 0.80 or more first, of 0.72 or more second, a first place
+#               matched at 0.90 or more never moved) and --after swap,d2 (the first place to a candidate of its
+#               formula that fp, emb, s and x all prefer; the best derivative second on the lists the library does
+#               not know). Their letters: k, n, a, u, s, sw, d2, l.
 #               They need nothing the pack does not hold. The kernel has a name of its own, casmi26-z-LIST[-NAME]-XX
 #               (the steps' first letters), so that two of them run side by side, and its output a folder of its own
 #               (kout-...-aXX). Not with gen or chain4g. The list compared with the cluster's is the one the gate left.
@@ -149,12 +154,13 @@ if [[ -n "$AFTER" ]]; then
   [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--after is for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   asked=",$AFTER,"; AFTER=""
   for s in ${asked//,/ }; do
-    case "$s" in net|adducts|uniq|synth) ;; *) echo "--after names steps among net, adducts, uniq, synth (like net,uniq), not '$s'"; exit 2 ;; esac
+    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib (like net,uniq), not '$s'"; exit 2 ;; esac
   done
-  for s in net adducts uniq synth; do
-    if [[ "$asked" == *",$s,"* ]]; then AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG${s:0:1}"; fi
+  for s in keep1 net adducts uniq synth swap d2 lib; do
+    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
+    if [[ "$asked" == *",$s,"* ]]; then AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG$tag"; fi
   done
-  [[ -n "$AFTER" ]] || { echo "--after names steps among net, adducts, uniq, synth (like net,uniq)"; exit 2; }
+  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib (like net,uniq)"; exit 2; }
 fi
 NETW_PY=0.0
 if [[ -n "$NETW" ]]; then
@@ -287,7 +293,7 @@ if [[ -z "$RESUME" ]]; then
   trap 'rm -rf "$K"' EXIT
   sed -e "s/^LIST = .*/LIST = \"$LIST\"/" -e "s/^PACK = .*/PACK = \"$PACK\"/" -e "s/^AT = [0-9]*/AT = $AT/" -e "s/^TAKE = [0-9]*/TAKE = $TAKE/" \
     -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
-    -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z,]*\"/AFTER = \"$AFTER\"/" \
+    -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z0-9,]*\"/AFTER = \"$AFTER\"/" \
     -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
     -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" -e "s/^EXT = [A-Za-z]*/EXT = $EXT_PY/" \
     -e "s/^HOLD = [A-Za-z]*/HOLD = $HOLD_PY/" -e "s/^CONDS = [0-9]*/CONDS = $CONDS/" \
