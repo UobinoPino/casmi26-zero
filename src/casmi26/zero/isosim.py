@@ -20,14 +20,18 @@ lab   what it is worth on the bench, on the files of Phase 1 (out of fold), on t
       the lists: how often the answer stands at the places 3-25, how often it is then an isomer of the first, and how
       often it has the best similarity of its block.
 
-The step iso of casmi26.zero.after (rerank) does this on the lists for Kaggle with GLACIER's similarity, which
-casmi26.zero.infer --glacier STORE computes for the candidates of the set K (the store of cluster/zero_pub.sh, the
-dataset casmi26-zero-glacier): the lab's choice on the run e6s3x, KEEP 1 and W 5 (gold +0.0167, silver +0.0056 on
-the board as the bench measures it; our simulator S3 lost gold, and with GLACIER it weakened it).
+The step iso of casmi26.zero.after (rerank) does this on the lists for Kaggle with the similarity of the simulators
+named (--iso glacier, iceberg, s or a combination like glacier+iceberg), which casmi26.zero.infer computes for the
+candidates of the set K from their stores (--sim glacier=STORE: cluster/zero_pub.sh, the datasets casmi26-zero-glacier
+and casmi26-zero-iceberg; s is the table's own column): KEEP 1 and W 5 by default, the lab's choice for GLACIER on the
+run e6s3x (gold +0.0167, silver +0.0056 on the board as the bench measures it; our simulator S3 lost gold).
 
-  python -m casmi26.zero.isosim lab --rank RANK --folds FOLDS --lanes BENCH --out OUT [--col s] [--rows FILE --col g]
-                                    [--also s] [--docs docs.parquet] [--procs N]
---also COL  a second simulator: the column COL of the table of Phase 1, next to the first.
+  python -m casmi26.zero.isosim lab --rank RANK --folds FOLDS --lanes BENCH --out OUT --sim NAME=FILE:COL [--sim s=table:s]
+                                    [--docs docs.parquet] [--procs N]
+--sim       a simulator, once each: the column COL of a file (mol, key14 or key, COL) or of the table of Phase 1; each
+            alone and every combination of two or more is measured (--col/--rows/--also: the older way to name two).
+  python -m casmi26.zero.isosim structs --rank RANK --out FOLDER [--pub-structs structs.tsv] [--lists submission.csv]
+            the structures ICEBERG must predict for the lab (FOLDER/structs.tsv, as casmi26.zero.pub list writes it).
 """
 from __future__ import annotations
 
@@ -44,7 +48,9 @@ import pandas as pd
 KEEP = 2
 DEPTH = 25                    # the lists the steps after the gate read (casmi26.zero.infer.GUESSES)
 WEIGHTS = (1.0, 3.0, 5.0, 8.0)
-SHIP_COL, SHIP_W, SHIP_KEEP = "g", 5.0, 1   # the step iso of casmi26.zero.after: GLACIER's similarity, W 5, the first place kept
+SHIP_COL, SHIP_W, SHIP_KEEP = "g_glacier", 5.0, 1   # the step iso of casmi26.zero.after: GLACIER's similarity, W 5, the first place kept
+SOURCES = ("glacier", "iceberg", "s")            # the simulators the step iso reads (column_of), in the order they are named
+SHIP_SOURCES = "glacier"
 SHIPPED = {"mass": 1.0, "docs": 0.2, "np": 1.0}   # what the list of 0.478 weighs in (scripts/ship_zero.sh --mass 1 --docs 0.2 --np 1)
 
 
@@ -113,18 +119,37 @@ def order(formula, value, w: float, keep: int = KEEP, iso: bool = True) -> np.nd
     return out
 
 
-def rerank(lists: dict, col: str = SHIP_COL, w: float = SHIP_W, keep: int = SHIP_KEEP) -> tuple[dict, dict]:
-    """The step iso of casmi26.zero.after: every list ({molecule: frame with smiles and col}) with the isomers of its
-    first candidate, past the first `keep` places, ordered again inside their places by col (order). A list without a
-    value of col stays as it was."""
-    if lists and not any(col in f.columns for f in lists.values()):
-        raise KeyError(f"the lists have no column {col}: GLACIER's similarity was not computed (casmi26.zero.infer --glacier)")
-    n = {"lists": len(lists), "with_value": 0, "changed": 0, "second_changed": 0, "weight": w, "keep": keep, "column": col}
+def column_of(source: str) -> str:
+    """The column of the lists a simulator of the step iso is read from: glacier -> g_glacier, iceberg -> g_iceberg (their
+    stores, casmi26.zero.infer), s -> s (our simulator S3, a column of the table)."""
+    if source not in SOURCES:
+        raise ValueError(f"the step iso reads {', '.join(SOURCES)} (like glacier or glacier+s), not {source}")
+    return "s" if source == "s" else f"g_{source}"
+
+
+def sources(text) -> tuple:
+    """'glacier+iceberg+s' -> ('glacier', 'iceberg', 's') in that order, each once ('' or None: GLACIER alone)."""
+    got = {x.strip() for x in str(text or SHIP_SOURCES).replace(",", "+").split("+") if x.strip()}
+    for x in got:
+        column_of(x)
+    return tuple(x for x in SOURCES if x in got)
+
+
+def rerank(lists: dict, cols=(SHIP_COL,), w: float = SHIP_W, keep: int = SHIP_KEEP) -> tuple[dict, dict]:
+    """The step iso of casmi26.zero.after: every list ({molecule: frame with smiles and the columns cols}) with the
+    isomers of its first candidate, past the first `keep` places, ordered again inside their places (order): with
+    several columns, by the mean of their z-scores where they have a value. A list without a value stays as it was."""
+    cols = (cols,) if isinstance(cols, str) else tuple(cols)
+    missing = [c for c in cols if lists and not any(c in f.columns for f in lists.values())]
+    if missing:
+        raise KeyError(f"the lists have no column {', '.join(missing)}: the simulator's similarity was not computed "
+                       "(casmi26.zero.infer: its store, or S3 in the pack)")
+    n = {"lists": len(lists), "with_value": 0, "changed": 0, "second_changed": 0, "weight": w, "keep": keep, "columns": list(cols)}
     out, seen = dict(lists), {}
     for i, f in lists.items():
-        if len(f) <= keep + 1 or col not in f.columns:
+        if len(f) <= keep + 1:
             continue
-        v = f[col].to_numpy(np.float64)
+        v = np.column_stack([f[c].to_numpy(np.float64) if c in f.columns else np.full(len(f), np.nan) for c in cols])
         if not np.isfinite(v).any():
             continue
         n["with_value"] += 1
@@ -133,7 +158,7 @@ def rerank(lists: dict, col: str = SHIP_COL, w: float = SHIP_W, keep: int = SHIP
             if smi not in seen:
                 seen[smi] = _formula(smi)
             form.append(seen[smi])
-        o = order(np.array(form, dtype=object), v, w, keep, iso=True)
+        o = order(np.array(form, dtype=object), v[:, 0] if v.shape[1] == 1 else v, w, keep, iso=True)
         if (o != np.arange(len(f))).any():
             out[i] = f.iloc[o]
             n["changed"] += 1

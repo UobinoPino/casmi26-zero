@@ -35,6 +35,36 @@ def test_reorder_keeps_the_lists_apart():
 
 
 pytest.importorskip("rdkit")
+
+
+def test_the_step_iso_on_the_lists_for_kaggle(tmp_path):
+    from casmi26.zero import after, infer
+
+    f = pd.DataFrame({"smiles": ["CCCO", "CC(C)O", "CCCC", "CCOC"], "g_glacier": [np.nan, 0.1, 0.9, 0.8], "s": [np.nan, 0.5, np.nan, 0.2]})
+    lists = {0: f, 1: f.head(2), 2: f.assign(g_glacier=np.nan)}
+    out, n = isosim.rerank(lists, ["g_glacier"])
+    assert list(out[0]["smiles"]) == ["CCCO", "CCOC", "CCCC", "CC(C)O"]          # the other formula keeps its place
+    assert out[1] is lists[1] and out[2] is lists[2]                               # too short, no value
+    assert n == {"lists": 3, "with_value": 1, "changed": 1, "second_changed": 1, "weight": 5.0, "keep": 1, "columns": ["g_glacier"]}
+    both, n2 = isosim.rerank(lists, ["g_glacier", "s"])                           # GLACIER and S3 disagree: the mean is 0
+    assert list(both[0]["smiles"]) == list(f["smiles"]) and n2["changed"] == 0
+    with pytest.raises(KeyError, match="g_iceberg"):
+        isosim.rerank(lists, ["g_iceberg"])
+    assert isosim.sources("s+glacier") == ("glacier", "s") and isosim.sources("") == ("glacier",)
+    assert [isosim.column_of(x) for x in isosim.SOURCES] == ["g_glacier", "g_iceberg", "s"]
+    with pytest.raises(ValueError, match="the step iso reads"):
+        isosim.sources("glacier+cfm")
+    assert after.parse("fr325,iso,libx") == ("libx", "iso", "fr325")
+    info = {"steps": ["iso"], "iso": {**n, "sources": ["glacier"]}, "lists": 3, "lists_changed": 1, "firsts_changed": 0}
+    assert after.lines(info)[0] == ("ZINFER after iso: glacier (W 5, the isomers of the first from the place 2 on): 1 of 3 lists have a "
+                                    "value, 1 changed, the place 2 in 1")
+    (tmp_path / "pub.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="the step iso reads iceberg"):     # before any file is read
+        infer.run("test.parquet", "pack", "out.csv", after="libx,iso", iso="glacier+iceberg", sims={"glacier": tmp_path})
+    with pytest.raises(ValueError, match="--iso and --iso-w are for the step iso"):
+        infer.run("test.parquet", "pack", "out.csv", after="libx", iso="glacier")
+
+
 pytest.importorskip("lightgbm")
 from test_zero_rank import chain  # noqa: E402,F401  (the world, the lanes and the table of Phase 1)
 

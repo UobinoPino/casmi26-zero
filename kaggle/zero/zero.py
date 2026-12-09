@@ -36,6 +36,10 @@ K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then 
 NP is evidence of the same kind (casmi26.zero.nplike): how much a candidate looks like a natural product by RDKit's
 NP-likeness, weighed inside the sets ("0.5": every set, or "P:1,K:0.5"). The scorer is tried at the kernel's first
 lines, in the fast commit too: a kernel whose RDKit has none stops there, where its log can be read.
+ISO names the simulators the step iso of AFTER reads (casmi26.zero.isosim: glacier, iceberg, s or a combination like
+glacier+s): the isomers of a list's first, from the place 2 on, ordered again by their similarity to the spectra GLACIER
+or ICEBERG predicted (the stores casmi26-zero-glacier and casmi26-zero-iceberg, cluster/zero_simup.sh) and S3's, with
+the weight ISO_W (0: the module's own).
 ISDB is the weight of ISDB-LOTUS inside the set K (casmi26.zero.isdb): a known candidate takes ISDB x its best
 similarity to its predicted spectrum, weighed in where NP is. The list compared with the cluster's is then the one without it.
 NET_W is the weight of the step net of AFTER (0: the module's own, casmi26.zero.after.NET_W).
@@ -86,6 +90,8 @@ NP = ""                                                                     # th
 NET_W = 0.0                                                                 # the weight of the step net of AFTER (0: casmi26.zero.after.NET_W)
 EXT = False                                                                 # the public libraries of casmi26-zero-extlib (False: not read)
 ISDB = 0.0                                                                  # the weight of ISDB-LOTUS inside K (casmi26-zero-isdb; 0: not read)
+ISO = ""                                                                    # the simulators of the step iso of AFTER: "glacier", "glacier+iceberg+s" ...
+ISO_W = 0.0                                                                 # the weight of the step iso (0: casmi26.zero.isosim.SHIP_W)
 HOLD = False                                                                # lane 5's beam held to the query's mass (casmi26.zero.massbeam)
 CONDS = 1                                                                   # conditions lane 5 writes a molecule from (1: the whole ensemble's bits alone)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
@@ -221,6 +227,21 @@ if "fr325" in AFTER:                                          # the public FR 3-
     if fr is None:
         raise RuntimeError(f"no folder under the input holds the pinned files of FR 3-25 ({zfr.SLUG}): attach the public dataset")
     print(f"ZINFER FR 3-25 files: the pinned fragfeat.py, model.py and fr_model.pt of {zfr.SLUG}", flush=True)
+sims = {}
+if ISO or "iso" in AFTER.split(","):                          # the stores of the simulators of the step iso
+    from casmi26.zero import isosim as ziso  # noqa: E402
+
+    if "iso" not in AFTER.split(","):
+        raise RuntimeError(f"ISO {ISO} names the simulators of the step iso, which AFTER ({AFTER}) does not hold")
+    for name in ziso.sources(ISO):
+        if name == "s":
+            continue
+        found = sorted(p.parent for folder in under(f"casmi26-zero-{name}") for p in folder.rglob("pub.json"))
+        if not found:
+            raise RuntimeError(f"no pub.json under a dataset called casmi26-zero-{name}: attach the store of ZSIMUP={name} bash cluster/zero_simup.sh")
+        sims[name] = found[0]
+        meta = json.loads((found[0] / "pub.json").read_text())
+        print(f"ZINFER iso store {name}: {meta.get('structures', 0):,} structures, {meta.get('tag')}", flush=True)
 if NET_W:
     zafter.check_net_w(NET_W, AFTER)                          # (a weight without its step stops the kernel here)
 
@@ -235,7 +256,8 @@ def left() -> float:
 
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" + (f" | mass {MASS:g}" if MASS else "")
       + (f" | docs {DOCS}" if DOCS else "") + (f" | np {NP}" if NP else "") + (f" | after the gate: {AFTER}" if AFTER else "")
-      + (f" | net weight {NET_W:g}" if NET_W else "") + (" | external library" if EXT else "") + (f" | isdb {ISDB:g}" if ISDB else ""), flush=True)
+      + (f" | net weight {NET_W:g}" if NET_W else "") + (" | external library" if EXT else "") + (f" | isdb {ISDB:g}" if ISDB else "")
+      + (f" | iso {ISO or 'glacier'}" if "iso" in AFTER.split(",") else "") + (f" | iso weight {ISO_W:g}" if ISO_W else ""), flush=True)
 info = None
 writings, broke5 = None, 0
 fast = False
@@ -274,7 +296,8 @@ if BASE is not None and not fast:
                      **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}),
                      **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}),
                      **({"extlib": extlib} if EXT else {}), **({"isdb": isdb, "isdb_weight": ISDB} if ISDB else {}),
-                     **({"fr": fr} if fr is not None else {}))
+                     **({"fr": fr} if fr is not None else {}),
+                     **({"sims": sims, "iso": ISO, "iso_w": ISO_W} if "iso" in AFTER.split(",") else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"

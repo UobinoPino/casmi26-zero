@@ -85,7 +85,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "libx", "fr325")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "libx", "iso", "fr325")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -942,20 +942,22 @@ def check_net_w(net_w, steps) -> float | None:
 
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
           failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None,
-          extlib=None, refs: Refs | None = None, fr=None, test=None, scorer=None) -> tuple[dict, dict]:
+          extlib=None, refs: Refs | None = None, fr=None, test=None, scorer=None, iso=None, iso_w: float | None = None) -> tuple[dict, dict]:
     """The lists ({molecule: frame in the gate's order}) through the steps named: the same frames with their rows in the new
     order, and what each step did. A step that breaks as a whole leaves the lists as they were before it and is named in
     the second value (on_error(step, err) is called; with none, the error is raised). net_w: the weight of the step net
     (None or 0: NET_W). libx reads the pack's cache and the bank of extlib (refs: references already read) and runs last,
     on the frames the other steps left; fr325 after it reads the files of casmi26.zero.fr325 in fr and the query file test
-    (scorer: one already made)."""
+    (scorer: one already made). iso, after libx and before fr325: the isomers of a list's first, from the place 2 on,
+    ordered again by the similarity of the simulators named (casmi26.zero.isosim: 'glacier', 'glacier+s', ...; the lists
+    carry their columns) with the weight iso_w (None or 0: casmi26.zero.isosim.SHIP_W)."""
     steps = parse(steps)
     net_w = check_net_w(net_w, steps)
     state = State(lists, final)
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
     for step in steps:
-        if step in ("libx", "fr325"):
+        if step in ("libx", "iso", "fr325"):
             continue
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
@@ -994,6 +996,19 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
             if on_error is None:
                 raise
             on_error("libx", err)
+    if "iso" in steps:
+        from casmi26.zero import isosim as ziso
+
+        try:
+            out, info["iso"] = ziso.rerank(out, [ziso.column_of(x) for x in ziso.sources(iso)], float(iso_w or ziso.SHIP_W))
+            info["iso"]["sources"] = list(ziso.sources(iso))
+            _say("after iso: done", start)
+        except Exception as err:  # noqa: BLE001
+            info["failed_steps"].append("iso")
+            info["iso"] = {"error": f"{type(err).__name__}: {err}"}
+            if on_error is None:
+                raise
+            on_error("iso", err)
     if "fr325" in steps:
         from casmi26.zero import fr325 as zfr
 
@@ -1053,6 +1068,9 @@ def lines(info: dict) -> list[str]:
                        f"{d['hits']:,} of {LIBX_FROM:g} or more: {d['moved_first']:,} moved first, {d['put_first']:,} put first, {d['first_already']:,} "
                        f"already first; {d['tier2_hits']:,} of {LIBX_SECOND:g} to {LIBX_FROM:g}: {d['moved_second']:,} moved second, "
                        f"{d['put_second']:,} put second, {d['second_already']:,} already first or second")
+        elif step == "iso":
+            out.append(f"ZINFER after iso: {'+'.join(d['sources'])} (W {d['weight']:g}, the isomers of the first from the place {d['keep'] + 1} on): "
+                       f"{d['with_value']:,} of {d['lists']:,} lists have a value, {d['changed']:,} changed, the place {d['keep'] + 1} in {d['second_changed']:,}")
         elif step == "fr325":
             out.append(f"ZINFER after fr325: {d['scored']:,} of {d['lists']:,} lists scored by FRNet in {d['seconds']:.0f} s (weight {d['weight']:g}; "
                        f"{d['few_peaks']:,} with too few peaks, {d['no_scores']:,} without scores, {d['short']:,} short, {d['over_budget']:,} past the "

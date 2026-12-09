@@ -840,7 +840,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
         docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0,
-        fr=None) -> dict:
+        fr=None, sims=None, iso="", iso_w: float = 0.0) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -858,6 +858,10 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     when LOTUS does not hold it), weighed in where the NP-likeness is.
     net_w: the weight of the step net after the gate (0: the module's own, casmi26.zero.after.NET_W).
     fr: the folder of the public FR 3-25 files (casmi26.zero.fr325), for the step fr325 of after.
+    sims + iso + iso_w, for the step iso of after (casmi26.zero.isosim): the stores of the simulators ({'glacier': folder,
+    'iceberg': folder}, casmi26.zero.pub), each K candidate's similarity to its predicted spectrum computed as the bench
+    did (casmi26.zero.pubcol) into the column g_NAME the lists carry; iso names the simulators the step reads ('glacier',
+    'glacier+iceberg+s', ...: s is our S3, the table's own) and iso_w their weight (0: casmi26.zero.isosim.SHIP_W).
     extlib: the folder of casmi26.zero.extlib (public libraries outside the training file): their structures join the
     known ones, and a K candidate the training file never measured takes its library columns from their spectra.
     writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
@@ -871,6 +875,22 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         raise ValueError(f"--after is for a list that goes through the gate ({', '.join(GATED)}), not {which}: its steps add to the gate's "
                          "probabilities")
     net_w = zafter.check_net_w(net_w, after) or 0.0           # (a weight without its step stops the run here too)
+    from casmi26.zero import isosim as ziso
+
+    sims = {str(k): Path(v) for k, v in (sims or {}).items()}
+    if "iso" in after:
+        for x in ziso.sources(iso):
+            if x != "s" and (x not in sims or not (sims[x] / "pub.json").exists()):
+                raise FileNotFoundError(f"the step iso reads {x}: its store of predicted spectra (casmi26.zero.pub, pub.json) is not given "
+                                        f"({sims.get(x)})")
+        sims = {x: sims[x] for x in ziso.sources(iso) if x != "s"}
+        iso_w = float(iso_w or 0.0)
+        if iso_w < 0 or not np.isfinite(iso_w):
+            raise ValueError(f"--iso-w is the weight of the step iso, above 0, not {iso_w}")
+    elif iso or iso_w:
+        raise ValueError("--iso and --iso-w are for the step iso of --after (like --after libx,iso --iso glacier)")
+    else:
+        sims = {}
     if "fr325" in after:
         from casmi26.zero import fr325 as zfr
 
@@ -1372,6 +1392,32 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 fallback("the public column", err, f"the list is {plain}")
     del sim_pub
 
+    # ---- the simulators of the step iso (casmi26.zero.isosim): every K candidate's similarity to the spectrum GLACIER or
+    # ICEBERG predicted for it, computed as the bench did (casmi26.zero.pubcol), as the column g_NAME the lists carry
+    for name, folder in sims.items():
+        try:
+            from casmi26.zero import pub as zpub
+            from casmi26.zero import pubcol
+
+            began = time.time()
+            sim_x = zpub.Simulated(folder)
+            if sim_x.info.get("adduct") != pubcol.ADDUCT:
+                raise ValueError(f"the store of {folder} was predicted as {sim_x.info.get('adduct')}, the step iso compares {pubcol.ADDUCT} spectra")
+            g, found = pubcol.file_values(sim_x, store, asked_lib, t, failed)
+            t[ziso.column_of(name)] = g.astype(np.float32)
+            info.setdefault("iso_sims", {})[name] = {**found, "structures": len(sim_x), "store": sim_x.info.get("tag"),
+                                                     "seconds": round(time.time() - began, 1)}
+            print(f"ZINFER iso {name}: {found['with_value']:.1%} of the known candidates have a value ({len(sim_x):,} structures in the "
+                  f"store; {found['without_an_mh_spectrum']:,} of {found['molecules']:,} molecules without an [M+H]+ spectrum) in "
+                  f"{time.time() - began:.0f} s", flush=True)
+            del sim_x
+        except Exception as err:  # noqa: BLE001
+            info.setdefault("iso_sims", {})[name] = {"error": f"{type(err).__name__}: {err}"}
+            if errors == "raise":
+                raise
+            traceback.print_exc()
+            print(f"ZINFER iso {name}: FAILED ({type(err).__name__}: {err}): the step iso will fall back", flush=True)
+
     # ---- the gate that reads the sets, when the pack holds a chain of the lab (casmi26.zero.gate): every list that goes
     # through the gate says what the chain reads of the file; chain and chain4 (and the two of them with the public column)
     # follow it, the others keep the constants. The chain reads the sets as the lab did: never the public column's scores
@@ -1621,7 +1667,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
             marked = zafter.mark_gate_first(lists, bare) if "keep1" in after else lists   # keep1: the gate's first, before the evidence
             final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
-                                                net_w=net_w or None, extlib=extlib, fr=fr, test=test)
+                                                net_w=net_w or None, extlib=extlib, fr=fr, test=test,
+                                                **({"iso": iso, "iso_w": iso_w or None} if "iso" in after else {}))
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise
@@ -1898,10 +1945,13 @@ def cli(argv=None) -> None:
     ap.add_argument("--isdb", default=None, help="the bank of casmi26.zero.isdb (ISDB-LOTUS, cluster/zero_isdb.sh)")
     ap.add_argument("--fr", default=None, help="the folder of the public FR 3-25 files (casmi26.zero.fr325), for --after ...,fr325")
     ap.add_argument("--isdb-weight", type=float, default=0.0, help="the weight of ISDB-LOTUS inside the set K (0: not read)")
+    ap.add_argument("--sim", action="append", default=[], help="NAME=STORE, once per simulator of the step iso (glacier=..., iceberg=...)")
+    ap.add_argument("--iso", default="", help="the simulators the step iso of --after reads: glacier, iceberg, s or a combination like glacier+s")
+    ap.add_argument("--iso-w", type=float, default=0.0, help="the weight of the step iso (0: casmi26.zero.isosim.SHIP_W)")
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
         docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight,
-        fr=a.fr)
+        fr=a.fr, sims=dict(x.split("=", 1) for x in a.sim), iso=a.iso, iso_w=a.iso_w)
 
 
 if __name__ == "__main__":

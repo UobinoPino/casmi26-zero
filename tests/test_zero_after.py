@@ -405,11 +405,11 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,fr325") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,iso,fr325") == after.STEPS and after.parse("net,net") == ("net",)
     assert after.parse("libx,lib") == ("lib", "libx")
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
     assert after.parse("lib,swap,d2,synth,keep1") == ("keep1", "synth", "swap", "d2", "lib")
-    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, fr325, not \\['sink'\\]"):
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, iso, fr325, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
