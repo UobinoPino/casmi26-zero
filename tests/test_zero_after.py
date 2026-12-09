@@ -405,10 +405,11 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("libx,lib") == ("lib", "libx")
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
     assert after.parse("lib,swap,d2,synth,keep1") == ("keep1", "synth", "swap", "d2", "lib")
-    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, not \\['sink'\\]"):
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
@@ -578,3 +579,71 @@ def test_keep1_gives_the_first_place_back_to_the_gate(tmp_path):
     assert order(out) == {0: ["CCO", "COC"]}                                     # keep1 holds it
     out, _ = after.apply("keep1,synth,lib", two, None, tmp_path, ADDUCTS, N_TEST)
     assert order(out) == {0: ["COC", "CCO"]}                                     # lib still moves it
+
+
+# ---- libx: the public notebooks' library overlay ----------------------------------------------------------------------
+def test_the_cosine_of_the_overlay():
+    cos, k = after.cosine(PEAKS, HEIGHTS, PEAKS, HEIGHTS)
+    assert cos == pytest.approx(1.0) and k == 8
+    cos, k = after.cosine(PEAKS, HEIGHTS, [m + 0.01 for m in PEAKS], HEIGHTS)        # within 0.015 Da
+    assert cos == pytest.approx(1.0) and k == 8
+    cos, k = after.cosine(PEAKS, HEIGHTS, [m + 0.02 for m in PEAKS], HEIGHTS)        # beyond it
+    assert cos == 0.0 and k == 0
+    cos, k = after.cosine([100.0, 100.01], [1.0, 1.0], [100.005], [1.0])            # one to one: one reference peak, one match
+    assert k == 1 and cos == pytest.approx(np.sqrt(0.5))
+    assert after.cosine([], [], PEAKS, HEIGHTS) == (0.0, 0)
+
+
+def _source(spectra: list, structures: list) -> dict:
+    """spectra: (precursor, polarity, structure index, [m/z], [intensity]); structures: (smiles, mass)."""
+    return {"off": np.cumsum([0] + [len(x[3]) for x in spectra]), "mz": np.concatenate([np.asarray(x[3], float) for x in spectra]),
+            "it": np.concatenate([np.asarray(x[4], float) for x in spectra]), "prec": [x[0] for x in spectra],
+            "pol": [x[1] for x in spectra], "mol": [x[2] for x in spectra],
+            "smiles": np.array([x[0] for x in structures], dtype=object), "mass": np.array([x[1] for x in structures], float)}
+
+
+def test_libx_puts_the_librarys_structure_first_or_second():
+    H = 1.007276
+    weak_mz, weak_it = OTHER[:6] + [61.5, 73.5], HEIGHTS[:6] + [0.5, 0.5]              # six of the eight peaks and two others
+    store = Store([(0, 0, 239.07, PEAKS, HEIGHTS), (1, 0, 300.0, OTHER, HEIGHTS), (2, 0, 239.07, PEAKS, HEIGHTS),
+                   (3, 0, 239.07, PEAKS, HEIGHTS), (4, 0, 239.07, PEAKS, HEIGHTS)])
+    store.row_pol = np.ones(5, np.int8)
+    store.row_mass = store.row_prec - H
+    train = _source([(239.0701, 1, 0, PEAKS, HEIGHTS), (300.0, 1, 1, weak_mz, weak_it), (239.07, -1, 2, PEAKS, HEIGHTS)],
+                    [("libA", 239.07 - H), ("libB", 300.0 - H), ("neg", 239.07 - H)])
+    refs = after.Refs([train])
+    keys = lambda smiles: f"key:{smiles}"                                            # noqa: E731
+    lists = {0: a_list([("x", 0.5), ("y", 0.3), ("libA", 0.1)]),                     # in the list: moved first
+             1: a_list([("x", 0.5), ("y", 0.3)]),                                    # a weaker match (cosine 0.8..): see below
+             2: a_list([("x", 0.5), ("y", 0.3)]),                                    # not in the list: put first
+             3: a_list([("libA", 0.5), ("y", 0.3)]),                                 # already first
+             4: a_list([(f"c{j}", 0.01) for j in range(25)])}                        # a full list keeps 25
+    out, info = after.libx(lists, store, refs, keys)
+    assert order(out)[0] == ["libA", "x", "y"] and order(out)[2] == ["libA", "x", "y"] and order(out)[3] == ["libA", "y"]
+    assert order(out)[4][0] == "libA" and len(out[4]) == 25 and order(out)[4][1:] == [f"c{j}" for j in range(24)]
+    assert out[2]["set"].iloc[0] == "L" and out[2]["metric_key"].iloc[0] == "key:libA"
+    assert info["moved_first"] == 1 and info["put_first"] == 2 and info["shielded"] == 1 and info["refs"] == 3   # 3: its first is the match
+    weak = after.cosine(OTHER, HEIGHTS, weak_mz, weak_it)[0]
+    assert after.LIBX_SECOND <= weak < after.LIBX_FROM and order(out)[1] == ["x", "libB", "y"] and info["put_second"] == 1
+    # the reference of the other polarity is never read; a mass far from the query's is refused; a first place matched
+    # at the shield's cosine is not moved
+    far = _source([(239.0701, 1, 0, PEAKS, HEIGHTS)], [("libA", 239.07 - H + 0.01)])
+    out, info = after.libx({0: a_list([("x", 0.5)])}, store, after.Refs([far]), keys)
+    assert order(out)[0] == ["x"] and info["mass_rejected"] == 1
+    two = _source([(239.0701, 1, 0, PEAKS, HEIGHTS), (239.0702, 1, 1, PEAKS, [h * 1.01 for h in HEIGHTS])],
+                  [("libA", 239.07 - H), ("libC", 239.07 - H)])
+    out, info = after.libx({0: a_list([("libC", 0.5), ("x", 0.3)])}, store, after.Refs([two]), keys)
+    assert order(out)[0] == ["libC", "x"] and info["shielded"] + info["first_already"] == 1
+
+
+def test_libx_runs_last_through_apply(tmp_path):
+    H = 1.007276
+    store = Store([(0, 0, 239.07, PEAKS, HEIGHTS)])
+    store.row_pol = np.ones(1, np.int8)
+    store.row_mass = store.row_prec - H
+    refs = after.Refs([_source([(239.0701, 1, 0, PEAKS, HEIGHTS)], [("CCO", 239.07 - H)])])
+    lists = {0: a_list([("x", 0.5), ("y", 0.3)])}
+    lists[0]["metric_key"] = ["kx", "ky"]
+    out, info = after.apply("libx", lists, store, tmp_path, ADDUCTS, N_TEST, refs=refs)
+    assert out[0]["smiles"].tolist() == ["CCO", "x", "y"] and info["firsts_changed"] == 1 and info["lists_changed"] == 1
+    assert any(line.startswith("ZINFER after libx: 1 reference spectra") for line in after.lines(info))

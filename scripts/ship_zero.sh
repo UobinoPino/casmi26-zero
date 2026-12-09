@@ -42,7 +42,9 @@
 #               moved it; the best library match of 0.80 or more first, of 0.72 or more second, a first place
 #               matched at 0.90 or more never moved) and --after swap,d2 (the first place to a candidate of its
 #               formula that fp, emb, s and x all prefer; the best derivative second on the lists the library does
-#               not know). Their letters: k, n, a, u, s, sw, d2, l.
+#               not know), or --after libx (the 0.531 notebook's own overlay: their cosine on 4 peaks or more
+#               against the training file's spectra and the bank of --ext, 0.80 first, 0.72 second, even a structure
+#               the list did not hold). Their letters: k, n, a, u, s, sw, d2, l, lx.
 #               They need nothing the pack does not hold. The kernel has a name of its own, casmi26-z-LIST[-NAME]-XX
 #               (the steps' first letters), so that two of them run side by side, and its output a folder of its own
 #               (kout-...-aXX). Not with gen or chain4g. The list compared with the cluster's is the one the gate left.
@@ -154,13 +156,13 @@ if [[ -n "$AFTER" ]]; then
   [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--after is for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   asked=",$AFTER,"; AFTER=""
   for s in ${asked//,/ }; do
-    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib (like net,uniq), not '$s'"; exit 2 ;; esac
+    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib|libx) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx (like net,uniq), not '$s'"; exit 2 ;; esac
   done
-  for s in keep1 net adducts uniq synth swap d2 lib; do
-    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
+  for s in keep1 net adducts uniq synth swap d2 lib libx; do
+    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; libx) tag=lx ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
     if [[ "$asked" == *",$s,"* ]]; then AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG$tag"; fi
   done
-  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib (like net,uniq)"; exit 2; }
+  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx (like net,uniq)"; exit 2; }
 fi
 NETW_PY=0.0
 if [[ -n "$NETW" ]]; then

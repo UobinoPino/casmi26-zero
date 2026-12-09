@@ -1573,7 +1573,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
             marked = zafter.mark_gate_first(lists, bare) if "keep1" in after else lists   # keep1: the gate's first, before the evidence
             final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
-                                                net_w=net_w or None)
+                                                net_w=net_w or None, extlib=extlib)
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise

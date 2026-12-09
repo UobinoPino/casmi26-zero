@@ -42,13 +42,22 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            or more and better than the first one's, goes first; when it is LIB_SECOND or more (but under LIB_FROM) it
            goes second and the first stays. A first place the library already matches at LIB_SHIELD or more is a
            shield: nothing moves it. The others keep their order.
+  libx     the public notebooks' library overlay, rule for rule: every query spectrum against every reference spectrum of
+           its polarity whose precursor is within LIBX_PPM ppm + LIBX_DA Da of its own (the training file's, through
+           the pack's cache, and the bank of casmi26.zero.extlib), by the cosine of the square-rooted intensities (peaks
+           matched one to one within LIBX_TOL Da, the strongest products first), counted only on LIBX_PEAKS matched
+           peaks or more. The structure of the best pair, when its mass is within LIBX_MASS_PPM ppm of the query's
+           neutral mass, goes first at LIBX_FROM or more (the first one goes second) and second at LIBX_SECOND or more
+           (the first stays), from anywhere in the list or from outside it: it is the one step that adds a structure
+           (the list keeps 25). A first place matched at LIBX_SHIELD or more is not moved. lib does the same with the
+           entropy similarity the rankers read, on the list's candidates only; libx is their measure, not ours.
   keep1    the first place the gate gave. The evidence weighed in before the cut (mass, documentation, NP-likeness:
            casmi26.zero.evid) may have changed a list's first structure; keep1 gives the first place back to the
            gate's, and no later step that sorts (net, adducts, uniq) or sinks (synth) moves it. Only swap and lib, whose
            very purpose is the first place, still may. The thresholds of lib, keep1 and the guards of swap and d2 are
            the public notebooks' (their rank-1 promotion of direct library hits, the shield, KEEP1, the guards).
 
-No step adds a structure to a list or takes one away: only the order changes, and a list no step has anything to say
+No step but libx adds a structure to a list, none takes one away: only the order changes, and a list no step has anything to say
 about keeps the gate's order. A candidate's score starts as the logarithm of the probability the gate gave it (the
 number the list is ordered by), so a first place the gate is sure of takes strong evidence to move, and
 one it was unsure of moves easily. A first place the library recognises (lib_best of FIRM or more) never moves. The steps
@@ -73,7 +82,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "libx")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -105,6 +114,14 @@ D2_SHARE = 0.5      # ... the share of the lists with a derivative whose derivat
 LIB_FROM = 0.80     # lib: the library's match that takes the first place
 LIB_SECOND = 0.72   # ... one this good (under LIB_FROM) takes the second place
 LIB_SHIELD = 0.90   # ... a first place the library matches this well is not moved
+LIBX_FROM = 0.80    # libx: the cosine that takes the first place
+LIBX_SECOND = 0.72  # ... the one that takes the second place
+LIBX_SHIELD = 0.90  # ... a first place matched this well is not moved
+LIBX_PEAKS = 4      # ... a pair counts with this many matched peaks or more
+LIBX_TOL = 0.015    # ... Da, two peaks match within this
+LIBX_PPM, LIBX_DA = 10.0, 0.002    # ... a reference is compared when its precursor is this near the query's
+LIBX_MASS_PPM = 15.0               # ... the structure's mass against the query's neutral mass
+LIBX_KEEP = 25                     # ... the list's length after a structure came in
 
 
 def _say(text: str, start: float | None) -> None:
@@ -714,6 +731,189 @@ def mark_gate_first(lists: dict, bare: dict | None) -> dict:
     return out
 
 
+# ---- libx: the public notebooks' library overlay --------------------------------------------------------------------------
+def cosine(qm, qi, rm, ri, tol: float = LIBX_TOL) -> tuple[float, int]:
+    """(the cosine of the square-rooted intensities, the peaks matched): pairs within tol, one to one, the strongest
+    products first."""
+    qm, qi, rm, ri = (np.asarray(x, np.float64) for x in (qm, qi, rm, ri))
+    q, r = qi > 0, ri > 0
+    qm, qi, rm, ri = qm[q], qi[q], rm[r], ri[r]
+    if not len(qm) or not len(rm):
+        return 0.0, 0
+    o = np.argsort(rm, kind="stable")
+    rm, ri = rm[o], ri[o]
+    qa, ra = np.sqrt(qi), np.sqrt(ri)
+    qa, ra = qa / (np.linalg.norm(qa) + 1e-12), ra / (np.linalg.norm(ra) + 1e-12)
+    lo, hi = np.searchsorted(rm, qm - tol, "left"), np.searchsorted(rm, qm + tol, "right")
+    n = hi - lo
+    if not n.sum():
+        return 0.0, 0
+    qi_idx = np.repeat(np.arange(len(qm)), n)
+    rj_idx = np.concatenate([np.arange(a, b) for a, b in zip(lo, hi) if b > a])
+    prod = qa[qi_idx] * ra[rj_idx]
+    used_q, used_r, total, k = set(), set(), 0.0, 0
+    for x in np.lexsort((rj_idx, qi_idx, -prod)):
+        a, b = int(qi_idx[x]), int(rj_idx[x])
+        if a in used_q or b in used_r:
+            continue
+        used_q.add(a); used_r.add(b)
+        total += float(prod[x]); k += 1
+    return total, k
+
+
+class Refs:
+    """Reference spectra of both polarities sorted by precursor, from several sources. A source: (off, mz, it) of its
+    spectra, per spectrum its precursor, polarity and structure, per structure its SMILES and mass."""
+
+    def __init__(self, sources: list):
+        self.sources = sources
+        parts = []
+        for s, src in enumerate(sources):
+            prec = np.asarray(src["prec"], np.float64)
+            parts.append(pd.DataFrame({"src": s, "row": np.arange(len(prec)), "prec": prec,
+                                       "pol": np.asarray(src["pol"], np.int8), "mol": np.asarray(src["mol"], np.int64)}))
+        t = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["src", "row", "prec", "pol", "mol"])
+        t = t[np.isfinite(t["prec"].to_numpy(np.float64))]
+        self.n = int(len(t))
+        self.by_pol = {}
+        for p in (-1, 1):
+            g = t[(t["pol"] == p) | (t["pol"] == 0)].sort_values("prec", kind="stable")
+            self.by_pol[p] = tuple(g[c].to_numpy() for c in ("prec", "src", "row", "mol"))
+
+    def near(self, pol: int, prec: float) -> tuple:
+        precs, src, row, mol = self.by_pol[1 if pol >= 0 else -1]
+        tol = prec * LIBX_PPM * 1e-6 + LIBX_DA
+        a, b = np.searchsorted(precs, prec - tol, "left"), np.searchsorted(precs, prec + tol, "right")
+        return src[a:b], row[a:b], mol[a:b]
+
+    def peaks(self, s: int, r: int) -> tuple:
+        src = self.sources[s]
+        lo, hi = int(src["off"][r]), int(src["off"][r + 1])
+        return np.asarray(src["mz"][lo:hi], np.float64), np.asarray(src["it"][lo:hi], np.float64)
+
+    def structure(self, s: int, m: int) -> tuple:
+        src = self.sources[s]
+        return str(src["smiles"][m]), float(src["mass"][m])
+
+
+def refs_of(pack, extlib=None) -> Refs:
+    """The references of the kernel: the training file's spectra (the pack's cache) and the bank's, when there is one."""
+    from casmi26.zero.encoder import Data
+
+    pack = Path(pack)
+    d = Data(pack / "lib" if (pack / "lib" / "meta.json").exists() else pack)
+    pol = pd.read_parquet(Path(d.cache) / "rows.parquet", columns=["pol"])["pol"].to_numpy(np.int8)
+    sources = [{"off": d.off, "mz": d.mz, "it": d.it, "prec": d.row_prec, "pol": pol, "mol": d.row_mol,
+                "smiles": d.mols["parent"].astype(object).to_numpy(), "mass": d.mol_mass}]
+    if extlib is not None and (Path(extlib) / "ext_meta.json").exists():
+        from casmi26.zero.extlib import ExtData
+
+        e = ExtData(extlib)
+        prec = pd.read_parquet(Path(extlib) / "ext_rows.parquet", columns=["precursor"])["precursor"].to_numpy(np.float64)
+        sources.append({"off": e.off, "mz": e.mz, "it": e.it, "prec": prec, "pol": e.row_pol, "mol": e.row_mol,
+                        "smiles": e.mols["smiles"].astype(object).to_numpy(), "mass": e.mols["mass"].to_numpy(np.float64)})
+    return Refs(sources)
+
+
+def _with(g: pd.DataFrame, place: int, smiles: str, key: str, at: int) -> pd.DataFrame:
+    """The list with the structure at place `at`: moved there when it is in the list (place >= 0), else put there."""
+    rows = list(range(len(g)))
+    if place >= 0:
+        rows.pop(place)
+        rows.insert(at, place)
+        return g.iloc[rows]
+    new = pd.DataFrame([{c: np.nan for c in g.columns}]).astype(object)
+    new.loc[0, "smiles"], new.loc[0, "metric_key"] = smiles, key
+    if "set" in g:
+        new.loc[0, "set"] = "L"
+    if "key14" in g:
+        new.loc[0, "key14"] = None
+    out = pd.concat([g.iloc[:at].astype(object), new, g.iloc[at:].astype(object)], ignore_index=True)
+    return out.iloc[:LIBX_KEEP]
+
+
+def libx(lists: dict, store, refs: Refs, key_of=None) -> tuple[dict, dict]:
+    """The public notebooks' library overlay on the finished lists ({molecule: frame}): the frames, and what it did."""
+    if key_of is None:
+        from casmi26.metric import metric_key as key_of
+    began = time.time()
+    keys_cache: dict = {}
+
+    def key(smiles):
+        if smiles not in keys_cache:
+            try:
+                keys_cache[smiles] = key_of(smiles)
+            except Exception:  # noqa: BLE001
+                keys_cache[smiles] = None
+        return keys_cache[smiles]
+
+    out = dict(lists)
+    c = {"lists": len(lists), "with_a_match": 0, "shielded": 0, "mass_rejected": 0, "hits": 0, "first_already": 0, "moved_first": 0,
+         "put_first": 0, "tier2_hits": 0, "second_already": 0, "moved_second": 0, "put_second": 0, "pairs": 0}
+    row_mass = getattr(store, "row_mass", None)
+    row_pol = getattr(store, "row_pol", None)
+    for i, g in lists.items():
+        rows = store.rows_of(i) if store is not None else []
+        if not len(g) or not len(rows):
+            continue
+        best: dict = {}                               # (source, structure) -> (cosine, the query's neutral mass)
+        for r in rows:
+            r = int(r)
+            prec = float(store.row_prec[r])
+            pol = int(row_pol[r]) if row_pol is not None else 1
+            lo, hi = int(store.off[r]), int(store.off[r + 1])
+            qm, qi = np.asarray(store.mz[lo:hi], np.float64), np.asarray(store.it[lo:hi], np.float64)
+            q_nm = float(row_mass[r]) if row_mass is not None and np.isfinite(row_mass[r]) else prec - (1.007276 if pol >= 0 else -1.007276)
+            src, ref_rows, mols = refs.near(pol, prec)
+            for s, rr, m in zip(src, ref_rows, mols):
+                rm, ri = refs.peaks(int(s), int(rr))
+                if len(rm) < 3:
+                    continue
+                cos, k = cosine(qm, qi, rm, ri)
+                c["pairs"] += 1
+                if k >= LIBX_PEAKS and cos > best.get((int(s), int(m)), (-1.0, 0.0))[0]:
+                    best[(int(s), int(m))] = (cos, q_nm)
+        if not best:
+            continue
+        listed = g["metric_key"].astype(object).tolist()
+        first_cos = max((v[0] for (s, m), v in best.items() if v[0] >= LIBX_SHIELD and key(refs.structure(s, m)[0]) == listed[0]), default=0.0)
+        top = max(best.items(), key=lambda kv: kv[1][0])
+        (s, m), (cos, q_nm) = top
+        if cos < LIBX_SECOND:
+            continue
+        c["with_a_match"] += 1
+        if first_cos >= LIBX_SHIELD:
+            c["shielded"] += 1
+            continue
+        smiles, mass = refs.structure(s, m)
+        if q_nm > 0 and np.isfinite(mass) and abs(mass - q_nm) / q_nm > LIBX_MASS_PPM * 1e-6:
+            c["mass_rejected"] += 1
+            continue
+        k = key(smiles)
+        if k is None:
+            continue
+        place = listed.index(k) if k in listed else -1
+        if cos >= LIBX_FROM:
+            c["hits"] += 1
+            if place == 0:
+                c["first_already"] += 1
+            else:
+                out[i] = _with(g, place, smiles, k, 0)
+                c["moved_first" if place > 0 else "put_first"] += 1
+        else:
+            c["tier2_hits"] += 1
+            if place in (0, 1):
+                c["second_already"] += 1
+            elif len(g) >= 1:
+                out[i] = _with(g, place, smiles, k, 1)
+                c["moved_second" if place > 1 else "put_second"] += 1
+    c["refs"] = refs.n
+    c["seconds"] = round(time.time() - began, 1)
+    c["firsts_changed"] = c["moved_first"] + c["put_first"]
+    c["lists_changed"] = c["firsts_changed"] + c["moved_second"] + c["put_second"]
+    return out, c
+
+
 # ---- all of them -------------------------------------------------------------------------------------------------------
 def parse(text) -> tuple:
     """The steps named in 'net,uniq' (or a list), in the order they run. An unknown name is an error."""
@@ -738,17 +938,21 @@ def check_net_w(net_w, steps) -> float | None:
 
 
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
-          failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None) -> tuple[dict, dict]:
+          failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None,
+          extlib=None, refs: Refs | None = None) -> tuple[dict, dict]:
     """The lists ({molecule: frame in the gate's order}) through the steps named: the same frames with their rows in the new
     order, and what each step did. A step that breaks as a whole leaves the lists as they were before it and is named in
     the second value (on_error(step, err) is called; with none, the error is raised). net_w: the weight of the step net
-    (None or 0: NET_W)."""
+    (None or 0: NET_W). libx reads the pack's cache and the bank of extlib (refs: references already read) and runs last,
+    on the frames the other steps left."""
     steps = parse(steps)
     net_w = check_net_w(net_w, steps)
     state = State(lists, final)
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
     for step in steps:
+        if step == "libx":
+            continue
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
             if step == "net":
@@ -776,9 +980,19 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
                 raise
             on_error(step, err)
     out = {i: lists[i].iloc[state.order[i]] for i in state.ids}
+    if "libx" in steps:
+        try:
+            out, info["libx"] = libx(out, store, refs if refs is not None else refs_of(pack, extlib))
+            _say("after libx: done", start)
+        except Exception as err:  # noqa: BLE001
+            info["failed_steps"].append("libx")
+            info["libx"] = {"error": f"{type(err).__name__}: {err}"}
+            if on_error is None:
+                raise
+            on_error("libx", err)
     info["lists"] = int(len(state.ids))
-    info["lists_changed"] = int(sum(bool((state.order[i] != np.arange(len(state.order[i]))).any()) for i in state.ids))
-    info["firsts_changed"] = int(sum(1 for i in state.ids if state.key[i] and state.key[i][state.order[i][0]] != first0[i]))
+    info["lists_changed"] = int(sum(out[i]["metric_key"].tolist() != lists[i]["metric_key"].tolist() for i in state.ids))
+    info["firsts_changed"] = int(sum(1 for i in state.ids if len(out[i]) and out[i]["metric_key"].iloc[0] != first0[i]))
     return out, info
 
 
@@ -816,6 +1030,12 @@ def lines(info: dict) -> list[str]:
             out.append(f"ZINFER after lib: {d['over']:,} lists have a library match of {d['second']:g} or more, {d['shielded']:,} of them "
                        f"with a first place matched at {d['shield']:g} or more (shield); the match went first in {d['firsts_changed']:,} "
                        f"(of {d['start']:g} or more" + (f"; the first was of {was}" if was else "") + f"), second in {d['seconds']:,}")
+        elif step == "libx":
+            out.append(f"ZINFER after libx: {d['refs']:,} reference spectra, {d['pairs']:,} pairs in {d['seconds']:.0f} s; {d['with_a_match']:,} lists "
+                       f"with a match of {LIBX_SECOND:g} or more ({d['shielded']:,} shielded, {d['mass_rejected']:,} off in mass); "
+                       f"{d['hits']:,} of {LIBX_FROM:g} or more: {d['moved_first']:,} moved first, {d['put_first']:,} put first, {d['first_already']:,} "
+                       f"already first; {d['tier2_hits']:,} of {LIBX_SECOND:g} to {LIBX_FROM:g}: {d['moved_second']:,} moved second, "
+                       f"{d['put_second']:,} put second, {d['second_already']:,} already first or second")
         elif step == "keep1":
             out.append(f"ZINFER after keep1: the gate's first structure back first in {d['firsts_changed']:,} of {d['lists']:,} lists"
                        + (f" ({d['not_in_the_list']:,} lists no longer hold it)" if d["not_in_the_list"] else "")

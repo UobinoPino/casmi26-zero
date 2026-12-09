@@ -1103,3 +1103,13 @@ def test_the_public_libraries(kaggle):
     assert len(both) > 0 and np.allclose(both["lib_best0"], both["lib_best1"]) and np.allclose(both["lib_mean0"], both["lib_mean1"])
     said = json.loads((tmp / "x_ext" / "zinfer.json").read_text())
     assert said["extlib"]["k_with_evidence"] == x["k_with_evidence"]
+    # libx after the gate: the bank's spectra, measured as their query, put their structure first (or shield the list)
+    lx = infer.run(test, pack, tmp / "x_lx" / "submission.csv", extlib=bank, after="libx", errors="raise", **how)
+    assert lx["fallbacks"] == [] and lx["after"]["steps"] == ["libx"]
+    d = lx["after"]["libx"]
+    assert d["refs"] > 0 and d["with_a_match"] >= len(chosen) // 2
+    assert d["hits"] + d["shielded"] >= len(chosen) // 2
+    sub = pd.read_csv(tmp / "x_lx" / "submission.csv")
+    assert sub["molecule_id"].tolist() == kaggle["asked"]
+    assert all(len(x.split(";")) <= 25 for x in sub["smiles"])
+    assert any(x.startswith("ZINFER after libx") for x in infer.lines(lx))
