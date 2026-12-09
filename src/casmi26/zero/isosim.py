@@ -51,6 +51,7 @@ WEIGHTS = (1.0, 3.0, 5.0, 8.0)
 SHIP_COL, SHIP_W, SHIP_KEEP = "g_glacier", 5.0, 1   # the step iso of casmi26.zero.after: GLACIER's similarity, W 5, the first place kept
 SOURCES = ("glacier", "iceberg", "s")            # the simulators the step iso reads (column_of), in the order they are named
 SHIP_SOURCES = "glacier"
+FLOOR = 0.05                  # a file's column counts in a set where at least this share of the candidates has a value (values_of)
 SHIPPED = {"mass": 1.0, "docs": 0.2, "np": 1.0}   # what the list of 0.478 weighs in (scripts/ship_zero.sh --mass 1 --docs 0.2 --np 1)
 
 
@@ -250,9 +251,12 @@ def short(parts: list, cols=("mol", "world", "lane", "key14", "smiles")) -> pd.D
     return rows[rows.groupby(["mol", "world"], sort=False).cumcount() < rank.SHORT].reset_index(drop=True)
 
 
-def values_of(sets: dict, kinds, col: str, rows=None) -> dict:
+def values_of(sets: dict, kinds, col: str, rows=None, dropped: dict | None = None) -> dict:
     """The simulator's value of every candidate of every set: the table's column col, or the file rows' (mol, key14 or
-    key, col)."""
+    key, col). A file is of the sets it was asked for: in a set where under FLOOR of the candidates have a value, the
+    few that do are the same molecule's candidates of another world (the answer itself, asked for where the known
+    structures hold it), and a value only the answer has would tell it from the rest. There the column is left empty;
+    dropped, when given, takes {set: the share that had a value}."""
     from casmi26.zero import lanes
 
     out = {}
@@ -272,6 +276,13 @@ def values_of(sets: dict, kinds, col: str, rows=None) -> dict:
         key = t["key14"].to_numpy(dtype=object) if by == "key14" else lanes._keys(t["key14"].to_numpy(dtype=object), t["smiles"].to_numpy(dtype=object))
         idx = pd.MultiIndex.from_arrays([t["mol"].to_numpy(dtype=object), np.asarray(key, dtype=object)])
         out[k] = ev.reindex(idx).to_numpy(np.float64)
+        share = float(np.isfinite(out[k]).mean()) if len(out[k]) else 0.0
+        if 0.0 < share < FLOOR:
+            out[k] = np.full(len(out[k]), np.nan)
+            if dropped is not None:
+                dropped[k] = share
+            print(f"ZISOSIM note: the column {col} of {rows} has a value for {share:.2%} of the candidates of the set {k}: the file was not "
+                  "asked for that set, and the few it knows there are the answers themselves. Left empty in that set", flush=True)
     return out
 
 

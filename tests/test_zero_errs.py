@@ -71,7 +71,7 @@ def test_the_report_on_phase_1(chain, capsys, monkeypatch):  # noqa: F811
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZERRS")]
     heads = [x.split("== ")[1].split(":")[0] for x in said if x.startswith("ZERRS ==")]
     assert heads == ["check", "reach", "depth", "loss", "oracle", "evidence", "blocker", "rankers", "votes", "rerank", "formula", "agree", "library", "sure",
-                     "slices", "unique", "wasted"]
+                     "slices", "unique", "wasted", "stack"]
     for role in errs.READ:
         c = res["check"][role]
         assert abs(c["judge"] - c["by_key"]) < 2e-4, c                              # this module's lists are the judge's
@@ -95,6 +95,30 @@ def test_the_report_on_phase_1(chain, capsys, monkeypatch):  # noqa: F811
     assert said[-1].startswith("ZERRS done") and (tmp / "errs" / "errs.txt").read_text().splitlines() == said
     assert json.loads((tmp / "errs" / "errs.json").read_text())["lists"] == res["lists"]
     assert res["failed"] == [] and not any("FAILED" in x for x in said)
+    assert res["gate"]["by"] == "constants" and res["gate"]["left_empty"] == {}
+    for depth in ("5", "10", "25"):                                                 # the stack reads the column that knows the answers, and gains
+        c = res["stack"][depth]
+        assert c["lists"] > 0 and c["columns"] and c["every place"]["first_gained"] >= 0
+    assert res["stack"]["10"]["every place"]["gold"] + res["stack"]["10"]["every place"]["silver"] > 0
+    assert any(n.startswith("v_know") for n, _ in res["stack"]["10"]["columns"][:6])
+    # a file that knows only the answers of the sets it was not asked for says nothing there
+    only = pd.read_parquet(tmp / "errs_rows.parquet")
+    k_keys = set(zip(t.loc[t["set"] == "K", "mol"], t.loc[t["set"] == "K", "key14"]))
+    answers = set(zip(pairs.loc[pairs["y"].to_numpy(bool), "mol"], pairs.loc[pairs["y"].to_numpy(bool), "key14"]))
+    only = only[[(a, b) in k_keys or (a, b) in answers for a, b in zip(only["mol"], only["key14"])]]
+    only.to_parquet(tmp / "errs_k_rows.parquet", index=False)
+    capsys.readouterr()
+    from casmi26.zero import isosim
+
+    monkeypatch.setattr(isosim, "FLOOR", 0.5)             # the panel's sets are a few candidates: one answer is a third of a set
+    gated = errs.run(made, folds, tmp / "bench", tmp / "errs3", procs=2, sims={"know": (str(tmp / "errs_k_rows.parquet"), "g")}, chain=("rankers", 1.0))
+    text = capsys.readouterr().out
+    assert gated["failed"] == [] and gated["gate"]["by"] == "rankers" and gated["gate"]["strength"] == 1.0
+    assert "P" in gated["gate"]["left_empty"]["know"] and "K" not in gated["gate"]["left_empty"]["know"]
+    assert "left empty" in text and gated["found"]["know"]["P"] == 0.0 and gated["found"]["know"]["K"] == 1.0
+    for role in errs.READ:
+        c = gated["check"][role]
+        assert abs(c["judge"] - c["by_key"]) < 2e-4, c
     # a section that breaks says so and the others go on
     monkeypatch.setattr(errs, "kind_of_first", lambda *a, **k: (_ for _ in ()).throw(ValueError("broken on purpose")))
     again = errs.run(made, folds, tmp / "bench", tmp / "errs2", procs=2, sims={"know": (str(tmp / "errs_rows.parquet"), "g")})

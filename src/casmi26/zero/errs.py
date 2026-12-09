@@ -1,7 +1,8 @@
 """Where the lists go wrong, by how much, and why: a reading of Phase 1's files, list by list and ranker by ranker.
 
-Nothing is trained and no file of Phase 1 changes. The lists are the ones the board's 0.478 is made of, as far as the
-bench can make them: every set by its ranker out of fold, the sets merged by the constants of rank.json, with the
+No file of Phase 1 changes. The lists are the ones the board's 0.478 is made of, as far as the bench can make them:
+every set by its ranker out of fold, the sets merged by the constants of rank.json or, with --gate BY:STRENGTH, by the
+chain of casmi26.zero.gate fitted out of fold here (the kernel's lists chain and chain4 follow such a chain), with the
 evidence the lists for Kaggle take (mass 1, docs 0.2, np 1: casmi26.zero.isosim.SHIPPED). Every candidate is kept, not
 the first 25 alone, so the answer's place is known however deep it stands.
 
@@ -36,11 +37,16 @@ What the log says (every line starts with ZERRS; the sections in this order):
   slices    the board by what the query looks like (spectra, peaks, mass, the size of the list, the library's match)
   unique    the same structure first in several lists (the test's molecules are distinct: at most one is right)
   wasted    places of the first 25 taken by a structure the list already holds under another drawing
+  stack     one small re-ranker of the merged first 5, 10, 25 places, trained out of fold on what every candidate brings
+            (its set, its chance, its place in its set, the evidence, the columns): what a second stage over the merged
+            list pays, next to the oracle's ceiling, and what it reads
 
     python -m casmi26.zero.errs --rank RANK --folds SPLIT --lanes BENCH --out OUT [--docs docs.parquet]
-                                [--sim NAME=FILE:COLUMN ...] [--procs N]
+                                [--sim NAME=FILE:COLUMN ...] [--gate columns|rankers:STRENGTH] [--procs N]
 --sim adds a column no ranker read (a public simulator's similarity, as casmi26.zero.isosim reads it): it stands in
-votes, rerank and agree next to the table's own. Writes OUT/errs.json (every number), errs_lists.parquet (one row per
+votes, rerank, agree and stack next to the table's own. A file asked for one set says nothing of the others: where
+under isosim.FLOOR of a set's candidates have a value the column is left empty there (the few that have one are the
+answers themselves, asked for in the world whose known structures hold them). Writes OUT/errs.json (every number), errs_lists.parquet (one row per
 list), errs_sets.parquet (one row per set that holds the answer) and errs.txt (the lines).
 """
 from __future__ import annotations
@@ -66,7 +72,13 @@ WEIGHTS = (1.0, 3.0, 5.0)
 SIGNALS = ("s", "x", "frag_pars", "a_best", "emb", "fp", "lib_best")   # the table's columns the swap by agreement may read
 TAUS = (0.5, 0.6, 0.7, 0.8, 0.825, 0.9, 0.95)
 SURE = (0.2, 0.4, 0.6, 0.8, 0.9, 0.97)
-VOTES_SHOWN, RERANK_SHOWN, TOGETHER_SHOWN = 22, 24, 12   # lines of a block the log shows (errs.json has every one)
+VOTES_SHOWN, RERANK_SHOWN, TOGETHER_SHOWN = 22, 24, 12
+STACK = ("lib_best", "lib_mean", "lib_same", "x", "s", "s_min", "s_max", "frag_pars", "frag_one", "emb", "fp", "logit", "a_best", "d_votes", "d_pscore",
+         "d_gain", "g_score")   # the table's columns the stack reads of a candidate (with the evidence and every --sim)
+STACK_DEPTHS = (5, 10, 25)
+STACK_PARAMS = {"objective": "lambdarank", "learning_rate": 0.05, "num_leaves": 15, "min_data_in_leaf": 40, "feature_fraction": 0.8, "lambda_l2": 1.0,
+                "verbosity": -1, "seed": 0, "deterministic": True, "force_row_wise": True}
+STACK_ROUNDS = 300                                                    # fixed: nothing is chosen on the folds it is measured on   # lines of a block the log shows (errs.json has every one)
 
 
 def _log(message: str, start: float) -> None:
@@ -145,9 +157,10 @@ def oriented(name: str, v: np.ndarray) -> np.ndarray:
 
 
 # ---- every candidate of every list ------------------------------------------------------------------
-def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | None = None) -> tuple:
+def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | None = None, chain=None, folds=None, lanes=None) -> tuple:
     """Every candidate of Phase 1 with what the lists for Kaggle order it by, piece by piece: (the rows, the columns a
-    vote may read, the kinds, what each simulator found, docs read or not, rank.json)."""
+    vote may read, the kinds, what each simulator found, docs read or not, rank.json, what the gate is). chain: (BY,
+    strength) merges the sets by the chain of casmi26.zero.gate, fitted out of fold here, in place of the constants."""
     from casmi26.zero import docs as zdocs
     from casmi26.zero import evid, gate, isosim, nplike, rank, table
 
@@ -159,11 +172,32 @@ def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | No
         raise SystemExit(f"ZERRS FAILED: rank.json in {rank_dir} lists no set with a prior")
     temp = {k: float(kag[k]["temperature"] or 1.0) for k in kinds}
     prior = {k: float(kag["priors"][k]) for k in kinds}
+    told = {"by": "constants", "priors": prior}
+    of_set = {k: None for k in kinds}                         # the chain's chance of every set, one per set; None: the constant
+    if chain:
+        by, strength = chain
+        judge = rank.Judge(folds, lanes, t, procs)
+        use = {k: sets[k] for k in kinds}
+        q, where = gate.queries(use, judge.in_pubchem)
+        q["weight"] = gate.weights(q, judge.worlds)
+        temps = {k: float(report["temperature"].get(f"encoder_{k}" if by == "columns" else k) or 1.0) for k in kinds}
+        x, names = gate.features(q, where, use, {k: scores[k][gate.BY[by]] for k in kinds}, temps)
+        p, info, _ = gate.chain(q, x, names, kinds, 0, procs)
+        post = gate.blend(gate.posterior(p, kinds), prior, float(strength))
+        of_set = {k: np.asarray(post[k], np.float64)[where[k]] for k in kinds}
+        told = {"by": by, "strength": float(strength), "priors": prior,
+                "sets": {k: {"by": i["by"], "auc": i.get("auc"), "share": i.get("share"), "queries": i.get("queries")} for k, i in info.items()}}
+        _log(f"the gate: the chain by the {by} at strength {float(strength):g}, out of fold: " + "; ".join(
+            f"{k} " + (f"a model (AUC {i['auc']:.3f})" if i["by"] == "model" and i.get("auc") is not None else f"its share {i['share']:.3f}")
+            for k, i in info.items()), start)
     sims = sims or {}
-    value = {n: isosim.values_of(sets, kinds, col, path) for n, (path, col) in sims.items()}
+    empty = {n: {} for n in sims}
+    value = {n: isosim.values_of(sets, kinds, col, path, empty[n]) for n, (path, col) in sims.items()}
     found = {n: {k: round(float(np.isfinite(value[n][k]).mean()), 4) for k in kinds} for n in sims}
     for n, (path, col) in sims.items():
-        _log(f"the column {n}: {col} of {path or 'the table of Phase 1'}; known for " + ", ".join(f"{k} {v:.1%}" for k, v in found[n].items()), start)
+        _log(f"the column {n}: {col} of {path or 'the table of Phase 1'}; known for " + ", ".join(f"{k} {v:.1%}" for k, v in found[n].items())
+             + ("; left empty (only the answers had a value): " + ", ".join(f"{k} {v:.2%}" for k, v in empty[n].items()) if empty[n] else ""), start)
+    told["left_empty"] = {n: d for n, d in empty.items() if d}
     about = [c for c in table.ABOUT if c in t.columns]
     groups = [g for g in (table.ENC, table.LIB, table.DER, *table.OPTIONAL.values())]
     cols = [c for c in dict.fromkeys(c for g in groups for c in g) if c in t.columns]
@@ -190,8 +224,13 @@ def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | No
         st, sz = s.starts, s.sizes
         sc, e_np, e_docs = f["sc"].to_numpy(), f["e_np"].to_numpy(), f["e_docs"].to_numpy()
 
-        def inside(x, st=st, sz=sz, lp=np.log(prior[k])):
+        with np.errstate(divide="ignore"):
+            chance = np.log(prior[k]) if of_set[k] is None else np.log(np.repeat(of_set[k], sz))
+
+        def inside(x, st=st, sz=sz, lp=chance):
             return lp + np.log(np.maximum(rank.softmax(x, st, sz), 1e-300))
+
+        f["inset"] = (np.lexsort((-sc, f["sid"].to_numpy())).argsort() - np.repeat(st, sz) + 1).astype(np.float64)   # its place in its set, by the ranker
 
         f["f_ranker"] = inside(sc)
         f["f_nomass"] = inside(sc + e_np + e_docs)
@@ -199,6 +238,7 @@ def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | No
         f["f_nodocs"] = inside(sc + e_np)
         frames.append(f)
     a = pd.concat(frames, ignore_index=True)
+    a = a[np.isfinite(a["f_ranker"].to_numpy())].reset_index(drop=True)      # a set the chain gives no chance is left out, as rank.gated leaves it
     group = (a["mol"].astype(str) + "|" + a["world"].astype(str)).to_numpy()
     a["e_mass"] = isosim.SHIPPED["mass"] * evid.evidence(group, a["ppm"].to_numpy(np.float64), evid.MU, evid.SIGMA, evid.EPS)
     a["mass_fit"] = evid.loglike(a["ppm"].to_numpy(np.float64), evid.MU, evid.SIGMA, evid.EPS)
@@ -209,7 +249,7 @@ def candidates(rank_dir, docs=None, procs: int = 1, sims=None, start: float | No
     votes = cols + ["sc", "enc", "mass_fit", "np"] + (["docs"] if d is not None else []) + [f"v_{n}" for n in sims]
     _log(f"{len(a):,} candidates of the sets {', '.join(kinds)}; formulas read for {a['formula'].notna().mean():.1%}; "
          f"{len(votes)} columns to vote" + ("" if d is not None else "; no documentation table (docs 0)"), start)
-    return a, votes, kinds, found, d is not None, report
+    return a, votes, kinds, found, d is not None, report, told
 
 
 # ---- one row per list ------------------------------------------------------------------------------
@@ -471,6 +511,92 @@ def reranked(arr: dict, cols, w: float, keep: int, iso: bool) -> np.ndarray:
     return np.where(moves, new, hit)
 
 
+def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int = 1, rounds: int = STACK_ROUNDS):
+    """A re-ranker of the merged first `depth` places, out of fold: (the answer's place after it, 0-based and -1 where
+    the first `depth` do not hold it; the same with the first place kept; the columns it reads by their gain; lists
+    it scored). m: the judge's lists (one row per metric key, rank 1 = first) with `hit`; a list's fold is its
+    molecule's, a list of no fold is trained on and left as it is. None when there are not two folds to hold out."""
+    import lightgbm as lgb
+
+    from casmi26.zero import bench, rank
+
+    at = pd.Series(np.arange(len(L)), index=pd.MultiIndex.from_arrays([L["mol"].to_numpy(dtype=object), L["world"].to_numpy(dtype=object)]))
+    f = m[m["rank"] <= depth]
+    li = at.reindex(pd.MultiIndex.from_arrays([f["mol"].to_numpy(dtype=object), f["world"].to_numpy(dtype=object)])).to_numpy(np.float64)
+    f = f[np.isfinite(li)].copy()
+    f["li"] = li[np.isfinite(li)].astype(np.int64)
+    f = f.sort_values(["li", "rank"], kind="stable").reset_index(drop=True)
+    g, r = f["li"].to_numpy(), f["rank"].to_numpy(np.int64)
+    start = np.flatnonzero(np.r_[True, g[1:] != g[:-1]])
+    size = np.diff(np.r_[start, len(g)])
+    first = np.repeat(start, size)
+    fin = f["final"].to_numpy(np.float64)
+    e = np.exp(fin - fin[first])
+    total = np.repeat(np.add.reduceat(e, start), size)
+    second = np.where(size > 1, fin[np.minimum(start + 1, len(g) - 1)], np.nan)
+    kind, formula = f["set"].to_numpy(dtype=object), f["formula"].to_numpy(dtype=object)
+    x = {"place": r.astype(np.float64), "gap": fin - fin[first], "share": e / total, "first_share": 1.0 / total, "lead": np.repeat(fin[start] - second, size),
+         "same_set": (kind == kind[first]).astype(np.float64), "same_formula": (formula == formula[first]).astype(np.float64),
+         "of_formula": f.groupby(["li", "formula"], sort=False, dropna=False)["rank"].transform("size").to_numpy(np.float64)}
+    for k in kinds:
+        x[f"is_{k}"] = (kind == k).astype(np.float64)
+        x[f"first_{k}"] = (kind[first] == k).astype(np.float64)
+    own = [c for c in ("f_ranker", "sc", "enc", "inset", "e_mass", "mass_fit", "np", "docs", *cols) if c in f.columns]
+    for c in own:
+        x[c] = f[c].to_numpy(np.float64)
+    for c in [c for c in ("sc", "enc", "np", "docs", *cols) if c in f.columns]:      # the same, against the others of the list's first places
+        v = x[c]
+        ok = np.isfinite(v)
+        n = np.maximum(np.add.reduceat(ok.astype(np.float64), start), 1.0)
+        mean = np.add.reduceat(np.where(ok, v, 0.0), start) / n
+        sd = np.sqrt(np.maximum(np.add.reduceat(np.where(ok, v, 0.0) ** 2, start) / n - mean ** 2, 0.0))
+        x[f"{c}_z"] = np.where(ok, (v - np.repeat(mean, size)) / np.repeat(np.where(sd < 1e-8, 1.0, sd), size), np.nan)
+    names = list(x)
+    X = np.column_stack([x[n] for n in names]).astype(np.float32)
+    y = f["hit"].to_numpy(np.int32)
+    fold = L["fold"].to_numpy(np.int64)[g[start]]
+    world, role = L["world"].to_numpy(dtype=object)[g[start]], L["role"].to_numpy(dtype=object)[g[start]]
+    w = np.array([rank.ROLE_WEIGHT.get(q, 1.0) for q in role], np.float64)
+    for wd in set(world):                                     # a world weighs its share of the board, as the gate's queries do
+        sel = world == wd
+        w[sel] *= bench.QUOTA.get(wd, 0.0) / w[sel].sum()
+    w = w / w[w > 0].mean() if (w > 0).any() else np.ones(len(w))
+    held = sorted(int(v) for v in set(fold[fold >= 0]))
+    if len(held) < 2:
+        return None
+    pred = np.full(len(g), np.nan)
+    gain = np.zeros(len(names))
+    params = {**STACK_PARAMS, "num_threads": max(1, procs), "lambdarank_truncation_level": depth}
+    rows_of = np.repeat(np.arange(len(start)), size)
+    for v in held:
+        test = fold == v
+        train = ~test & (w > 0) & (np.add.reduceat(y, start) > 0)          # a list whose first places do not hold the answer teaches no order
+        if not train.any() or not test.any():
+            continue
+        tr, te = train[rows_of], test[rows_of]
+        data = lgb.Dataset(X[tr], label=y[tr], group=size[train], weight=np.repeat(w[train], size[train]), feature_name=names, free_raw_data=False)
+        model = lgb.train(params, data, num_boost_round=rounds)
+        pred[te] = model.predict(X[te])
+        gain += model.feature_importance("gain")
+    scored = np.isfinite(pred)
+    out = []
+    for kept in (False, True):
+        key = np.where(scored, pred, -r.astype(np.float64))                  # a list of no fold keeps its order
+        if kept:
+            key = np.where(r == 1, np.inf, key)
+        order = np.lexsort((r, -key, g))
+        new = np.empty(len(g), np.int64)
+        new[order] = np.arange(len(g)) - first
+        place = np.full(len(L), -1, np.int64)
+        hit = y > 0
+        place[g[hit]] = new[hit]
+        out.append(place)
+    lists = np.zeros(len(L), bool)
+    lists[g[start][np.add.reduceat(scored.astype(np.int64), start) > 0]] = True
+    top = sorted(zip(names, gain / max(gain.sum(), 1e-12)), key=lambda nv: -nv[1])
+    return out[0], out[1], [(n, round(float(v), 4)) for n, v in top if v > 0], lists
+
+
 # ---- the report ---------------------------------------------------------------------------------------
 def shares(counts, total) -> str:
     return " ".join(f"{name} {c / max(total, 1):.1%}" for name, c in zip((*NAMES, "none"), counts) if c)
@@ -481,7 +607,7 @@ def depth_line(place, sel) -> tuple[str, list]:
     return shares(b, int(sel.sum())), b.tolist()
 
 
-def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None) -> dict:
+def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None) -> dict:
     from casmi26.zero import rank
 
     start = time.time()
@@ -489,13 +615,13 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None) -> di
     out.mkdir(parents=True, exist_ok=True)
     say = Page()
     failed: list[str] = []
-    a, votes, kinds, found, with_docs, report = candidates(rank_dir, docs, procs, sims, start)
+    a, votes, kinds, found, with_docs, report, told = candidates(rank_dir, docs, procs, sims, start, chain, folds, lanes)
     judge = rank.Judge(folds, lanes, a, procs)
     L, a, S = lists_of(a, judge, kinds, procs)
     board = Board(L, judge.worlds)
     worlds = list(judge.worlds)
     res: dict = {"rank": str(rank_dir), "kinds": kinds, "worlds": worlds, "docs": with_docs, "sims": {k: list(v) for k, v in (sims or {}).items()},
-                 "found": found, "lists": int(len(L)), "candidates": int(len(a)), "quota_covered": {r: round(board.covered(r), 2) for r in ROLES}}
+                 "found": found, "gate": told, "lists": int(len(L)), "candidates": int(len(a)), "quota_covered": {r: round(board.covered(r), 2) for r in ROLES}}
     world, role = L["world"].to_numpy(dtype=object), L["role"].to_numpy(dtype=object)
     place = L["place"].to_numpy()
     base = rr(place)
@@ -510,6 +636,11 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None) -> di
     arr = top_arrays(m, L, [*votes, "final"])
     official = rr(arr["hit"] + 1)
     say.head("check: the lists are the shipped evidence's (mass 1, np 1" + (", docs 0.2)" if with_docs else ", NO docs table: docs 0)"))
+    say("the gate: " + ("the constants of rank.json (" + ", ".join(f"{k} {v:.3f}" for k, v in told["priors"].items()) + ")" if told["by"] == "constants" else
+                        f"the chain by the {told['by']} at strength {told['strength']:g}, fitted out of fold ("
+                        + ", ".join(f"{k} " + (f"a model, AUC {i['auc']:.3f}" if i["by"] == "model" and i.get("auc") is not None else "its share") for k, i in told["sets"].items()) + ")"))
+    for n, d in told["left_empty"].items():
+        say(f"the column {n} is left empty in the sets {', '.join(d)}: there only the answers had a value (the file was asked for the known structures)")
     say(f"{len(L):,} lists the bench scores ({', '.join(f'{w} {int((world == w).sum()):,}' for w in worlds)}), {len(a):,} candidates, sets "
         + ", ".join(f"{k} {int(L[f'n_{k}'].gt(0).sum()):,}" for k in kinds))
     for r in READ:
@@ -1039,6 +1170,40 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None) -> di
         failed.append("wasted")
         say(f"FAILED the section wasted: {_where(e)} (the other sections go on)")
 
+    # ---- stack
+    try:
+        say.head("stack: one small re-ranker of the merged first places, out of fold (what a second stage over the merged list pays; the oracle is its ceiling)")
+        say("It reads of every candidate: its place, its chance and its gap to the first, its set, its place in its set, the evidence, the table's columns "
+            "and the --sim ones, each also against the other first places of its list. `every place`: it may change the first; `first kept`: the places "
+            "from 2 on. Then the same on the lists the first candidate is not sure of (chance under 0.5) and on the sure ones")
+        res["stack"] = {}
+        hit0 = arr["hit"]
+        not_sure = ~(L["sure"].to_numpy(np.float64) >= 0.5)
+        cols = [c for c in (*STACK, *[f"v_{n}" for n in (sims or {})]) if c in m.columns and np.isfinite(m[c].to_numpy(np.float64)).any()]
+        for depth in STACK_DEPTHS:
+            got = stack(m, L, kinds, cols, depth, procs)
+            if got is None:
+                say("the panel has fewer than two folds: nothing to hold out")
+                break
+            cell = {"columns": got[2][:20], "lists": int(got[3].sum())}
+            for name, new in (("every place", got[0]), ("first kept", got[1])):
+                new = np.where((hit0 >= 0) & (hit0 < depth), new, hit0)
+                d = rr(new + 1) - official
+                moved = got[3] & (hit0 >= 0) & (hit0 < depth)
+                cell[name] = {"gold": round(board(d, "gold"), 4), "silver": round(board(d, "silver"), 4),
+                              "worlds": {r: {w: round(v, 4) for w, v in board.worlds(d, r).items()} for r in READ},
+                              "unsure": {r: round(board(d, r, not_sure), 4) for r in READ}, "sure": {r: round(board(d, r, ~not_sure), 4) for r in READ},
+                              "first_gained": int((moved & (new == 0) & (hit0 != 0)).sum()), "first_lost": int((moved & (new != 0) & (hit0 == 0)).sum())}
+                c = cell[name]
+                say(f"first {depth:>2}, {name:11}: " + " | ".join(
+                    f"{r} {c[r]:+.4f} (" + " ".join(f"{w} {v:+.3f}" for w, v in c["worlds"][r].items()) + f"; unsure lists {c['unsure'][r]:+.4f}, sure {c['sure'][r]:+.4f})"
+                    for r in READ) + f" | the answer made first in {c['first_gained']:,} lists, taken from the first place in {c['first_lost']:,}")
+            say(f"first {depth:>2}, what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in cell["columns"][:14]))
+            res["stack"][str(depth)] = cell
+    except Exception as e:  # one section that fails must not take the others with it
+        failed.append("stack")
+        say(f"FAILED the section stack: {_where(e)} (the other sections go on)")
+
     keep = [c for c in L.columns if c not in ("ans_row", "first_row")]
     L[keep].to_parquet(out / "errs_lists.parquet", index=False)
     S.drop(columns=["ans_row", "first_row"]).to_parquet(out / "errs_sets.parquet", index=False)
@@ -1060,9 +1225,17 @@ def main(argv=None) -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--docs", default=None, help="docs.parquet of casmi26.zero.docs (without it the lists take no documentation)")
     ap.add_argument("--sim", action="append", default=[], help="NAME=FILE:COLUMN or NAME=table:COLUMN, a column no ranker read; may be repeated")
+    ap.add_argument("--gate", default=None, help="BY:STRENGTH (columns:0.5, rankers:1, ...): the sets merged by the chain of casmi26.zero.gate, fitted "
+                                                 "out of fold, as the kernel's lists chain and chain4 merge them; left out: the constants of rank.json")
     ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
-    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim))
+    chain = None
+    if a.gate:
+        by, _, strength = a.gate.partition(":")
+        if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
+            raise SystemExit(f"ZERRS FAILED: --gate is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1, not {a.gate}")
+        chain = (by, float(strength or 1))
+    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim), chain)
 
 
 if __name__ == "__main__":
