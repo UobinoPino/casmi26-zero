@@ -11,6 +11,7 @@
 # The similarity: the column s of the table (our simulator S3, out of fold), unless
 #   ZISOSIM_ROWS=file ZISOSIM_COL=name   the values of a file (mol, key14 or key, name), like GLACIER's:
 #   ZISOSIM_ROWS=$CASMI_RESULTS/zero/pubcol-e6s3x/pub_rows.parquet ZISOSIM_COL=g   (cluster/zero_pubcol.sh writes it)
+#   ZISOSIM_ALSO=s   a second simulator, a column of the table: each alone and the two together (GLACIER and S3)
 # The lines to read: grep -hE "^ZISOSIM|FAILED" $(ls -t $CASMI_RESULTS/logs/zisosim.*.log | head -1)
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -24,7 +25,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the measurement is queued there"; }
-  for v in ZENC_RUN ZISOSIM_ROWS ZISOSIM_COL ZEVID_DOCS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZISOSIM_ROWS ZISOSIM_COL ZISOSIM_ALSO ZEVID_DOCS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zisosim --cpus 28 --mem 64 --hours 2 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_isosim.sh
 fi
@@ -32,9 +33,9 @@ fi
 source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 run="${ZENC_RUN:-}"
-col="${ZISOSIM_COL:-s}"; rows="${ZISOSIM_ROWS:-}"
+col="${ZISOSIM_COL:-s}"; rows="${ZISOSIM_ROWS:-}"; also="${ZISOSIM_ALSO:-}"
 F="$CASMI_RESULTS/zero/folds"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"; R="$CASMI_RESULTS/zero/rank${run:+-$run}"
-O="$CASMI_RESULTS/zero/isosim${run:+-$run}-$col"
+O="$CASMI_RESULTS/zero/isosim${run:+-$run}-$col${also:++$also}"
 P="${CASMI_CPUS:-16}"
 docs="${ZEVID_DOCS:-}"
 if [ -z "$docs" ]; then
@@ -42,7 +43,7 @@ if [ -z "$docs" ]; then
 elif [ ! -s "$docs" ]; then
   echo "ZISOSIM FAILED: ZEVID_DOCS=$docs is not there"; exit 2
 fi
-echo "[$(date -Is)] zero_isosim on $(hostname): $P cores, Phase 1 in $R, the similarity ${rows:+of $rows, }column $col, the documentation's table ${docs:-NOT FOUND (no docs)}, results $O"
+echo "[$(date -Is)] zero_isosim on $(hostname): $P cores, Phase 1 in $R, the similarity ${rows:+of $rows, }column $col${also:+ and the column $also of the table}, the documentation's table ${docs:-NOT FOUND (no docs)}, results $O"
 [ -s "$F/molecules.parquet" ] || { echo "ZISOSIM FAILED: no split in $F"; exit 2; }
 [ -s "$R/table.parquet" ] && [ -s "$R/oof.parquet" ] && [ -s "$R/rank.json" ] \
   || { echo "ZISOSIM FAILED: Phase 1 did not finish in $R (grep -h 'ZRANK' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
@@ -50,7 +51,7 @@ echo "[$(date -Is)] zero_isosim on $(hostname): $P cores, Phase 1 in $R, the sim
 [ -z "$rows" ] || [ -s "$rows" ] || { echo "ZISOSIM FAILED: ZISOSIM_ROWS=$rows is not there"; exit 2; }
 zero_env || { echo "ZISOSIM FAILED: the environment could not be built on $(hostname)"; exit 1; }
 mkdir -p "$O"
-"$ZPY" -m casmi26.zero.isosim lab --rank "$R" --folds "$F" --lanes "$B" --out "$O" --col "$col" ${rows:+--rows "$rows"} --procs "$P" \
+"$ZPY" -m casmi26.zero.isosim lab --rank "$R" --folds "$F" --lanes "$B" --out "$O" --col "$col" ${rows:+--rows "$rows"} ${also:+--also "$also"} --procs "$P" \
   ${docs:+--docs "$docs"} || { echo "ZISOSIM FAILED: the lab"; exit 1; }
 echo "ZISOSIM results: $O"
 echo "[$(date -Is)] zero_isosim done"

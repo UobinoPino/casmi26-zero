@@ -5,20 +5,24 @@ them apart, the fragmentation does. This step leaves the ranker alone and touche
 candidates at the places KEEP+1 to 25 that have the formula of the first candidate keep their places as a block, and
 inside the block they are ordered again by
 
-  -place + W x z      z: the candidate's similarity as a z-score among the block's (0 without one)
+  -place + W x z      z: the candidate's similarity as a z-score among the block's (0 without one); with two
+                      simulators, the mean of the two z-scores the candidate has
 
 as the public notebooks do with FR 3-25 (casmi26.zero.fr325). The other candidates do not move. The similarity is a
 simulator's: the column s of the table of Phase 1 (casmi26.zero.sim, our simulator, out of fold) or the values of a
 file (mol, key14 or key, a column), like pub_rows.parquet of casmi26.zero.pubcol (GLACIER, the column g).
 
 lab   what it is worth on the bench, on the files of Phase 1 (out of fold), on the list that takes the evidence the
-      lists for Kaggle take (mass 1, docs 0.2, np 1): the weights W, KEEP 2 and 1, and the same order on every
-      candidate of the places 3-25 (not the isomers alone) for comparison. The lines start with ZISOSIM; first the
-      statistics of the lists: how often the answer stands at the places 3-25, how often it is then an isomer of the
-      first, and how often it has the best similarity of its block.
+      lists for Kaggle take (mass 1, docs 0.2, np 1), cut to its first 25 as the lists for Kaggle are when the steps
+      after the gate read them: the weights W, KEEP 2 and 1, each simulator alone and, with --also, the two together;
+      the same order on every candidate of the places 3-25 (not the isomers alone), and the list's first 50 instead
+      of 25 (what the places 26-50 would add), for comparison. The lines start with ZISOSIM; first the statistics of
+      the lists: how often the answer stands at the places 3-25, how often it is then an isomer of the first, and how
+      often it has the best similarity of its block.
 
   python -m casmi26.zero.isosim lab --rank RANK --folds FOLDS --lanes BENCH --out OUT [--col s] [--rows FILE --col g]
-                                    [--docs docs.parquet] [--procs N]
+                                    [--also s] [--docs docs.parquet] [--procs N]
+--also COL  a second simulator: the column COL of the table of Phase 1, next to the first.
 """
 from __future__ import annotations
 
@@ -33,7 +37,8 @@ import numpy as np
 import pandas as pd
 
 KEEP = 2
-WEIGHTS = (0.5, 1.0, 2.0, 3.0, 5.0)
+DEPTH = 25                    # the lists the steps after the gate read (casmi26.zero.infer.GUESSES)
+WEIGHTS = (1.0, 3.0, 5.0, 8.0)
 SHIPPED = {"mass": 1.0, "docs": 0.2, "np": 1.0}   # what the list of 0.478 weighs in (scripts/ship_zero.sh --mass 1 --docs 0.2 --np 1)
 
 
@@ -77,7 +82,8 @@ def zscore(v) -> np.ndarray:
 def order(formula, value, w: float, keep: int = KEEP, iso: bool = True) -> np.ndarray:
     """One list in its order -> the new order (positions into the list). The movable candidates are the places past
     `keep` (with the formula of the first, when iso); they keep their places as a block and are sorted inside it by
-    -place + w z, ties by place."""
+    -place + w z, ties by place. value: one per candidate, or one row per candidate with a column per simulator (z is
+    then the mean of the z-scores a candidate has)."""
     n = len(value)
     idx = np.arange(n)
     if n <= keep + 1:
@@ -91,7 +97,10 @@ def order(formula, value, w: float, keep: int = KEEP, iso: bool = True) -> np.nd
     m = np.flatnonzero(mov)
     if len(m) < 2:
         return idx
-    z = np.nan_to_num(zscore(np.asarray(value, np.float64)[m]), nan=0.0)
+    v = np.asarray(value, np.float64).reshape(n, -1)[m]
+    zs = np.column_stack([zscore(v[:, c]) for c in range(v.shape[1])])
+    have = np.isfinite(zs).sum(axis=1)
+    z = np.where(have > 0, np.nansum(zs, axis=1) / np.maximum(have, 1), 0.0)
     key = -(m + 1.0) + w * z
     out = idx.copy()
     out[m] = m[np.lexsort((m, -key))]
@@ -107,12 +116,12 @@ def bounds(rows: pd.DataFrame) -> np.ndarray:
     return np.r_[np.flatnonzero(new), len(rows)]
 
 
-def reorder(rows: pd.DataFrame, w: float, keep: int = KEEP, iso: bool = True) -> tuple[pd.DataFrame, dict]:
-    """rows: lists sorted by (mol, world, final descending), with formula and value -> the same rows put in their new
-    order, final rewritten so that the order holds; and what moved."""
+def reorder(rows: pd.DataFrame, w: float, keep: int = KEEP, iso: bool = True, cols=("value",)) -> tuple[pd.DataFrame, dict]:
+    """rows: lists sorted by (mol, world, final descending), with formula and the simulators' columns cols -> the same
+    rows put in their new order, final rewritten so that the order holds; and what moved."""
     cut = bounds(rows)
     f = rows["formula"].to_numpy(dtype=object)
-    v = rows["value"].to_numpy(np.float64)
+    v = rows[list(cols)].to_numpy(np.float64)
     take = np.arange(len(rows))
     changed = third = 0
     for a, b in pairwise(cut):
@@ -127,12 +136,12 @@ def reorder(rows: pd.DataFrame, w: float, keep: int = KEEP, iso: bool = True) ->
     return out, {"lists": int(len(cut) - 1), "changed": changed, "third_changed": third}
 
 
-def stats(rows: pd.DataFrame, keep: int = KEEP) -> dict:
+def stats(rows: pd.DataFrame, keep: int = KEEP, col: str = "value") -> dict:
     """On the lists before any order: per role, how often the answer is at the places keep+1 to 25, how often it is then
     an isomer of the first, how often it has the best value of its block, and the block's mean size."""
     cut = bounds(rows)
     f = rows["formula"].to_numpy(dtype=object)
-    v = rows["value"].to_numpy(np.float64)
+    v = rows[col].to_numpy(np.float64)
     y = rows["y"].to_numpy(bool)
     role = rows["role"].to_numpy(dtype=object)
     acc: dict = {}
@@ -164,15 +173,16 @@ def stats(rows: pd.DataFrame, keep: int = KEEP) -> dict:
 
 
 def short(parts: list, cols=("mol", "world", "lane", "key14", "smiles")) -> pd.DataFrame:
-    """parts: (Sets, the value a candidate is listed by, the simulator's value) -> the first 25 of every list, with the
-    answer flag and the role."""
+    """parts: (Sets, the value a candidate is listed by, {name: a simulator's value}) -> the first rank.SHORT of every
+    list, with the answer flag, the role and a column v_name per simulator."""
     from casmi26.zero import rank
 
     frames = []
-    for s, final, value in parts:
+    for s, final, values in parts:
         f = s.t[list(cols)].copy()
         f["final"] = np.asarray(final, np.float64)
-        f["value"] = np.asarray(value, np.float64)
+        for name, value in values.items():
+            f[f"v_{name}"] = np.asarray(value, np.float64)
         f["y"] = s.y > 0
         f["role"] = np.repeat(s.role, s.sizes)
         frames.append(f[np.isfinite(f["final"])])
@@ -205,7 +215,7 @@ def values_of(sets: dict, kinds, col: str, rows=None) -> dict:
     return out
 
 
-def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs: int = 1, weights=WEIGHTS) -> dict:
+def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs: int = 1, weights=WEIGHTS, also=None) -> dict:
     from casmi26.zero import docs as zdocs
     from casmi26.zero import evid, gate, nplike, rank
 
@@ -221,10 +231,17 @@ def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs
     base = {k: np.asarray(scores[k][kag[k]["by"]], np.float64) / temp[k] for k in kinds}
     cut = np.r_[0, np.cumsum([len(sets[k].t) for k in kinds])]
     groups = {k: np.repeat(np.arange(len(sets[k].sizes)), sets[k].sizes) for k in kinds}
-    value = values_of(sets, kinds, col, rows)
-    source = f"the column {col} of {rows}" if rows else f"the column {col} of the table of Phase 1"
-    found = {k: round(float(np.isfinite(value[k]).mean()), 4) for k in kinds}
-    _log(f"the simulator's value: {source}; known for " + ", ".join(f"{k} {v:.1%}" for k, v in found.items()), start)
+    if also is not None and also == col and rows is None:
+        raise SystemExit(f"ZISOSIM FAILED: --also {also} is the first simulator again")
+    names = [col] + ([also] if also is not None else [])
+    value = {col: values_of(sets, kinds, col, rows)}
+    source = {col: f"the column {col} of {rows}" if rows else f"the column {col} of the table of Phase 1"}
+    if also is not None:
+        value[also] = values_of(sets, kinds, also)
+        source[also] = f"the column {also} of the table of Phase 1"
+    found = {n: {k: round(float(np.isfinite(value[n][k]).mean()), 4) for k in kinds} for n in names}
+    for n in names:
+        _log(f"the simulator {n}: {source[n]}; known for " + ", ".join(f"{k} {v:.1%}" for k, v in found[n].items()), start)
 
     # the evidence the lists for Kaggle take: mass, docs, np (as casmi26.zero.isdb.lab)
     whole = pd.concat([sets[k].t[["mol", "world"]].assign(ppm=evid.ppm_of(sets[k].t)) for k in kinds], ignore_index=True)
@@ -241,23 +258,26 @@ def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs
     for j, k in enumerate(kinds):
         s = sets[k]
         lp = np.log(prior[k]) + np.log(np.maximum(rank.softmax(base[k] + shipped[k], s.starts, s.sizes), 1e-300))
-        parts.append((s, lp + mass[cut[j]:cut[j + 1]], value[k]))
-    listed = short(parts)
-    listed["formula"] = formulas(listed["smiles"].to_numpy(dtype=object), procs)
-    _log(f"the lists: {len(bounds(listed)) - 1:,}, {len(listed):,} rows; formulas read for {listed['formula'].notna().mean():.1%}", start)
+        parts.append((s, lp + mass[cut[j]:cut[j + 1]], {n: value[n][k] for n in names}))
+    wide = short(parts)
+    wide["formula"] = formulas(wide["smiles"].to_numpy(dtype=object), procs)
+    listed = wide[wide.groupby(["mol", "world"], sort=False).cumcount() < DEPTH].reset_index(drop=True)
+    _log(f"the lists: {len(bounds(listed)) - 1:,}, {len(listed):,} rows in their first {DEPTH}; formulas read for "
+         f"{listed['formula'].notna().mean():.1%}", start)
 
     res = {"rank": str(rank_dir), "source": source, "found": found, "kinds": kinds, "variants": {}, "moved": {}, "stats": {}}
-    for keep in (KEEP, 1):
-        res["stats"][keep] = st = stats(listed, keep)
-        for role in ("gold", "silver", "bronze"):
-            r = st.get(role)
-            if not r or not r["answer_later"]:
-                continue
-            print(f"ZISOSIM {role}, places {keep + 1}-25: of {r['lists']:,} lists the answer is listed in {r['answer_listed']:,}, at the places "
-                  f"{keep + 1}-25 in {r['answer_later']:,}; there it is an isomer of the first in {r['answer_isomer']:,} "
-                  f"({r['answer_isomer'] / r['answer_later']:.1%}), with a value in {r['answer_with_value']:,}, with its block's best value in "
-                  f"{r['answer_best']:,}" + (f" ({r['answer_best'] / r['answer_with_value']:.1%})" if r["answer_with_value"] else "")
-                  + f"; isomers of the first at those places: {r['block']} a list", flush=True)
+    for n in names:
+        for keep in (KEEP, 1):
+            res["stats"][f"{n}, keep {keep}"] = st = stats(listed, keep, f"v_{n}")
+            for role in ("gold", "silver", "bronze"):
+                r = st.get(role)
+                if not r or not r["answer_later"]:
+                    continue
+                print(f"ZISOSIM {n}, {role}, places {keep + 1}-{DEPTH}: of {r['lists']:,} lists the answer is listed in {r['answer_listed']:,}, at the places "
+                      f"{keep + 1}-{DEPTH} in {r['answer_later']:,}; there it is an isomer of the first in {r['answer_isomer']:,} "
+                      f"({r['answer_isomer'] / r['answer_later']:.1%}), with a value in {r['answer_with_value']:,}, with its block's best "
+                      f"value in {r['answer_best']:,}" + (f" ({r['answer_best'] / r['answer_with_value']:.1%})" if r["answer_with_value"] else "")
+                      + f"; isomers of the first at those places: {r['block']} a list", flush=True)
 
     ref = judge(listed)
 
@@ -273,15 +293,19 @@ def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs
     print("ZISOSIM MRR@25 out of fold by role and world, then (>) the board; at the end of a line, what it changes on the board "
           "against the shipped list", flush=True)
     said("shipped evidence (mass 1, np 1" + (", docs 0.2)" if pops else ", no docs table)"), ref)
-    for w in weights:
-        r, moved = reorder(listed, w, KEEP, iso=True)
-        said(f"isomers {KEEP + 1}-25, W {w:g}", judge(r), moved)
-    for w in (1.0, 3.0):
-        r, moved = reorder(listed, w, 1, iso=True)
-        said(f"isomers 2-25, W {w:g} (keep 1)", judge(r), moved)
-    for w in (1.0, 3.0):
-        r, moved = reorder(listed, w, KEEP, iso=False)
-        said(f"every candidate {KEEP + 1}-25, W {w:g}", judge(r), moved)
+    groups_of = {n: (f"v_{n}",) for n in names}
+    if also is not None:
+        groups_of[f"{col}+{also}"] = tuple(f"v_{n}" for n in names)
+    for label, cols in groups_of.items():
+        for keep in (KEEP, 1):
+            for w in weights:
+                r, moved = reorder(listed, w, keep, iso=True, cols=cols)
+                said(f"{label}: isomers {keep + 1}-{DEPTH}, W {w:g}" + (" (keep 1)" if keep == 1 else ""), judge(r), moved)
+    first = (f"v_{col}",)
+    r, moved = reorder(listed, 3.0, KEEP, iso=False, cols=first)
+    said(f"{col}: every candidate {KEEP + 1}-{DEPTH}, W 3", judge(r), moved)
+    r, moved = reorder(wide, 3.0, 1, iso=True, cols=first)
+    said(f"{col}: isomers 2-50, W 3 (keep 1), first 50", judge(r), moved)
     res["seconds"] = round(time.time() - start, 1)
     (out / "isosim_lab.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
     print(f"ZISOSIM done: {out / 'isosim_lab.json'}", flush=True)
@@ -298,10 +322,11 @@ def main(argv=None) -> None:
     lb.add_argument("--out", required=True)
     lb.add_argument("--col", default="s")
     lb.add_argument("--rows", default=None)
+    lb.add_argument("--also", default=None)
     lb.add_argument("--docs", default=None)
     lb.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
-    lab(a.rank, a.folds, a.lanes, a.out, a.col, a.rows, a.docs, a.procs)
+    lab(a.rank, a.folds, a.lanes, a.out, a.col, a.rows, a.docs, a.procs, also=a.also)
 
 
 if __name__ == "__main__":

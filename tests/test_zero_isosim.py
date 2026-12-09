@@ -27,6 +27,8 @@ def test_reorder_keeps_the_lists_apart():
     rows = pd.DataFrame({"mol": ["a"] * 4 + ["b"] * 3, "world": ["A"] * 7, "final": [4, 3, 2, 1, 3, 2, 1.0],
                          "formula": ["X", "X", "X", "X", "Y", "Y", "Y"], "value": [0, 0, 0, 1.0, 0, 0, 0]})
     out, moved = isosim.reorder(rows, 5.0)
+    two = rows.assign(other=[0, 0, 0, -1.0, 0, 0, 0])
+    assert isosim.reorder(two, 5.0, cols=("value", "other"))[1]["changed"] == 0     # the two simulators disagree: the mean is 0
     assert moved == {"lists": 2, "changed": 1, "third_changed": 1}
     assert list(out["value"][:4]) == [0, 0, 1.0, 0] and list(out["mol"]) == list(rows["mol"])
     assert (out.groupby("mol")["final"].apply(lambda x: x.is_monotonic_decreasing)).all()
@@ -50,13 +52,15 @@ def test_the_lab_on_phase_1(chain, capsys):  # noqa: F811
     g = np.where(pairs["y"].to_numpy(bool), 0.9, rng.uniform(0.0, 0.5, len(pairs)))     # a simulator that knows the answers
     pd.DataFrame({"mol": pairs["mol"], "key14": pairs["key14"], "g": g}).to_parquet(tmp / "iso_rows.parquet", index=False)
     capsys.readouterr()
-    res = isosim.lab(made, folds, tmp / "bench", tmp / "isosim", col="g", rows=tmp / "iso_rows.parquet", procs=2)
+    res = isosim.lab(made, folds, tmp / "bench", tmp / "isosim", col="g", rows=tmp / "iso_rows.parquet", procs=2, also="y")
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZISOSIM")]
     v = res["variants"]
     ship = [k for k in v if k.startswith("shipped evidence")][0]
-    assert {"isomers 3-25, W 3", "isomers 2-25, W 1 (keep 1)", "every candidate 3-25, W 3"} <= set(v)
-    assert v["every candidate 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"]
-    assert v["isomers 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"] - 1e-9
+    assert {"g: isomers 3-25, W 3", "g: isomers 2-25, W 1 (keep 1)", "y: isomers 3-25, W 8", "g+y: isomers 2-25, W 5 (keep 1)",
+            "g: every candidate 3-25, W 3", "g: isomers 2-50, W 3 (keep 1), first 50"} <= set(v)
+    assert v["g: every candidate 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"]
+    assert v["g: isomers 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"] - 1e-9
+    assert any(x.startswith("ZISOSIM y, silver, places 3-25") for x in said)
     assert said[-1].startswith("ZISOSIM done") and json.loads((tmp / "isosim" / "isosim_lab.json").read_text())["variants"].keys() == v.keys()
     with pytest.raises(SystemExit, match="no column"):
         isosim.lab(made, folds, tmp / "bench", tmp / "isosim2", col="nothing", procs=1)
