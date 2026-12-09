@@ -20,6 +20,11 @@ lab   what it is worth on the bench, on the files of Phase 1 (out of fold), on t
       the lists: how often the answer stands at the places 3-25, how often it is then an isomer of the first, and how
       often it has the best similarity of its block.
 
+The step iso of casmi26.zero.after (rerank) does this on the lists for Kaggle with GLACIER's similarity, which
+casmi26.zero.infer --glacier STORE computes for the candidates of the set K (the store of cluster/zero_pub.sh, the
+dataset casmi26-zero-glacier): the lab's choice on the run e6s3x, KEEP 1 and W 5 (gold +0.0167, silver +0.0056 on
+the board as the bench measures it; our simulator S3 lost gold, and with GLACIER it weakened it).
+
   python -m casmi26.zero.isosim lab --rank RANK --folds FOLDS --lanes BENCH --out OUT [--col s] [--rows FILE --col g]
                                     [--also s] [--docs docs.parquet] [--procs N]
 --also COL  a second simulator: the column COL of the table of Phase 1, next to the first.
@@ -39,6 +44,7 @@ import pandas as pd
 KEEP = 2
 DEPTH = 25                    # the lists the steps after the gate read (casmi26.zero.infer.GUESSES)
 WEIGHTS = (1.0, 3.0, 5.0, 8.0)
+SHIP_COL, SHIP_W, SHIP_KEEP = "g", 5.0, 1   # the step iso of casmi26.zero.after: GLACIER's similarity, W 5, the first place kept
 SHIPPED = {"mass": 1.0, "docs": 0.2, "np": 1.0}   # what the list of 0.478 weighs in (scripts/ship_zero.sh --mass 1 --docs 0.2 --np 1)
 
 
@@ -105,6 +111,34 @@ def order(formula, value, w: float, keep: int = KEEP, iso: bool = True) -> np.nd
     out = idx.copy()
     out[m] = m[np.lexsort((m, -key))]
     return out
+
+
+def rerank(lists: dict, col: str = SHIP_COL, w: float = SHIP_W, keep: int = SHIP_KEEP) -> tuple[dict, dict]:
+    """The step iso of casmi26.zero.after: every list ({molecule: frame with smiles and col}) with the isomers of its
+    first candidate, past the first `keep` places, ordered again inside their places by col (order). A list without a
+    value of col stays as it was."""
+    if lists and not any(col in f.columns for f in lists.values()):
+        raise KeyError(f"the lists have no column {col}: GLACIER's similarity was not computed (casmi26.zero.infer --glacier)")
+    n = {"lists": len(lists), "with_value": 0, "changed": 0, "second_changed": 0, "weight": w, "keep": keep, "column": col}
+    out, seen = dict(lists), {}
+    for i, f in lists.items():
+        if len(f) <= keep + 1 or col not in f.columns:
+            continue
+        v = f[col].to_numpy(np.float64)
+        if not np.isfinite(v).any():
+            continue
+        n["with_value"] += 1
+        form = []
+        for smi in f["smiles"]:
+            if smi not in seen:
+                seen[smi] = _formula(smi)
+            form.append(seen[smi])
+        o = order(np.array(form, dtype=object), v, w, keep, iso=True)
+        if (o != np.arange(len(f))).any():
+            out[i] = f.iloc[o]
+            n["changed"] += 1
+            n["second_changed"] += int(o[keep] != keep)
+    return out, n
 
 
 def bounds(rows: pd.DataFrame) -> np.ndarray:
@@ -185,6 +219,7 @@ def short(parts: list, cols=("mol", "world", "lane", "key14", "smiles")) -> pd.D
             f[f"v_{name}"] = np.asarray(value, np.float64)
         f["y"] = s.y > 0
         f["role"] = np.repeat(s.role, s.sizes)
+        f["set"] = s.kind
         frames.append(f[np.isfinite(f["final"])])
     rows = pd.concat(frames, ignore_index=True).sort_values(["mol", "world", "final"], ascending=[True, True, False], kind="stable")
     return rows[rows.groupby(["mol", "world"], sort=False).cumcount() < rank.SHORT].reset_index(drop=True)
@@ -215,35 +250,42 @@ def values_of(sets: dict, kinds, col: str, rows=None) -> dict:
     return out
 
 
-def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs: int = 1, weights=WEIGHTS, also=None) -> dict:
+def parse_sims(specs) -> dict:
+    """'glacier=FILE:g' (a file's column) or 's=table:s' (the table's) -> {name: (file or None, column)}."""
+    out = {}
+    for spec in specs or []:
+        name, _, where = str(spec).partition("=")
+        path, _, col = where.rpartition(":")
+        if not name or not col or not path or not name.replace("_", "").isalnum():
+            raise SystemExit(f"ZISOSIM FAILED: --sim NAME=FILE:COLUMN or NAME=table:COLUMN, not {spec!r}")
+        if name in out:
+            raise SystemExit(f"ZISOSIM FAILED: --sim names {name} twice")
+        out[name] = (None if path == "table" else path, col)
+    return out
+
+
+def listing(rank_dir, docs=None, procs: int = 1, sims=None, start: float | None = None) -> tuple:
+    """The lists the lab reads: every candidate's chance with the evidence the lists for Kaggle take (mass 1, docs 0.2,
+    np 1), the first rank.SHORT of every list with their formulas, a column v_NAME per simulator of sims ({name: (file
+    or None, column)}) and the set. Gives (t, sets, kinds, the lists, what each simulator found, docs read or not)."""
     from casmi26.zero import docs as zdocs
     from casmi26.zero import evid, gate, nplike, rank
 
-    start = time.time()
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+    start = time.time() if start is None else start
     t, report, sets, scores = gate.read(rank_dir)
     kag = report["kaggle"]
-    judge = rank.Judge(folds, lanes, t, procs)
     kinds = [k for k in ("K", "P", "D") if k in sets and float(kag["priors"].get(k) or 0.0) > 0 and len(sets[k].t)]
     temp = {k: float(kag[k]["temperature"] or 1.0) for k in kinds}
     prior = {k: float(kag["priors"][k]) for k in kinds}
     base = {k: np.asarray(scores[k][kag[k]["by"]], np.float64) / temp[k] for k in kinds}
     cut = np.r_[0, np.cumsum([len(sets[k].t) for k in kinds])]
     groups = {k: np.repeat(np.arange(len(sets[k].sizes)), sets[k].sizes) for k in kinds}
-    if also is not None and also == col and rows is None:
-        raise SystemExit(f"ZISOSIM FAILED: --also {also} is the first simulator again")
-    names = [col] + ([also] if also is not None else [])
-    value = {col: values_of(sets, kinds, col, rows)}
-    source = {col: f"the column {col} of {rows}" if rows else f"the column {col} of the table of Phase 1"}
-    if also is not None:
-        value[also] = values_of(sets, kinds, also)
-        source[also] = f"the column {also} of the table of Phase 1"
-    found = {n: {k: round(float(np.isfinite(value[n][k]).mean()), 4) for k in kinds} for n in names}
-    for n in names:
-        _log(f"the simulator {n}: {source[n]}; known for " + ", ".join(f"{k} {v:.1%}" for k, v in found[n].items()), start)
-
-    # the evidence the lists for Kaggle take: mass, docs, np (as casmi26.zero.isdb.lab)
+    sims = sims or {}
+    value = {n: values_of(sets, kinds, col, path) for n, (path, col) in sims.items()}
+    found = {n: {k: round(float(np.isfinite(value[n][k]).mean()), 4) for k in kinds} for n in sims}
+    for n, (path, col) in sims.items():
+        _log(f"the simulator {n}: the column {col} of {path or 'the table of Phase 1'}; known for "
+             + ", ".join(f"{k} {v:.1%}" for k, v in found[n].items()), start)
     whole = pd.concat([sets[k].t[["mol", "world"]].assign(ppm=evid.ppm_of(sets[k].t)) for k in kinds], ignore_index=True)
     group = (whole["mol"].astype(str) + whole["world"].astype(str)).to_numpy()
     mass = SHIPPED["mass"] * evid.evidence(group, whole["ppm"].to_numpy(np.float64), evid.MU, evid.SIGMA, evid.EPS)
@@ -258,14 +300,94 @@ def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs
     for j, k in enumerate(kinds):
         s = sets[k]
         lp = np.log(prior[k]) + np.log(np.maximum(rank.softmax(base[k] + shipped[k], s.starts, s.sizes), 1e-300))
-        parts.append((s, lp + mass[cut[j]:cut[j + 1]], {n: value[n][k] for n in names}))
+        parts.append((s, lp + mass[cut[j]:cut[j + 1]], {n: value[n][k] for n in sims}))
     wide = short(parts)
     wide["formula"] = formulas(wide["smiles"].to_numpy(dtype=object), procs)
-    listed = wide[wide.groupby(["mol", "world"], sort=False).cumcount() < DEPTH].reset_index(drop=True)
+    return t, sets, kinds, wide, found, bool(pops)
+
+
+def first(wide: pd.DataFrame, depth: int = DEPTH) -> pd.DataFrame:
+    return wide[wide.groupby(["mol", "world"], sort=False).cumcount() < depth].reset_index(drop=True)
+
+
+def structs(rank_dir, out, docs=None, procs: int = 1, pub_structs=None, lists=(), seed: int = 0) -> dict:
+    """The structures a slow simulator (ICEBERG) must predict for the step iso: the candidates of the set K that are
+    isomers of their list's first at the places 2-25 of the lab's lists, then the structures of the lists of the
+    visible test (submission files: molecule_id, smiles joined by ';'). OUT/structs.tsv (sid, key, smiles), as
+    casmi26.zero.pub list writes it; a structure GLACIER's list holds (pub_structs) is drawn as it drew it."""
+    from rdkit import Chem, RDLogger
+
+    from casmi26.zero import lanes
+
+    RDLogger.DisableLog("rdApp.*")
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    _, _, _, wide, _, _ = listing(rank_dir, docs, procs, start=start)
+    listed = first(wide)
+    cut = bounds(listed)
+    pos = np.arange(len(listed)) - np.repeat(cut[:-1], np.diff(cut))
+    f0 = np.repeat(listed["formula"].to_numpy(dtype=object)[cut[:-1]], np.diff(cut))
+    iso = (pos >= 1) & (listed["set"].to_numpy(dtype=object) == "K") & listed["formula"].notna().to_numpy() & (listed["formula"].to_numpy(dtype=object) == f0)
+    rows = listed[iso]
+    key = lanes._keys(rows["key14"].to_numpy(dtype=object), rows["smiles"].to_numpy(dtype=object))
+    frame = pd.DataFrame({"key": key, "smiles": rows["smiles"].to_numpy(dtype=object), "from": "bench"}).drop_duplicates("key")
+    frame = frame.iloc[np.random.default_rng(seed).permutation(len(frame))]
+    test, n_lists = [], 0
+    for path in lists:
+        sub = pd.read_csv(path)
+        n_lists += 1
+        for text in sub["smiles"].astype(str):
+            for smi in text.split(";"):
+                smi = smi.strip()
+                mol = Chem.MolFromSmiles(smi) if smi else None
+                if mol is None:
+                    continue
+                k = Chem.MolToInchiKey(mol)[:14]
+                if k:
+                    test.append((k, smi))
+    if test:
+        frame = pd.concat([frame, pd.DataFrame(test, columns=["key", "smiles"]).assign(**{"from": "test"}).drop_duplicates("key")], ignore_index=True)
+    frame = frame.drop_duplicates("key", keep="first").reset_index(drop=True)
+    drawn = 0
+    if pub_structs and Path(pub_structs).exists():           # the same drawing as GLACIER's list (the parent)
+        pub = pd.read_csv(pub_structs, sep="\t", dtype={"key": str, "smiles": str}, keep_default_na=False).drop_duplicates("key")
+        at = dict(zip(pub["key"], pub["smiles"]))
+        mapped = frame["key"].map(at)
+        drawn = int(mapped.notna().sum())
+        frame["smiles"] = mapped.fillna(frame["smiles"])
+    frame = frame[frame["smiles"].astype(str).str.len() > 0]
+    frame = frame[~frame["smiles"].astype(str).str.contains(r"[\t\n\r]")].reset_index(drop=True)
+    frame.insert(0, "sid", np.arange(len(frame), dtype=np.int64))
+    frame[["sid", "key", "smiles"]].to_csv(out / "structs.tsv", sep="\t", index=False)
+    info = {"structures": len(frame), "of_the_bench": int((frame["from"] == "bench").sum()), "of_the_test_lists": int((frame["from"] == "test").sum()),
+            "lists_files": n_lists, "drawn_as_glacier": drawn, "rank": str(rank_dir), "seconds": round(time.time() - start, 1)}
+    (out / "structs.json").write_text(json.dumps(info, indent=1) + "\n")
+    print(f"ZISOSIM structures to predict: {info['structures']:,} ({info['of_the_bench']:,} isomers of the bench's lists at the places 2-{DEPTH}, "
+          f"{info['of_the_test_lists']:,} more of {n_lists} lists of the visible test); {drawn:,} drawn as GLACIER's list draws them -> {out / 'structs.tsv'}",
+          flush=True)
+    return info
+
+
+def lab(rank_dir, folds, lanes, out, sims: dict, docs=None, procs: int = 1, weights=WEIGHTS, keep1=(3.0, 5.0, 8.0), keep2=(3.0, 5.0)) -> dict:
+    """sims: {name: (file or None, column)}, one or more: each alone and every combination of two or more."""
+    from itertools import combinations
+
+    from casmi26.zero import evid, rank
+
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if not sims:
+        raise SystemExit("ZISOSIM FAILED: no simulator to read (--sim NAME=FILE:COLUMN or NAME=table:COLUMN)")
+    names = list(sims)
+    t, _, kinds, wide, found, with_docs = listing(rank_dir, docs, procs, sims, start)
+    judge = rank.Judge(folds, lanes, t, procs)
+    listed = first(wide)
     _log(f"the lists: {len(bounds(listed)) - 1:,}, {len(listed):,} rows in their first {DEPTH}; formulas read for "
          f"{listed['formula'].notna().mean():.1%}", start)
 
-    res = {"rank": str(rank_dir), "source": source, "found": found, "kinds": kinds, "variants": {}, "moved": {}, "stats": {}}
+    res = {"rank": str(rank_dir), "sims": {n: list(v) for n, v in sims.items()}, "found": found, "kinds": kinds, "variants": {}, "moved": {}, "stats": {}}
     for n in names:
         for keep in (KEEP, 1):
             res["stats"][f"{n}, keep {keep}"] = st = stats(listed, keep, f"v_{n}")
@@ -292,20 +414,16 @@ def lab(rank_dir, folds, lanes, out, col: str = "s", rows=None, docs=None, procs
 
     print("ZISOSIM MRR@25 out of fold by role and world, then (>) the board; at the end of a line, what it changes on the board "
           "against the shipped list", flush=True)
-    said("shipped evidence (mass 1, np 1" + (", docs 0.2)" if pops else ", no docs table)"), ref)
+    said("shipped evidence (mass 1, np 1" + (", docs 0.2)" if with_docs else ", no docs table)"), ref)
     groups_of = {n: (f"v_{n}",) for n in names}
-    if also is not None:
-        groups_of[f"{col}+{also}"] = tuple(f"v_{n}" for n in names)
+    for size in range(2, len(names) + 1):
+        for combo in combinations(names, size):
+            groups_of["+".join(combo)] = tuple(f"v_{n}" for n in combo)
     for label, cols in groups_of.items():
-        for keep in (KEEP, 1):
-            for w in weights:
+        for keep, ws in ((1, keep1), (KEEP, keep2)):
+            for w in ws:
                 r, moved = reorder(listed, w, keep, iso=True, cols=cols)
                 said(f"{label}: isomers {keep + 1}-{DEPTH}, W {w:g}" + (" (keep 1)" if keep == 1 else ""), judge(r), moved)
-    first = (f"v_{col}",)
-    r, moved = reorder(listed, 3.0, KEEP, iso=False, cols=first)
-    said(f"{col}: every candidate {KEEP + 1}-{DEPTH}, W 3", judge(r), moved)
-    r, moved = reorder(wide, 3.0, 1, iso=True, cols=first)
-    said(f"{col}: isomers 2-50, W 3 (keep 1), first 50", judge(r), moved)
     res["seconds"] = round(time.time() - start, 1)
     (out / "isosim_lab.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
     print(f"ZISOSIM done: {out / 'isosim_lab.json'}", flush=True)
@@ -320,13 +438,30 @@ def main(argv=None) -> None:
     lb.add_argument("--folds", required=True)
     lb.add_argument("--lanes", required=True)
     lb.add_argument("--out", required=True)
-    lb.add_argument("--col", default="s")
+    lb.add_argument("--sim", action="append", default=[], help="NAME=FILE:COLUMN or NAME=table:COLUMN, once per simulator")
+    lb.add_argument("--col", default=None)
     lb.add_argument("--rows", default=None)
     lb.add_argument("--also", default=None)
     lb.add_argument("--docs", default=None)
     lb.add_argument("--procs", type=int, default=1)
+    st = sub.add_parser("structs")
+    st.add_argument("--rank", required=True)
+    st.add_argument("--out", required=True)
+    st.add_argument("--docs", default=None)
+    st.add_argument("--pub-structs", default=None)
+    st.add_argument("--lists", action="append", default=[])
+    st.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
-    lab(a.rank, a.folds, a.lanes, a.out, a.col, a.rows, a.docs, a.procs, also=a.also)
+    if a.what == "structs":
+        structs(a.rank, a.out, a.docs, a.procs, a.pub_structs, a.lists)
+        return
+    sims = parse_sims(a.sim)
+    if a.col or a.rows:                                       # the older way: --col [--rows FILE] [--also COL]
+        col = a.col or "s"
+        sims = {col: (a.rows, col), **sims}
+    if a.also:
+        sims[a.also] = (None, a.also)
+    lab(a.rank, a.folds, a.lanes, a.out, sims or {"s": (None, "s")}, a.docs, a.procs)
 
 
 if __name__ == "__main__":

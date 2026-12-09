@@ -52,15 +52,26 @@ def test_the_lab_on_phase_1(chain, capsys):  # noqa: F811
     g = np.where(pairs["y"].to_numpy(bool), 0.9, rng.uniform(0.0, 0.5, len(pairs)))     # a simulator that knows the answers
     pd.DataFrame({"mol": pairs["mol"], "key14": pairs["key14"], "g": g}).to_parquet(tmp / "iso_rows.parquet", index=False)
     capsys.readouterr()
-    res = isosim.lab(made, folds, tmp / "bench", tmp / "isosim", col="g", rows=tmp / "iso_rows.parquet", procs=2, also="y")
+    res = isosim.lab(made, folds, tmp / "bench", tmp / "isosim", {"g": (tmp / "iso_rows.parquet", "g"), "y": (None, "y")}, procs=2)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZISOSIM")]
     v = res["variants"]
     ship = [k for k in v if k.startswith("shipped evidence")][0]
-    assert {"g: isomers 3-25, W 3", "g: isomers 2-25, W 1 (keep 1)", "y: isomers 3-25, W 8", "g+y: isomers 2-25, W 5 (keep 1)",
-            "g: every candidate 3-25, W 3", "g: isomers 2-50, W 3 (keep 1), first 50"} <= set(v)
-    assert v["g: every candidate 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"]
+    assert {"g: isomers 3-25, W 3", "g: isomers 2-25, W 3 (keep 1)", "y: isomers 3-25, W 5", "g+y: isomers 2-25, W 8 (keep 1)"} <= set(v)
+    assert v["g: isomers 2-25, W 5 (keep 1)"]["board"]["every"] >= v[ship]["board"]["every"]
     assert v["g: isomers 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"] - 1e-9
     assert any(x.startswith("ZISOSIM y, silver, places 3-25") for x in said)
     assert said[-1].startswith("ZISOSIM done") and json.loads((tmp / "isosim" / "isosim_lab.json").read_text())["variants"].keys() == v.keys()
     with pytest.raises(SystemExit, match="no column"):
-        isosim.lab(made, folds, tmp / "bench", tmp / "isosim2", col="nothing", procs=1)
+        isosim.lab(made, folds, tmp / "bench", tmp / "isosim2", {"x": (None, "nothing")}, procs=1)
+    assert isosim.parse_sims(["glacier=/a/b.parquet:g", "s=table:s"]) == {"glacier": ("/a/b.parquet", "g"), "s": (None, "s")}
+    with pytest.raises(SystemExit):
+        isosim.parse_sims(["glacier"])
+    # the structures ICEBERG must predict: the K isomers of the lists, then the visible test's lists
+    first = pd.read_parquet(made / "table.parquet").drop_duplicates("key14").head(3)
+    sub = tmp / "rehearsal.csv"
+    pd.DataFrame({"molecule_id": ["m1"], "smiles": [";".join(["CCO", "c1ccccc1O", "not a smiles"])]}).to_csv(sub, index=False)
+    info = isosim.structs(made, tmp / "ice", procs=1, lists=[sub])
+    st = pd.read_csv(tmp / "ice" / "structs.tsv", sep="\t")
+    assert list(st.columns) == ["sid", "key", "smiles"] and st["key"].is_unique and info["of_the_test_lists"] >= 1
+    assert info["structures"] == len(st) and "LFQSCWFLJHTTHZ" in set(st["key"])          # ethanol, from the test's list
+    assert len(first)

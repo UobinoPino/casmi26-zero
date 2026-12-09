@@ -16,7 +16,9 @@
 #   bash cluster/zero_pubcol.sh --submit [--after JOBID]
 # The job is queued on the node of the bench, where the environment and the spectra are.
 # ZENC_RUN=name reads zero/rank-name and zero/bench-name and writes zero/pubcol-name (the store is one for every run);
-# ZPUBCOL_STORE=folder reads another store.
+# ZPUBCOL_STORE=folder reads another store; ZPUBCOL_OUT=folder writes elsewhere. ICEBERG's store
+# ($CASMI_RESULTS/zero/iceberg, cluster/zero_pub.sh with ZPUB_MODEL=iceberg; ZPUBCOL_STORE=iceberg says it) writes zero/pubcol-name-ice by itself:
+#   ZPUBCOL_STORE=iceberg ZENC_RUN=e6s3x bash cluster/zero_pubcol.sh --submit [--after JOBID]
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -29,7 +31,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the column is queued there"; }
-  for v in ZENC_RUN ZPUBCOL_STORE ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZPUBCOL_STORE ZPUBCOL_OUT ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zpubcol --cpus 28 --mem 48 --hours 2 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_pubcol.sh
 fi
@@ -38,8 +40,9 @@ source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"; R="$CASMI_RESULTS/zero/rank${run:+-$run}"
-S="${ZPUBCOL_STORE:-$CASMI_RESULTS/zero/pub}"
-O="$CASMI_RESULTS/zero/pubcol${run:+-$run}"
+S="${ZPUBCOL_STORE:-$CASMI_RESULTS/zero/pub}"; [ "$S" = iceberg ] && S="$CASMI_RESULTS/zero/iceberg"
+ice=""; [ "$(basename "$S")" = iceberg ] && ice="-ice"
+O="${ZPUBCOL_OUT:-$CASMI_RESULTS/zero/pubcol${run:+-$run}$ice}"
 C="${ZRANK_CACHE:-/scratch_local/$USER/zero-lib/cache}"
 P="${CASMI_CPUS:-16}"
 comp="$CASMI_MASTER/competition"

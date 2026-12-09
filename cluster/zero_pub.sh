@@ -27,16 +27,22 @@
 # ZPUB_HOURS the job's wall time (default 10) | ZPUB_CE=20,40,60 | ZPUB_LIMIT=N the first N structures only (a trial)
 # ZPUB_GPUS, ZPUB_CPUS (default 2 and 36) | ZPUB_WORK the scratch folder | ZPUB_FETCH=0 never download: stop instead
 # The energies: the competition's spectra are filed as measured at 20, 40 and 60 eV together, on a QTOF.
+# ZPUB_MODEL=iceberg: ICEBERG of the same code instead of GLACIER (its two MassSpecGym checkpoints, the generator's and
+#   the intensities', from the authors' folder of ms-pred's README: ZPUB_ICE_URL, or ZPUB_GEN and ZPUB_INTEN name the
+#   files), into $CASMI_RESULTS/zero/iceberg (work /scratch_local/$USER/zero-iceberg), the same store. ICEBERG is slow:
+#   it predicts the structures of $CASMI_RESULTS/zero/iceberg/structs.tsv, which casmi26.zero.isosim structs writes
+#   (ZISOSIM_STRUCTS=1 bash cluster/zero_isosim.sh --submit: the candidates the step iso reads on the bench and in the
+#   lists of the visible test), or of ZPUB_STRUCTS=file.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
 
 if [ "${1:-}" = "--submit" ]; then
   shift
-  keep=(); for v in ZPUB_COMMIT ZPUB_URL ZPUB_CKPT ZPUB_CE ZPUB_LIMIT ZPUB_GPUS ZPUB_CPUS ZPUB_WORK ZPUB_FETCH ZPUB_HOURS ZPUB_CPU ZPUB_PY ZPUB_PYTHONPATH ZPUB_ARGS ZPUB_MARGIN ZPUB_BEAT; do
+  keep=(); for v in ZPUB_COMMIT ZPUB_URL ZPUB_CKPT ZPUB_CE ZPUB_LIMIT ZPUB_GPUS ZPUB_CPUS ZPUB_WORK ZPUB_FETCH ZPUB_HOURS ZPUB_CPU ZPUB_PY ZPUB_PYTHONPATH ZPUB_ARGS ZPUB_MARGIN ZPUB_BEAT ZPUB_MODEL ZPUB_STRUCTS ZPUB_GEN ZPUB_INTEN ZPUB_ICE_URL; do
     [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   g="${ZPUB_GPUS:-2}"
-  exec bash "$here/submit.sh" --name zpub --host "${ZPUB_HOST:-gpu01}" --gpus "$g" --cpus "${ZPUB_CPUS:-36}" --mem 96 \
+  exec bash "$here/submit.sh" --name "$([ "${ZPUB_MODEL:-glacier}" = iceberg ] && echo zice || echo zpub)" --host "${ZPUB_HOST:-gpu01}" --gpus "$g" --cpus "${ZPUB_CPUS:-36}" --mem 96 \
     --hours "${ZPUB_HOURS:-10}" --no-stage "$@" -- env ${keep[@]+"${keep[@]}"} bash cluster/zero_pub.sh
 fi
 
@@ -60,12 +66,14 @@ ZPUB_COMMIT="${ZPUB_COMMIT:-e2fc3a95022b585bc372f4e5b63ae3a2ca3b97c6}"   # ms-pr
 source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 T0="$(date +%s)"
-F="$CASMI_RESULTS/zero/folds"; J="$CASMI_RESULTS/zero/pub"; K="$J/ckpt"
-W="${ZPUB_WORK:-/scratch_local/$USER/zero-pub}"
+MODEL="${ZPUB_MODEL:-glacier}"
+case "$MODEL" in glacier|iceberg) ;; *) echo "ZPUB FAILED: ZPUB_MODEL is glacier or iceberg, not $MODEL"; exit 2 ;; esac
+F="$CASMI_RESULTS/zero/folds"; J="$CASMI_RESULTS/zero/$([ "$MODEL" = iceberg ] && echo iceberg || echo pub)"; K="$J/ckpt"
+W="${ZPUB_WORK:-/scratch_local/$USER/zero-$([ "$MODEL" = iceberg ] && echo iceberg || echo pub)}"
 M="$CASMI_NODE/zero-mspred"
 P="${CASMI_CPUS:-16}"; CE="${ZPUB_CE:-20,40,60}"; HOURS="${ZPUB_HOURS:-10}"
 mkdir -p "$J/logs" "$K" "$W/sim"
-echo "[$(date -Is)] zero_pub on $(hostname): $P cores, energies $CE, results $J, work $W"
+echo "[$(date -Is)] zero_pub on $(hostname): $MODEL, $P cores, energies $CE, results $J, work $W"
 [ -s "$F/molecules.parquet" ] || { echo "ZPUB FAILED: no split in $F: launch cluster/zero_prep.sh first"; exit 2; }
 zero_env || { echo "ZPUB FAILED: the environment with torch could not be built on $(hostname)"; exit 1; }
 
@@ -122,6 +130,7 @@ mpy() { env -u PYTHONPATH ${ZPUB_PYTHONPATH:+PYTHONPATH="$ZPUB_PYTHONPATH"} "$MP
 mpy - <<'PY' || { echo "ZPUB FAILED: ms-pred's Python cannot import what the simulator needs (above)"; exit 1; }
 import torch, rdkit
 from ms_pred.glacier import predict_smis_joint  # noqa: F401
+from ms_pred.iceberg import joint_model  # noqa: F401
 n = torch.cuda.device_count()
 print(f"ms-pred's python: torch {torch.__version__}, rdkit {rdkit.__version__}, {n} GPU" + (f" ({torch.cuda.get_device_name(0)})" if n else ""))
 PY
@@ -135,7 +144,32 @@ if [ "${gpus:-0}" -lt 1 ]; then
 fi
 
 echo "== 2 the checkpoint"
-ckpt="${ZPUB_CKPT:-}"
+ckpt="${ZPUB_CKPT:-}"; inten=""
+if [ "$MODEL" = iceberg ]; then   # two checkpoints: the generator of fragments and the intensities
+  ICE_URL="${ZPUB_ICE_URL:-https://www.dropbox.com/scl/fo/kwm35ih8tlfnshfrcq8ot/AOeS4M0_v9MhqeEZys9sCRQ?rlkey=f1n6pbzx94g1k2el2wcbmee61&st=dcl9pbyp&dl=1}"
+  two() { ckpt="${ZPUB_GEN:-$(find "$K" -type f -name "*.ckpt" -path "*gen*" 2>/dev/null | head -1)}"
+          inten="${ZPUB_INTEN:-$(find "$K" -type f -name "*.ckpt" -path "*inten*" 2>/dev/null | head -1)}"; }
+  two
+  if [ -z "$ckpt" ] || [ -z "$inten" ]; then
+    z="$K/iceberg_msg.zip"
+    if [ ! -s "$z" ]; then
+      [ "${ZPUB_FETCH:-1}" = 1 ] || { echo "ZPUB FAILED: no ICEBERG checkpoints in $K and ZPUB_FETCH=0"; exit 2; }
+      n="$(curl -sSIL --connect-timeout 30 --max-time 60 "$ICE_URL" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "content-length:" { n = $2 } END { if (n + 0 > 0) printf "%.0f MB", n / 1048576; else print "size not declared" }')"
+      echo "[$(date -Is)] no ICEBERG checkpoints in $K: downloading the authors' folder (ICEBERG trained on MassSpecGym), $n"
+      curl -sSfL --connect-timeout 30 --retry 3 --max-time 7200 -o "$z.part" "$ICE_URL" && [ "$(head -c 2 "$z.part")" = "PK" ] && mv "$z.part" "$z" || {
+        rm -f "$z.part"; echo "what $(hostname -s) opens:"; reach
+        echo "ZPUB FAILED: ICEBERG's checkpoints could not be downloaded from this node: put the authors' folder (ms-pred's README, ICEBERG on MassSpecGym) as $z, or its two .ckpt files in $K"
+        exit 2; }
+      echo "   done: $(du -h "$z" | cut -f1)"
+    fi
+    "$ZPY" -m zipfile -e "$z" "$K/iceberg_msg" || { echo "ZPUB FAILED: the archive $z could not be opened (take it away and launch again)"; exit 1; }
+    ( cd "$K/iceberg_msg" && find . -type f -printf '   %s\t%p\n' | head -40 )
+    two
+  fi
+  [ -s "$ckpt" ] && [ -s "$inten" ] || { echo "ZPUB FAILED: the generator's and the intensities' checkpoints are not both in $K (the files are listed above): ZPUB_GEN and ZPUB_INTEN name them"; exit 2; }
+  tag="$commit, ICEBERG gen $(basename "$(dirname "$ckpt")")/$(basename "$ckpt") sha256 $(sha256sum "$ckpt" | cut -c1-16), inten $(basename "$(dirname "$inten")")/$(basename "$inten") sha256 $(sha256sum "$inten" | cut -c1-16)"
+  echo "checkpoints: $ckpt and $inten | $tag"
+else
 pick() { find "$K" -type f -name "*.ckpt" -printf '%s\t%p\n' 2>/dev/null | sort -t "$(printf '\t')" -k1,1nr | head -1 | cut -f2-; }
 if [ -z "$ckpt" ]; then
   ckpt="$(find "$K" -type f -name best.ckpt 2>/dev/null | head -1)"; [ -n "$ckpt" ] || ckpt="$(pick)"
@@ -163,8 +197,15 @@ n_ckpt="$(find "$K" -type f -name "*.ckpt" 2>/dev/null | wc -l)"
 [ "$n_ckpt" -le 1 ] || { echo "$n_ckpt .ckpt files in $K:"; find "$K" -type f -name "*.ckpt" -printf '   %s\t%p\n'; echo "   taken: $ckpt (ZPUB_CKPT=/the/file takes another)"; }
 tag="$commit, checkpoint $(basename "$ckpt") of $(du -h "$ckpt" | cut -f1), sha256 $(sha256sum "$ckpt" | cut -c1-16)"
 echo "checkpoint: $ckpt | $tag"
+fi
 
 echo "== 3 the structures"
+if [ "$MODEL" = iceberg ] || [ -n "${ZPUB_STRUCTS:-}" ]; then   # a list made elsewhere (casmi26.zero.isosim structs)
+  src="${ZPUB_STRUCTS:-$J/structs.tsv}"
+  [ -s "$src" ] || { echo "ZPUB FAILED: no list of structures in $src: ZISOSIM_STRUCTS=1 bash cluster/zero_isosim.sh --submit writes it"; exit 2; }
+  [ "$src" = "$J/structs.tsv" ] || cmp -s "$src" "$J/structs.tsv" || cp "$src" "$J/structs.tsv"
+  echo "the list of $src: $(( $(wc -l < "$J/structs.tsv") - 1 )) structures"
+else
 DBW="/work/$USER/casmi-data/zero-db"; DBS="/scratch_local/$USER/zero-db"   # the table the bench and the pack read
 co=""; for f in "$DBW/coconut.parquet" "$DBS/coconut.parquet" "/scratch_local/$USER/zero-enc/coconut.parquet" "$HOME/casmi-db/coconut.parquet"; do [ -s "$f" ] && { co="$f"; break; }; done
 [ -n "$co" ] || { echo "ZPUB FAILED: no COCONUT table visible from $(hostname): the bench had one, and its structures are most of the known ones"; exit 2; }
@@ -174,6 +215,7 @@ if [ ! -s "$J/structs.tsv" ] || [ "$(cat "$J/structs.made" 2>/dev/null)" != "$co
   echo "$co ${ZPUB_LIMIT:-0}" > "$J/structs.made"
 else
   echo "the list of $J/structs.tsv is kept ($(( $(wc -l < "$J/structs.tsv") - 1 )) structures)"
+fi
 fi
 
 echo "== 4 the predictions: $gpus processes on $dev (follow with: tail -3 $J/logs/shard0.log)"
@@ -188,7 +230,8 @@ shard() {   # shard G: the process of that GPU, launched again while it makes pr
     before="$(find "$W/sim" -name "chunk_s${g}_*.npz" | wc -l)"
     # shellcheck disable=SC2086
     CUDA_VISIBLE_DEVICES="$g" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 mpy "$W/pubsim.py" --structs "$J/structs.tsv" --checkpoint "$ckpt" --out "$W/sim" \
-      --ce "$CE" --shard "$g/$gpus" --device "$dev" --workers "$WK" --hours "$rem" --check 6 --tag "$tag" ${ZPUB_ARGS:-} >> "$J/logs/shard$g.log" 2>&1
+      --ce "$CE" --shard "$g/$gpus" --device "$dev" --workers "$WK" --hours "$rem" --check 6 --tag "$tag" --model "$MODEL" ${inten:+--inten "$inten"} \
+      ${ZPUB_ARGS:-} >> "$J/logs/shard$g.log" 2>&1
     rc=$?
     after="$(find "$W/sim" -name "chunk_s${g}_*.npz" | wc -l)"
     [ "$rc" = 0 ] && return 0

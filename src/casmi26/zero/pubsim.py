@@ -6,6 +6,9 @@ predicts the spectrum of every known structure, as [M+H]+ at a few collision ene
 of this project is imported: the file runs under ms-pred's own Python (cluster/zero_pub.sh builds that environment at
 one fixed commit) and follows ms_pred.glacier.predict_smis_joint.run_shard, with plain arrays instead of its HDF5
 files, a structure that cannot be read costing that structure only, and a job that can be launched again as it is.
+With --model iceberg it is ICEBERG of the same code instead (its MassSpecGym checkpoints: the generator's with
+--checkpoint, the intensities' with --inten), as ms_pred.iceberg.predict_smis calls JointModel.predict_mol, in batches
+of --batch spectra; the files it writes are the same.
 
     python pubsim.py --structs structs.tsv --checkpoint best.ckpt --out DIR [--ce 20,40,60] [--adduct "[M+H]+"]
         [--instrument QTOF] [--shard 0/2] [--device cuda:0] [--workers 12] [--batch 64] [--hours 6] [--top 64]
@@ -271,6 +274,55 @@ def predict(P, model, entries: list, device: str, workers: int, batch: int, spar
     return rows, refused, finished, near
 
 
+def predict_iceberg(model, entries: list, device: str, batch: int, writer: Writer, top: tuple, stop_at: float, failed: dict, torch,
+                    adduct: str, instrument: str, last_try: bool = False, max_nodes: int = 100) -> tuple[int, list, bool, list]:
+    """ICEBERG (ms_pred.iceberg.joint_model.JointModel.predict_mol, as ms_pred.iceberg.predict_smis calls it) over
+    `entries` (smiles, name, energy), into the writer: the same four values as predict (no worker can die here)."""
+    from rdkit import Chem
+    from rdkit.Chem import Descriptors
+
+    mass: dict = {}
+
+    def precursor(smi: str) -> float:
+        if smi not in mass:
+            mol = Chem.MolFromSmiles(smi)
+            mass[smi] = Descriptors.ExactMolWt(mol) + PROTON if mol is not None else float("nan")
+        return mass[smi]
+
+    rows, refused, finished, start, last = 0, [], True, time.time(), time.time()
+    model.to(device)
+    with torch.inference_mode():
+        for k in range(0, len(entries), batch):
+            part = entries[k:k + batch]
+            smis, names, ces = [e[0] for e in part], [e[1] for e in part], [float(e[2]) for e in part]
+            try:
+                res = model.predict_mol(smis, collision_eng=ces, precursor_mz=[precursor(x) for x in smis], adduct=[adduct] * len(part),
+                                        threshold=0.0, device=device, max_nodes=max_nodes, instrument=[instrument] * len(part),
+                                        binned_out=False, adduct_shift=False, canonical_root_smi=True)
+                specs = [sp.detach().float().cpu().numpy() for sp in res["spec"]]
+            except Exception as err:  # noqa: BLE001  (the GPU's memory, or one structure the model cannot take: smaller batches)
+                refused.extend(part)
+                if last_try:
+                    why = f"model: {type(err).__name__}"
+                    failed[why] = failed.get(why, 0) + len(part)
+                if "out of memory" in str(err).lower() and device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+                continue
+            for name, ce, sp in zip(names, ces, specs):
+                mz, inten = tidy(sp[:, 0], sp[:, 1], *top)
+                writer.add(sid_of(name), ce, mz, inten)
+                rows += 1
+            now = time.time()
+            if now - last > 300:
+                last = now
+                log(f"{rows:,} of {len(entries):,} spectra, {rows / max(now - start, 1e-9):.1f} a second")
+            if now > stop_at:
+                finished = False
+                break
+    writer.flush()
+    return rows, refused, finished, []
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--structs", required=True); ap.add_argument("--checkpoint", required=True); ap.add_argument("--out", required=True)
@@ -282,7 +334,12 @@ def main(argv=None) -> int:
     ap.add_argument("--block", type=int, default=20000); ap.add_argument("--floor", type=float, default=0.005)
     ap.add_argument("--deaths", type=int, default=40)
     ap.add_argument("--limit", type=int, default=0); ap.add_argument("--check", type=int, default=0); ap.add_argument("--tag", default="")
+    ap.add_argument("--model", default="glacier", choices=("glacier", "iceberg")); ap.add_argument("--inten", default="")
     a = ap.parse_args(argv)
+    ice = a.model == "iceberg"
+    if ice and not a.inten:
+        print("ZPUBSIM FAILED: --model iceberg needs the intensities' checkpoint (--inten) next to the generator's (--checkpoint)")
+        return 2
     start = time.time()
     shard = tuple(int(x) for x in a.shard.split("/"))
     ces = [float(x) for x in a.ce.split(",") if x.strip()]
@@ -291,16 +348,25 @@ def main(argv=None) -> int:
     stop_at = start + a.hours * 3600 if a.hours > 0 else float("inf")
 
     import torch
-    from ms_pred.glacier import predict_smis_joint as P
 
-    missing = [name for name in NEED if not hasattr(P, name)]
-    if missing:
-        print(f"ZPUBSIM FAILED: ms_pred.glacier.predict_smis_joint has no {', '.join(missing)}: this is not the commit cluster/zero_pub.sh fixes")
-        return 2
-    P._lazy_imports()
     device = a.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-    model = P.joint_model.JointModel.load_from_checkpoint(a.checkpoint)
-    adducts, instruments = getattr(model, "supported_adducts", None), getattr(model, "supported_instruments", None)
+    if ice:
+        from ms_pred.iceberg import joint_model as IJ
+
+        P = None
+        model = IJ.JointModel.from_checkpoints(a.checkpoint, a.inten)
+        adducts = getattr(model.gen_model_obj, "supported_adducts", None)
+        instruments = getattr(model.gen_model_obj, "supported_instruments", None)
+    else:
+        from ms_pred.glacier import predict_smis_joint as P
+
+        missing = [name for name in NEED if not hasattr(P, name)]
+        if missing:
+            print(f"ZPUBSIM FAILED: ms_pred.glacier.predict_smis_joint has no {', '.join(missing)}: this is not the commit cluster/zero_pub.sh fixes")
+            return 2
+        P._lazy_imports()
+        model = P.joint_model.JointModel.load_from_checkpoint(a.checkpoint)
+        adducts, instruments = getattr(model, "supported_adducts", None), getattr(model, "supported_instruments", None)
     log(f"checkpoint {a.checkpoint}: trained for the adducts {adducts or 'not said'}, the instruments {instruments or 'not said'}; device {device}")
     if adducts and a.adduct not in adducts:
         print(f"ZPUBSIM FAILED: the checkpoint was not trained for {a.adduct} (it knows {adducts})")
@@ -309,8 +375,9 @@ def main(argv=None) -> int:
     if instruments and instrument not in instruments:
         instrument = "Orbitrap" if "Orbitrap" in instruments else instruments[0]
         log(f"the checkpoint was not trained for the instrument {a.instrument}: {instrument} instead")
-    model.validate_adducts({a.adduct})
-    model.validate_instruments({instrument})
+    if not ice:
+        model.validate_adducts({a.adduct})
+        model.validate_instruments({instrument})
     model.eval()
     model.freeze()
 
@@ -330,6 +397,20 @@ def main(argv=None) -> int:
     writer = Writer(out, shard[0], a.rows)
 
     def entries_of(some: list, left: dict) -> list:
+        if ice:                                               # (smiles, name, energy), as ms_pred.iceberg.predict_smis prepares them
+            from rdkit import Chem
+
+            got = []
+            for sid, smiles in some:
+                try:
+                    mol = Chem.MolFromSmiles(smiles)
+                    smi = Chem.MolToSmiles(mol) if mol is not None and "." not in Chem.MolToSmiles(mol) else None
+                except Exception:  # noqa: BLE001
+                    smi = None
+                if smi:
+                    got.extend((smi, f"pred_{sid}", ce) for ce in ces)
+            left["not read by ms-pred"] = left.get("not read by ms-pred", 0) + len(some) - len({e[1] for e in got})
+            return got
         rows = [{"smiles": smiles, "ionization": a.adduct, "spec": str(sid), "instrument": instrument, "collision_energies": str(ces)}
                 for sid, smiles in some]
         try:
@@ -350,6 +431,15 @@ def main(argv=None) -> int:
         if not entries:
             return 0, True, []
         small = max(1, batch // 8)
+        if ice:
+            rows, refused, finished, near = predict_iceberg(model, entries, device, batch, into, (a.top, a.floor), stop_at, left, torch,
+                                                            a.adduct, instrument, last_try=batch <= 1)
+            if refused and finished and batch > 1:            # the batches the model refused: one spectrum at a time
+                log(f"{len(refused):,} spectra the model refused in batches of {batch}: again one at a time")
+                more, _, finished, near = predict_iceberg(model, refused, device, 1, into, (a.top, a.floor), stop_at, left, torch,
+                                                          a.adduct, instrument, last_try=True)
+                rows += more
+            return rows, finished, near
         rows, refused, finished, near = predict(P, model, entries, device, workers, batch, a.sparse, into, (a.top, a.floor), stop_at, left, torch,
                                                 last_try=batch <= small)
         if refused and finished and not near and batch > small:   # the batches the model refused, again in small ones
@@ -435,7 +525,7 @@ def main(argv=None) -> int:
     info = {"shard": list(shard), "structures": len(structs), "already": len(done & mine), "spectra": rows,
             "without_spectrum": left, "left_out": failed, "finished": bool(finished), "crashed": bool(crashed), "deaths": deaths,
             "seconds": round(seconds, 1), "energies": ces, "adduct": a.adduct, "instrument": instrument, "top": a.top, "floor": a.floor,
-            "tag": a.tag, "checkpoint": str(a.checkpoint)}
+            "tag": a.tag, "checkpoint": str(a.checkpoint), "model": a.model}
     (out / f"shard{shard[0]}.json").write_text(json.dumps(info, indent=1) + "\n")
     print(f"ZPUBSIM shard {shard[0]} of {shard[1]}: {rows:,} spectra in {seconds / 60:.1f} minutes ({rows / max(seconds, 1e-9):.0f} a second); "
           f"{left:,} of {len(structs):,} structures without all their spectra"
