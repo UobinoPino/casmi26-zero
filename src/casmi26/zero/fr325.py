@@ -2,8 +2,12 @@
 
 The public notebook of 0.531 orders the places 3 to 25 of every list again with FRNet, a network that scores how well a
 candidate's fragment graph explains the query's peaks; places 1 and 2 never move. Its files are a public Kaggle dataset
-(casmi26-fr3to25-clean: fragfeat.py, model.py, fr_model.pt), pinned here by their SHA-256 as the notebook pins them;
-no training code comes with them, and nothing here trains: the weights are theirs. The rule is theirs too:
+(casmi26-fr3to25-clean: fragfeat.py, model.py, fr_model.pt), pinned here by their SHA-256 as the notebook pins them.
+The dataset carries its training too: the script (fr_train_clean_v1.py, its SHA-256 in train_provenance.json), the
+settings, the seed, the log and the list of its inputs with their hashes. The spectra are the competition's training
+file alone, the wrong candidates come from free structure databases; three of the listed inputs come without the code
+that made them, so the training can be read but not repeated bit for bit. Nothing here trains: the weights are theirs.
+The rule is theirs too:
 
     a list's candidates 3..n are ordered by  -place + W x z,   z = the candidate's score standardised inside its list
 
@@ -12,8 +16,8 @@ file (a list past the budget keeps its order). The spectra are the query file's 
 them (ms2_mzs, ms2_normalized_intensities, adduct, ionization_mode, precursor_mz).
 
 Their fragfeat.py and model.py are imported from a temporary copy after their hashes are checked; fragfeat needs numba.
-What the model was trained on is not said: the bench's panel may be in it, so the bench cannot measure it honestly and
-the board is its measure.
+The model was trained on the competition's whole training file, the bench's panel with it: the bench cannot measure
+it honestly and the board is its measure.
 """
 from __future__ import annotations
 
