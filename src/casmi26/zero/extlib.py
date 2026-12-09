@@ -12,7 +12,9 @@ A structure is left out when the training file holds it under any of its keys (i
 key, its wide key: casmi26.zero.keys), so the training file's references are never doubled and a training molecule's
 evidence is the one the rankers were taught with.
 
-Formats read: MGF and MSP (NIST and RIKEN/MS-DIAL keys, any case), plain, gzipped, or inside a zip. A spectrum is kept
+Formats read: MGF and MSP (NIST and RIKEN/MS-DIAL keys, any case), plain, gzipped, or inside a zip. GNPS's own MGF
+(ALL_GNPS_NO_PROPOGATED.mgf) is read too: its adduct is the last word of NAME, its library is named in ORGANISM (the
+NIST-derived ones, GNPS-NIST14-MATCHES and the like, are left out like any NIST record), N/A stands for a missing field. A spectrum is kept
 when it is MS2 (or says nothing), singly charged, has a precursor m/z, a structure RDKit reads (SMILES, else InChI), and,
 when its adduct is one of the test's, a precursor within 0.02 Da + 20 ppm of what the structure and the adduct give.
 Peaks are cleaned like the training file's (casmi26.zero.encdata.CLEAN); a molecule keeps at most MAX_PER_MOL spectra
@@ -60,7 +62,11 @@ _FIELDS = {                                                # field -> the keys t
     "energy": ("collisionenergy", "ce", "energy", "fragmentationenergy"),
     "mslevel": ("mslevel", "spectrumtype"),
     "library": ("library", "librarysource", "sourcelibrary", "datacollector", "authors", "comment", "comments"),
+    "name": ("name", "compoundname", "title"),
 }
+LIBRARY_KEYS = _FIELDS["library"] + ("organism", "spectrumid", "filename")   # every field that may name a library (GNPS: ORGANISM)
+MISSING = ("", "n/a", "nan", "none", "null")                      # what some libraries write for a field they lack
+_NAME_ADDUCT = re.compile(r"\[?\d*M[+-][A-Za-z0-9+\-()]*\]?\d*[+-]?")
 _SYNONYM = {"M+H-H2O": "M-H2O+H", "M+H-2H2O": "M-2H2O+H", "M-H-H2O": "M-H2O-H", "M-H2O-H": "M-H2O-H",
             "M+HCOO": "M+CH2O2-H", "M+FA-H": "M+CH2O2-H", "M+HCOOH-H": "M+CH2O2-H", "M+CHO2": "M+CH2O2-H",
             "M+COOH": "M+CH2O2-H", "M+FA": "M+CH2O2-H", "M-H+HCOOH": "M+CH2O2-H", "M+NH3+H": "M+NH4"}
@@ -199,9 +205,22 @@ def read_msp(stream):
 def _pick(fields: dict, name: str):
     for k in _FIELDS[name]:
         v = fields.get(k)
-        if v not in (None, ""):
+        if v is not None and str(v).strip().lower() not in MISSING:
             return v
     return None
+
+
+def not_public(fields: dict) -> bool:
+    """A record of a library under a licence of its own (NIST, Wiley, mzCloud), whichever field names the library: GNPS
+    writes it in ORGANISM (GNPS-NIST14-MATCHES), next to a DATACOLLECTOR that says nothing of it."""
+    return any(NOT_PUBLIC.search(str(fields.get(k) or "")) for k in LIBRARY_KEYS)
+
+
+def name_adduct(fields: dict) -> str | None:
+    """The adduct a record names at the end of its name when no field says it (GNPS: NAME=Caffeine M+H), or None."""
+    name = str(_pick(fields, "name") or "").strip()
+    last = name.split()[-1] if name.split() else ""
+    return last if last and _NAME_ADDUCT.fullmatch(last) else None
 
 
 def read_file(task) -> dict:
@@ -222,7 +241,7 @@ def read_file(task) -> dict:
                 if digits and int(digits[0]) != 2:
                     seen["not_ms2"] += 1
                     continue
-            if NOT_PUBLIC.search(str(_pick(fields, "library") or "")):
+            if not_public(fields):
                 seen["not_public"] += 1
                 continue
             charge = _pick(fields, "charge")
@@ -241,7 +260,7 @@ def read_file(task) -> dict:
             if not mz:
                 seen["no_peaks"] += 1
                 continue
-            a_raw = _pick(fields, "adduct")
+            a_raw = _pick(fields, "adduct") or name_adduct(fields)
             pol = _polarity(_pick(fields, "ionmode"), a_raw, charge)
             got = norm_adduct(a_raw, pol)
             if got is None or got[1] != 1:
@@ -279,6 +298,8 @@ def library_of(name: str) -> str:
         return "ext-multims2"
     if "msnlib" in n or n.startswith("z21105617") or n.startswith("z16984129"):
         return "ext-msnlib"
+    if "gnps" in n:
+        return "ext-gnps"
     return "ext-" + re.sub(r"[^a-z0-9]+", "", n.split("__")[0])[:20]
 
 

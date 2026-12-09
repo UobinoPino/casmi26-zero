@@ -138,3 +138,28 @@ def test_the_bank_as_a_library(bank):
     assert copies2 == 1 and ev2[0, 0] < ev[0, 0]
     assert json.loads((bank["out"] / "ext_meta.json").read_text())["schema"] == extlib.SCHEMA
     assert extlib.found(bank["out"]) and not extlib.found(bank["tmp"])
+
+
+def test_gnps_own_mgf(tmp_path):
+    """GNPS's MGF: the adduct at the end of NAME, the library in ORGANISM (its NIST-derived records left out), N/A for a
+    missing structure."""
+    prec = 194.0804 + H
+    common = {"PEPMASS": f"{prec:.4f}", "CHARGE": "0", "MSLEVEL": "2", "SOURCE_INSTRUMENT": "LC-ESI-qTof", "IONMODE": "Positive",
+              "DATACOLLECTOR": "someone", "INCHI": "N/A", "INCHIAUX": "N/A", "LIBRARYQUALITY": "1"}
+    recs = [
+        ({**common, "ORGANISM": "GNPS-LIBRARY", "NAME": "Caffeine M+H", "SMILES": CAFFEINE, "SPECTRUMID": "CCMSLIB1"}, _peaks(1, prec)),
+        ({**common, "ORGANISM": "GNPS-NIST14-MATCHES", "NAME": "Caffeine M+H", "SMILES": CAFFEINE, "SPECTRUMID": "CCMSLIB2"}, _peaks(2, prec)),
+        ({**common, "ORGANISM": "GNPS-LIBRARY", "NAME": "Unknown M+H", "SMILES": "N/A", "SPECTRUMID": "CCMSLIB3"}, _peaks(3, prec)),
+        ({**common, "ORGANISM": "GNPS-LIBRARY", "NAME": "Caffeine [M+Na]+", "SMILES": CAFFEINE, "SPECTRUMID": "CCMSLIB4"}, _peaks(4, prec)),
+        ({**common, "ORGANISM": "GNPS-LIBRARY", "NAME": "Caffeine", "SMILES": CAFFEINE, "SPECTRUMID": "CCMSLIB5"}, _peaks(5, prec)),
+    ]
+    path = tmp_path / "ALL_GNPS_NO_PROPOGATED.mgf"
+    path.write_text(_mgf(recs))
+    assert extlib.library_of(path.name) == "ext-gnps"
+    got = extlib.read_file((path, extlib.library_of(path.name)))
+    assert got["seen"]["not_public"] == 1 and got["seen"]["no_structure"] == 1
+    assert list(got["adduct"]) == ["[M+H]+", "[M+Na]+", ""] and list(got["pol"]) == [1, 1, 1]
+    assert extlib.name_adduct({"name": "Quercetin 3-O-glucoside M-H"}) == "M-H"
+    assert extlib.name_adduct({"name": "Compound 7"}) is None and extlib.name_adduct({}) is None
+    assert extlib.name_adduct({"name": "Menthol"}) is None and extlib.name_adduct({"name": "X 2M+Na"}) == "2M+Na"
+    assert extlib.not_public({"comment": "from NIST 20"}) and not extlib.not_public({"organism": "Homo sapiens"})
