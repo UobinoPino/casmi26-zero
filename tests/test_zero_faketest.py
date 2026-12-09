@@ -17,7 +17,7 @@ def world(tmp_path):
     m = tr.groupby("inchikey14").agg(smiles=("smiles", "first"), libs=("ingest_lib", lambda s: set(s))).reset_index()
     m["mol"] = m["inchikey14"]
     m["mass"] = 300.0
-    m["role"] = ["gold" if faketest.GOLD_LIB in s else "train" for s in m["libs"]]
+    m["role"] = ["gold" if faketest.GOLD_LIB in s else "silver" if "enveda-180" in s else "train" for s in m["libs"]]
     m["fold"] = 0
     m.loc[m["role"].eq("gold").cumsum().eq(1) & m["role"].eq("gold"), "fold"] = -1      # one sealed gold molecule
     folds = tmp_path / "folds"
@@ -33,8 +33,9 @@ def test_ids_keep_the_examples_form():
 
 def test_the_stand_in_is_gold_in_the_tests_schema_and_leaves_train(world, tmp_path):
     comp, folds, tr, m = world
-    gold = m[(m["role"] == "gold") & (m["fold"] >= 0)]
+    gold = m[m["role"].isin(faketest.ROLES) & (m["fold"] >= 0)]
     n = len(gold)
+    assert (gold["role"] == "silver").any()
     info = faketest.build(comp, folds, tmp_path / "ds", n=n, owner="OWNER")
     out = tmp_path / "ds"
     test = pq.read_table(out / "test.parquet")
@@ -49,7 +50,7 @@ def test_the_stand_in_is_gold_in_the_tests_schema_and_leaves_train(world, tmp_pa
     left = pd.read_parquet(out / "train.parquet")
     assert not set(left["inchikey14"]) & set(gold["inchikey14"])
     assert len(left) + info["train_dropped"] == len(tr)
-    expect = tr[tr["inchikey14"].isin(set(gold["inchikey14"])) & (tr["ingest_lib"] == faketest.GOLD_LIB)]
+    expect = tr[tr["inchikey14"].isin(set(gold["inchikey14"])) & tr["ingest_lib"].isin(faketest.QUERY_LIBS)]
     assert len(t) == len(expect)
     sub = pd.read_csv(out / "sample_submission.csv")
     assert list(sub.columns) == ["molecule_id", "smiles"] and set(sub["molecule_id"]) == set(t["molecule_id"])
@@ -75,3 +76,12 @@ def test_score_reads_a_submission(world, tmp_path, capsys):
     sub.to_csv(tmp_path / "sub.csv", index=False)
     assert faketest.score(tmp_path / "ds-truth.csv", tmp_path / "sub.csv") == pytest.approx(0.5)
     assert "ZFAKE score: MRR@25 0.5000" in capsys.readouterr().out
+
+
+def test_gold_comes_first_then_silver(world):
+    comp, folds, tr, m = world
+    ok = m[m["fold"] >= 0]
+    n_gold = int((ok["role"] == "gold").sum())
+    pick = faketest.choose(m, n_gold + 1, 0, 0, 2000)
+    assert (pick["role"] == "gold").sum() == n_gold and (pick["role"] == "silver").sum() == 1
+    assert len(faketest.choose(m, 1, 0, 0, 2000)) == 1 and faketest.choose(m, 1, 0, 0, 2000)["role"].iloc[0] == "gold"

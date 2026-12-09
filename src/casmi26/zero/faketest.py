@@ -2,9 +2,10 @@
 notebook (or ours) on Kaggle in full and time it, without spending a submission.
 
 The hidden test is about 400 Enveda timsTOF molecules (casmi26.zero.simextra). The stand-in takes --n molecules of the
-panel's gold (every molecule with spectra in enveda-np-examples, the test's instrument), never of the sealed fold (-1),
-with a mass in [--mass-lo, --mass-hi]; a molecule is a wide key, so its twins come along. Its test.parquet holds their
-enveda-np-examples spectra, in the columns and types of the competition's own test.parquet; train.parquet is the
+panel, never of the sealed fold (-1), with a mass in [--mass-lo, --mass-hi]: every gold molecule (spectra in
+enveda-np-examples) and then silver ones (measured by Enveda only) drawn at random until there are --n; a molecule is a
+wide key, so its twins come along. Its test.parquet holds their spectra of the test's instrument (enveda-np-examples,
+enveda-180), in the columns and types of the competition's own test.parquet; train.parquet is the
 competition's without any spectrum of theirs (every library), so the stages that read the training file (library
 anchors, networking against train) meet them as they would meet a hidden molecule. --keep-train keeps them.
 
@@ -17,7 +18,7 @@ Written to OUT:
   sample_submission.csv   molecule_id, smiles: one row per stand-in molecule, the competition's placeholder
   casmi-faketest.txt      a marker: a notebook finds the folder by it (INPUT.rglob('casmi-faketest.txt'))
   the competition's other files, copied
-Beside OUT, never in it (it is not uploaded): OUT-truth.csv, the answers (molecule_id, smiles, inchikey14, mass, fold).
+Beside OUT, never in it (it is not uploaded): OUT-truth.csv, the answers (molecule_id, smiles, inchikey14, mass, fold, role).
   dataset-metadata.json   for `kaggle datasets create -p OUT` (private unless told), when --owner is given
 
     python -m casmi26.zero.faketest build --comp COMP --folds FOLDS --out OUT [--n 400] [--seed 0] [--owner NAME]
@@ -41,6 +42,8 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 GOLD_LIB = "enveda-np-examples"
+QUERY_LIBS = ("enveda-np-examples", "enveda-180")  # the test's instrument
+ROLES = ("gold", "silver")
 MARKER = "casmi-faketest.txt"
 SLUG = "enveda-casmi26-molecule-id-mass-spectra"
 OWN = {"train.parquet", "test.parquet", "sample_submission.csv"}
@@ -61,13 +64,23 @@ def ids_like(examples: list[str], n: int, base: int = 900_000) -> list[str]:
 
 
 def choose(mols: pd.DataFrame, n: int, seed: int, lo: float, hi: float) -> pd.DataFrame:
-    """n gold molecules (one row each: mol, smiles, inchikey14 of its first structure, mass, fold), drawn at random."""
-    g = mols[(mols["role"] == "gold") & (mols["fold"] >= 0) & mols["mass"].between(lo, hi)]
-    first = g.sort_values(["mol", "inchikey14"]).drop_duplicates("mol")
-    if len(first) < n:
-        raise ValueError(f"only {len(first):,} gold molecules outside the sealed fold in [{lo}, {hi}] Da; asked for {n}")
-    pick = np.random.default_rng(seed).choice(len(first), size=n, replace=False)
-    return first.iloc[np.sort(pick)].reset_index(drop=True)
+    """n molecules (one row each: mol, smiles, inchikey14 of its first structure, mass, fold, role), drawn at random:
+    every gold molecule first (outside the sealed fold, in [lo, hi] Da), then silver ones until there are n."""
+    ok = mols[(mols["fold"] >= 0) & mols["mass"].between(lo, hi)]
+    first = ok.sort_values(["mol", "inchikey14"]).drop_duplicates("mol")
+    rng = np.random.default_rng(seed)
+    out = []
+    for role in ROLES:
+        g = first[first["role"] == role]
+        need = n - sum(len(x) for x in out)
+        if need <= 0:
+            break
+        take = np.sort(rng.choice(len(g), size=min(need, len(g)), replace=False))
+        out.append(g.iloc[take])
+    pick = pd.concat(out) if out else first.iloc[:0]
+    if len(pick) < n:
+        raise ValueError(f"only {len(pick):,} gold and silver molecules outside the sealed fold in [{lo}, {hi}] Da; asked for {n}")
+    return pick.reset_index(drop=True)
 
 
 def build(comp, folds, out, n: int = 400, seed: int = 0, lo: float = 150.0, hi: float = 1200.0,
@@ -88,7 +101,8 @@ def build(comp, folds, out, n: int = 400, seed: int = 0, lo: float = 150.0, hi: 
     keys = mols.loc[mols["mol"].isin(set(pick["mol"])), ["inchikey14", "mol"]]
     key_to_mol = dict(zip(keys["inchikey14"], keys["mol"]))
     mol_ids = dict(zip(pick["mol"], ids_like(sorted(real["molecule_id"].astype(str).unique()), n)))
-    _log(f"{n} gold molecules ({len(keys):,} structures), masses {pick['mass'].min():.0f} / "
+    roles = pick["role"].value_counts()
+    _log(f"{n} molecules ({', '.join(f'{r} {roles.get(r, 0)}' for r in ROLES)}; {len(keys):,} structures), masses {pick['mass'].min():.0f} / "
          f"{pick['mass'].median():.0f} / {pick['mass'].max():.0f} Da (min / median / max; the hidden test: 157 / 348 / 1,159)", start)
 
     src = pq.ParquetFile(comp / "train.parquet")
@@ -103,7 +117,7 @@ def build(comp, folds, out, n: int = 400, seed: int = 0, lo: float = 150.0, hi: 
         for b in src.iter_batches(batch_size=batch):
             t = pa.Table.from_batches([b])
             hit = pc.fill_null(pc.is_in(pc.cast(t["inchikey14"], pa.string()), value_set=value_set), False)
-            gold = pc.and_(hit, pc.equal(pc.cast(t["ingest_lib"], pa.string()), GOLD_LIB))
+            gold = pc.and_(hit, pc.is_in(pc.cast(t["ingest_lib"], pa.string()), value_set=pa.array(QUERY_LIBS, type=pa.string())))
             if pc.any(gold).as_py():
                 parts.append(t.filter(gold).select(need + ["inchikey14"]))
             rest = t if keep_train else t.filter(pc.invert(hit))
@@ -121,7 +135,7 @@ def build(comp, folds, out, n: int = 400, seed: int = 0, lo: float = 150.0, hi: 
     q.insert(1, "spectrum_id", ids_like(sorted(real["spectrum_id"].astype(str).unique()), len(q)))
     without = set(pick["mol"]) - set(q["mol"])
     if without:
-        raise ValueError(f"{len(without)} chosen molecules have no {GOLD_LIB} spectrum: the panel and train.parquet disagree")
+        raise ValueError(f"{len(without)} chosen molecules have no spectrum of {', '.join(QUERY_LIBS)}: the panel and train.parquet disagree")
     test = pa.Table.from_pandas(q[[f.name for f in test_schema]], preserve_index=False).cast(test_schema)
     pq.write_table(test, out / "test.parquet")
     _log(f"test.parquet: {test.num_rows:,} spectra of {n} molecules; adducts: "
@@ -137,7 +151,7 @@ def build(comp, folds, out, n: int = 400, seed: int = 0, lo: float = 150.0, hi: 
             shutil.copy2(f, out / f.name)
     answers = out.parent / f"{out.name}-truth.csv"
     pd.DataFrame({"molecule_id": [mol_ids[m] for m in pick["mol"]], "smiles": pick["smiles"],
-                  "inchikey14": pick["inchikey14"], "mass": pick["mass"].round(4), "fold": pick["fold"]}).to_csv(answers, index=False)
+                  "inchikey14": pick["inchikey14"], "mass": pick["mass"].round(4), "fold": pick["fold"], "role": pick["role"]}).to_csv(answers, index=False)
     if owner:
         meta = {"title": "casmi26 hidden-test stand-in", "id": f"{owner}/{SLUG}", "licenses": [{"name": "other"}]}
         (out / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")

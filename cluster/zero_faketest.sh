@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A stand-in for the hidden test (src/casmi26/zero/faketest.py): 400 gold molecules of the panel (never the sealed
+# A stand-in for the hidden test (src/casmi26/zero/faketest.py): 400 timsTOF molecules of the panel, every gold one and then silver (never the sealed
 # fold), written as the competition's files, with train.parquet stripped of their spectra. Uploaded to Kaggle as a
 # private dataset, it lets a public notebook (or ours) run every stage on 400 molecules and be timed, with no
 # submission spent. No GPU, no model: it reads $CASMI_MASTER/competition and $CASMI_RESULTS/zero/folds.
