@@ -106,7 +106,8 @@ def test_the_lab_on_phase_1(chain, capsys):  # noqa: F811
     res = isdb.lab(tmp / "isdb" / "isdb_rows.parquet", made, folds, tmp / "bench", tmp / "isdb", procs=2)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZISDB")]
     v = res["variants"]
-    assert {"the list of Phase 1", "shipped + isdb 4", "shipped + isdb-c 4", "shipped + lotus 1"} <= set(v)
+    assert {"the list of Phase 1", "shipped + isdb 4", "shipped + isdb-c 4", "shipped + lotus 1", "shipped + lotus 1, K only",
+            "shipped + isdb 8, K only", "shipped + isdb-c 2, K only"} <= set(v)
     assert any(x.startswith("ZISDB K") for x in said) and said[-1].startswith("ZISDB done")
     ship = [k for k in v if k.startswith("shipped evidence")][0]
     assert v["shipped + isdb 4"]["board"]["every"] > v[ship]["board"]["every"]               # the answers' spectra are there: the lists gain

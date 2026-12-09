@@ -24,7 +24,10 @@ lab    what it is worth on the bench, on the files of Phase 1 (out of fold), on 
          isdb W        W x isdb_best (0 without one)
          isdb-c W      W x (isdb_best - the mean of its list's), 0 without one: the spectrum alone, without LOTUS's
                        membership
-       Gold is the role to read (Enveda's natural products).
+       Gold is the role to read (Enveda's natural products). On the bench the PubChem set never holds a structure of
+       LOTUS but a world-C answer (COCONUT holds LOTUS and is among the known structures), so a weight on every set
+       reads its world-C gain from the bench itself: the lines to read are those on the set K alone ("K only"), whose
+       cost in world C (other known structures of LOTUS pushed above a PubChem answer) is real.
 
   python -m casmi26.zero.isdb build --raw RAW --out BANK
   python -m casmi26.zero.isdb score --bank BANK --cache CACHE --rank RANK --out OUT [--procs N]
@@ -49,6 +52,8 @@ MAX_SPEC = 8                  # the query's spectra, as libev reads them
 FILES = ("isdb_lotus_pos_energySum.mgf", "isdb_lotus_neg_energySum.mgf")
 LOTUS_W = (0.25, 0.5, 1.0)
 ISDB_W = (1.0, 2.0, 4.0)
+K_LOTUS_W = (0.5, 1.0, 2.0)     # the same, on the set K alone (the lines to read: see lab)
+K_ISDB_W = (2.0, 4.0, 8.0)
 SHIPPED = {"mass": 1.0, "docs": 0.2, "np": 1.0}   # what the list of 0.478 weighs in (scripts/ship_zero.sh --mass 1 --docs 0.2 --np 1)
 _STATE: dict = {}
 
@@ -256,7 +261,8 @@ def centred(v, group) -> np.ndarray:
     return np.where(np.isfinite(v), v - np.nan_to_num(mean, nan=0.0), 0.0)
 
 
-def lab(rows, rank_dir, folds, lanes, out, docs=None, procs: int = 1, lotus_w=LOTUS_W, isdb_w=ISDB_W) -> dict:
+def lab(rows, rank_dir, folds, lanes, out, docs=None, procs: int = 1, lotus_w=LOTUS_W, isdb_w=ISDB_W, k_lotus_w=K_LOTUS_W,
+        k_isdb_w=K_ISDB_W) -> dict:
     from casmi26.zero import docs as zdocs
     from casmi26.zero import evid, gate, nplike, rank
 
@@ -350,6 +356,18 @@ def lab(rows, rank_dir, folds, lanes, out, docs=None, procs: int = 1, lotus_w=LO
     mid_l, mid_i = sorted(lotus_w)[len(lotus_w) // 2], sorted(isdb_w)[len(isdb_w) // 2]
     said(f"shipped + lotus {mid_l:g} + isdb-c {mid_i:g}",
          judge(listed(inside={k: shipped[k] + mid_l * lotus[k] + mid_i * centred(isdb[k], groups[k]) for k in kinds}, across=mass)), ship)
+    # the set K alone: on the bench the PubChem set never holds a structure of LOTUS but the answer (COCONUT, which holds
+    # LOTUS, is in the known structures, and a world-C answer is moved to PubChem), so every line above is read in worlds
+    # A and B only; these are what a list for Kaggle would take (a structure of LOTUS is a known structure there too)
+    if "K" in kinds:
+        for w in k_lotus_w:
+            said(f"shipped + lotus {w:g}, K only", judge(listed(inside={**shipped, "K": shipped["K"] + w * lotus["K"]}, across=mass)), ship)
+        for w in k_isdb_w:
+            said(f"shipped + isdb {w:g}, K only", judge(listed(inside={**shipped, "K": shipped["K"] + w * np.nan_to_num(isdb["K"], nan=0.0)},
+                                                                across=mass)), ship)
+        for w in k_isdb_w:
+            said(f"shipped + isdb-c {w:g}, K only", judge(listed(inside={**shipped, "K": shipped["K"] + w * centred(isdb["K"], groups["K"])},
+                                                                  across=mass)), ship)
     res["seconds"] = round(time.time() - start, 1)
     (out / "isdb_lab.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
     print(f"ZISDB done: {out / 'isdb_lab.json'}", flush=True)
