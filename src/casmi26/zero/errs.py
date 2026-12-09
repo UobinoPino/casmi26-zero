@@ -78,6 +78,7 @@ STACK = ("lib_best", "lib_mean", "lib_same", "x", "s", "s_min", "s_max", "frag_p
 STACK_DEPTHS = (5, 10, 25)
 STACK_PARAMS = {"objective": "lambdarank", "learning_rate": 0.05, "num_leaves": 15, "min_data_in_leaf": 40, "feature_fraction": 0.8, "lambda_l2": 1.0,
                 "verbosity": -1, "seed": 0, "deterministic": True, "force_row_wise": True}
+STACK_BONUS = (0.5, 1.0, 2.0, 4.0)                                     # what the first candidate's score is raised by, in the stack's own units
 STACK_ROUNDS = 300                                                    # fixed: nothing is chosen on the folds it is measured on   # lines of a block the log shows (errs.json has every one)
 
 
@@ -511,11 +512,12 @@ def reranked(arr: dict, cols, w: float, keep: int, iso: bool) -> np.ndarray:
     return np.where(moves, new, hit)
 
 
-def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int = 1, rounds: int = STACK_ROUNDS):
-    """A re-ranker of the merged first `depth` places, out of fold: (the answer's place after it, 0-based and -1 where
-    the first `depth` do not hold it; the same with the first place kept; the columns it reads by their gain; lists
-    it scored). m: the judge's lists (one row per metric key, rank 1 = first) with `hit`; a list's fold is its
-    molecule's, a list of no fold is trained on and left as it is. None when there are not two folds to hold out."""
+def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int = 1, rounds: int = STACK_ROUNDS, without=(), roles=None):
+    """A re-ranker of the merged first `depth` places, out of fold: its scores and what `stack_places` needs to turn
+    them into the answer's new place, the columns it reads by their gain, the lists it scored. m: the judge's lists
+    (one row per metric key, rank 1 = first) with `hit`; a list's fold is its molecule's, a list of no fold is trained
+    on and left as it is. without: columns it must not read (a name, or the start of one); roles: the roles it is
+    trained on (every role when None; every list is scored). None when there are not two folds to hold out."""
     import lightgbm as lgb
 
     from casmi26.zero import bench, rank
@@ -551,7 +553,7 @@ def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int 
         mean = np.add.reduceat(np.where(ok, v, 0.0), start) / n
         sd = np.sqrt(np.maximum(np.add.reduceat(np.where(ok, v, 0.0) ** 2, start) / n - mean ** 2, 0.0))
         x[f"{c}_z"] = np.where(ok, (v - np.repeat(mean, size)) / np.repeat(np.where(sd < 1e-8, 1.0, sd), size), np.nan)
-    names = list(x)
+    names = [n for n in x if not any(n == c or n.startswith(f"{c}_") for c in without)]
     X = np.column_stack([x[n] for n in names]).astype(np.float32)
     y = f["hit"].to_numpy(np.int32)
     fold = L["fold"].to_numpy(np.int64)[g[start]]
@@ -571,6 +573,8 @@ def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int 
     for v in held:
         test = fold == v
         train = ~test & (w > 0) & (np.add.reduceat(y, start) > 0)          # a list whose first places do not hold the answer teaches no order
+        if roles is not None:
+            train &= np.isin(role, list(roles))
         if not train.any() or not test.any():
             continue
         tr, te = train[rows_of], test[rows_of]
@@ -579,22 +583,29 @@ def stack(m: pd.DataFrame, L: pd.DataFrame, kinds, cols, depth: int, procs: int 
         pred[te] = model.predict(X[te])
         gain += model.feature_importance("gain")
     scored = np.isfinite(pred)
-    out = []
-    for kept in (False, True):
-        key = np.where(scored, pred, -r.astype(np.float64))                  # a list of no fold keeps its order
-        if kept:
-            key = np.where(r == 1, np.inf, key)
-        order = np.lexsort((r, -key, g))
-        new = np.empty(len(g), np.int64)
-        new[order] = np.arange(len(g)) - first
-        place = np.full(len(L), -1, np.int64)
-        hit = y > 0
-        place[g[hit]] = new[hit]
-        out.append(place)
     lists = np.zeros(len(L), bool)
     lists[g[start][np.add.reduceat(scored.astype(np.int64), start) > 0]] = True
     top = sorted(zip(names, gain / max(gain.sum(), 1e-12)), key=lambda nv: -nv[1])
-    return out[0], out[1], [(n, round(float(v), 4)) for n, v in top if v > 0], lists
+    return {"pred": pred, "scored": scored, "g": g, "r": r, "first": first, "y": y, "n": len(L), "lists": lists,
+            "columns": [(n, round(float(v), 4)) for n, v in top if v > 0]}
+
+
+def stack_places(st: dict, kept: bool = False, bonus: float = 0.0) -> np.ndarray:
+    """The answer's place (0-based, -1: not in the stack's places) by the stack's scores. kept: the first place stays;
+    bonus: what the first candidate's score is raised by before the others may pass it (how sure the stack must be)."""
+    g, r = st["g"], st["r"]
+    key = np.where(st["scored"], st["pred"], -r.astype(np.float64))      # a list of no fold keeps its order
+    if kept:
+        key = np.where(r == 1, np.inf, key)
+    elif bonus:
+        key = np.where((r == 1) & st["scored"], key + bonus, key)
+    order = np.lexsort((r, -key, g))
+    new = np.empty(len(g), np.int64)
+    new[order] = np.arange(len(g)) - st["first"]
+    place = np.full(st["n"], -1, np.int64)
+    hit = st["y"] > 0
+    place[g[hit]] = new[hit]
+    return place
 
 
 # ---- the report ---------------------------------------------------------------------------------------
@@ -1175,31 +1186,51 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
         say.head("stack: one small re-ranker of the merged first places, out of fold (what a second stage over the merged list pays; the oracle is its ceiling)")
         say("It reads of every candidate: its place, its chance and its gap to the first, its set, its place in its set, the evidence, the table's columns "
             "and the --sim ones, each also against the other first places of its list. `every place`: it may change the first; `first kept`: the places "
-            "from 2 on. Then the same on the lists the first candidate is not sure of (chance under 0.5) and on the sure ones")
+            "from 2 on. `gains` and `costs`: the lists it moves the answer up in and down in, apart (September paid a gain 0.34 and charged a cost 1.95). "
+            "`bonus B`: the first candidate keeps its place unless another beats its score by B (how sure the stack must be to change the first)")
         res["stack"] = {}
         hit0 = arr["hit"]
-        not_sure = ~(L["sure"].to_numpy(np.float64) >= 0.5)
         cols = [c for c in (*STACK, *[f"v_{n}" for n in (sims or {})]) if c in m.columns and np.isfinite(m[c].to_numpy(np.float64)).any()]
-        for depth in STACK_DEPTHS:
-            got = stack(m, L, kinds, cols, depth, procs)
-            if got is None:
-                say("the panel has fewer than two folds: nothing to hold out")
-                break
-            cell = {"columns": got[2][:20], "lists": int(got[3].sum())}
-            for name, new in (("every place", got[0]), ("first kept", got[1])):
-                new = np.where((hit0 >= 0) & (hit0 < depth), new, hit0)
-                d = rr(new + 1) - official
-                moved = got[3] & (hit0 >= 0) & (hit0 < depth)
-                cell[name] = {"gold": round(board(d, "gold"), 4), "silver": round(board(d, "silver"), 4),
-                              "worlds": {r: {w: round(v, 4) for w, v in board.worlds(d, r).items()} for r in READ},
-                              "unsure": {r: round(board(d, r, not_sure), 4) for r in READ}, "sure": {r: round(board(d, r, ~not_sure), 4) for r in READ},
-                              "first_gained": int((moved & (new == 0) & (hit0 != 0)).sum()), "first_lost": int((moved & (new != 0) & (hit0 == 0)).sum())}
-                c = cell[name]
-                say(f"first {depth:>2}, {name:11}: " + " | ".join(
-                    f"{r} {c[r]:+.4f} (" + " ".join(f"{w} {v:+.3f}" for w, v in c["worlds"][r].items()) + f"; unsure lists {c['unsure'][r]:+.4f}, sure {c['sure'][r]:+.4f})"
-                    for r in READ) + f" | the answer made first in {c['first_gained']:,} lists, taken from the first place in {c['first_lost']:,}")
-            say(f"first {depth:>2}, what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in cell["columns"][:14]))
-            res["stack"][str(depth)] = cell
+        v_cols = tuple(f"v_{n}" for n in (sims or {}))
+
+        def told(st, depth, kept=False, bonus=0.0):
+            new = stack_places(st, kept, bonus)
+            new = np.where((hit0 >= 0) & (hit0 < depth), new, hit0)
+            d = rr(new + 1) - official
+            moved = st["lists"] & (hit0 >= 0) & (hit0 < depth)
+            c = {r: round(board(d, r), 4) for r in READ}
+            c.update(worlds={r: {w: round(v, 4) for w, v in board.worlds(d, r).items()} for r in READ},
+                     gains={r: round(board(np.maximum(d, 0.0), r), 4) for r in READ}, costs={r: round(board(np.minimum(d, 0.0), r), 4) for r in READ},
+                     first_gained=int((moved & (new == 0) & (hit0 != 0)).sum()), first_lost=int((moved & (new != 0) & (hit0 == 0)).sum()))
+            return c
+
+        def line(c):
+            return " | ".join(f"{r} {c[r]:+.4f} (" + " ".join(f"{w} {v:+.3f}" for w, v in c["worlds"][r].items())
+                              + f"; gains {c['gains'][r]:+.4f}, costs {c['costs'][r]:+.4f})" for r in READ) \
+                + f" | the answer made first in {c['first_gained']:,} lists, taken from the first place in {c['first_lost']:,}"
+
+        variants = [("every column", (), None, STACK_DEPTHS),
+                    ("no documentation", ("docs",), None, (STACK_DEPTHS[-1],)),
+                    ("no documentation, no --sim column (what the kernel has)", ("docs", *v_cols), None, (STACK_DEPTHS[-1],)),
+                    ("no documentation, no --sim column, trained without gold", ("docs", *v_cols), ("silver", "bronze"), (STACK_DEPTHS[-1],)),
+                    ("no documentation, no --sim column, no chance of the list (share, gap, lead, place: the columns alone)",
+                     ("docs", *v_cols, "share", "gap", "lead", "place", "first_share", "f_ranker"), None, (STACK_DEPTHS[-1],))]
+        for name, without, roles, depths in variants:
+            say(f"-- {name}")
+            for depth in depths:
+                st = stack(m, L, kinds, cols, depth, procs, without=without, roles=roles)
+                if st is None:
+                    say("the panel has fewer than two folds: nothing to hold out")
+                    break
+                cell = {"columns": st["columns"][:20], "lists": int(st["lists"].sum()), "every place": told(st, depth), "first kept": told(st, depth, kept=True),
+                        "bonus": {f"{b:g}": told(st, depth, bonus=b) for b in STACK_BONUS}}
+                say(f"first {depth:>2}, every place: " + line(cell["every place"]))
+                say(f"first {depth:>2}, first kept : " + line(cell["first kept"]))
+                if depth == depths[-1]:
+                    for b, c in cell["bonus"].items():
+                        say(f"first {depth:>2}, bonus {b:>3}  : " + line(c))
+                say(f"first {depth:>2}, what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in cell["columns"][:14]))
+                res["stack"][f"{name} | {depth}"] = cell
     except Exception as e:  # one section that fails must not take the others with it
         failed.append("stack")
         say(f"FAILED the section stack: {_where(e)} (the other sections go on)")

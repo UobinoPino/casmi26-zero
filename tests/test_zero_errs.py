@@ -97,10 +97,18 @@ def test_the_report_on_phase_1(chain, capsys, monkeypatch):  # noqa: F811
     assert res["failed"] == [] and not any("FAILED" in x for x in said)
     assert res["gate"]["by"] == "constants" and res["gate"]["left_empty"] == {}
     for depth in ("5", "10", "25"):                                                 # the stack reads the column that knows the answers, and gains
-        c = res["stack"][depth]
+        c = res["stack"][f"every column | {depth}"]
         assert c["lists"] > 0 and c["columns"] and c["every place"]["first_gained"] >= 0
-    assert res["stack"]["10"]["every place"]["gold"] + res["stack"]["10"]["every place"]["silver"] > 0
-    assert any(n.startswith("v_know") for n, _ in res["stack"]["10"]["columns"][:6])
+        for cell in (c["every place"], c["first kept"], *c["bonus"].values()):
+            assert all(abs(cell["gains"][r] + cell["costs"][r] - cell[r]) < 2e-4 and cell["costs"][r] <= 0 <= cell["gains"][r] for r in errs.READ)
+    full = res["stack"]["every column | 10"]
+    assert full["every place"]["gold"] + full["every place"]["silver"] > 0 and any(n.startswith("v_know") for n, _ in full["columns"][:6])
+    assert full["first kept"]["first_gained"] == 0 and full["first kept"]["first_lost"] == 0
+    assert full["bonus"]["4"]["first_lost"] <= full["every place"]["first_lost"]     # a surer stack takes the first place from fewer answers
+    blind = res["stack"]["no documentation, no --sim column (what the kernel has) | 25"]
+    assert not any(n.startswith(("v_know", "docs")) for n, _ in blind["columns"])
+    assert blind["every place"]["gold"] + blind["every place"]["silver"] < full["every place"]["gold"] + full["every place"]["silver"]
+    assert len(res["stack"]) == 7
     # a file that knows only the answers of the sets it was not asked for says nothing there
     only = pd.read_parquet(tmp / "errs_rows.parquet")
     k_keys = set(zip(t.loc[t["set"] == "K", "mol"], t.loc[t["set"] == "K", "key14"]))
