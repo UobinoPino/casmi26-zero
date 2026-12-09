@@ -28,7 +28,8 @@ makes it, and compared with the cluster's before they come in.
 scripts/ship_zero.sh sets LIST, PACK, AT, TAKE, the three of SURE, WIDTH (the beam's width) and RERANK (0 or more: a molecule's
 writings are ordered by what the encoder says of each, plus that much of the generator's own log-probability).
 AFTER names steps of casmi26.zero.after (net,uniq / adducts,synth) that order the finished list again by evidence no
-ranker reads; the list compared with the cluster's is then the one the gate left, before those steps.
+ranker reads; the list compared with the cluster's is then the one the gate left, before those steps. The step fr325
+needs the public dataset of FR 3-25 (casmi26.zero.fr325), found under the input by its pinned hashes.
 MASS and DOCS are evidence weighed into every candidate's chance before the list is cut (casmi26.zero.evid): the weight
 of the candidate's mass error against the instrument's, and the weight of its documentation in PubChem inside the sets
 K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then the one without them.
@@ -212,6 +213,14 @@ if NP:                                                        # the scorer, trie
     print(f"ZINFER np scorer: {int(numpy.isfinite(got).sum()):,} of {len(tried):,} first structures of the cluster's list scored in "
           f"{time.time() - t_np:.1f} s, {float((got[numpy.isfinite(got)] > 0).mean()):.1%} of them look like a natural product (above 0) | "
           "weights " + ", ".join(f"{k} {w:g}" for k, w in np_w.items()), flush=True)
+fr = None
+if "fr325" in AFTER:                                          # the public FR 3-25 files (casmi26.zero.fr325), found by their pinned hashes
+    from casmi26.zero import fr325 as zfr  # noqa: E402
+
+    fr = zfr.find(INPUT)
+    if fr is None:
+        raise RuntimeError(f"no folder under the input holds the pinned files of FR 3-25 ({zfr.SLUG}): attach the public dataset")
+    print(f"ZINFER FR 3-25 files: the pinned fragfeat.py, model.py and fr_model.pt of {zfr.SLUG}", flush=True)
 if NET_W:
     zafter.check_net_w(NET_W, AFTER)                          # (a weight without its step stops the kernel here)
 
@@ -264,7 +273,8 @@ if BASE is not None and not fast:
                      **({"writings": writings} if writings is not None else {}), **({"after": AFTER} if AFTER else {}),
                      **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}),
                      **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}),
-                     **({"extlib": extlib} if EXT else {}), **({"isdb": isdb, "isdb_weight": ISDB} if ISDB else {}))
+                     **({"extlib": extlib} if EXT else {}), **({"isdb": isdb, "isdb_weight": ISDB} if ISDB else {}),
+                     **({"fr": fr} if fr is not None else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"

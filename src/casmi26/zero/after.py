@@ -51,6 +51,9 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            (the first stays), from anywhere in the list or from outside it: it is the one step that adds a structure
            (the list keeps 25). A first place matched at LIBX_SHIELD or more is not moved. lib does the same with the
            entropy similarity the rankers read, on the list's candidates only; libx is their measure, not ours.
+  fr325    the public notebooks' FR 3-25 (casmi26.zero.fr325): their FRNet scores how well every candidate's fragment graph
+           explains the query's unprocessed peaks, and places 3 to 25 are ordered by -place + 3 x the score's z inside
+           the list; places 1 and 2 never move. Their weights, pinned by hash; it runs last, after libx.
   keep1    the first place the gate gave. The evidence weighed in before the cut (mass, documentation, NP-likeness:
            casmi26.zero.evid) may have changed a list's first structure; keep1 gives the first place back to the
            gate's, and no later step that sorts (net, adducts, uniq) or sinks (synth) moves it. Only swap and lib, whose
@@ -82,7 +85,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "libx")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "libx", "fr325")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -939,19 +942,20 @@ def check_net_w(net_w, steps) -> float | None:
 
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
           failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None,
-          extlib=None, refs: Refs | None = None) -> tuple[dict, dict]:
+          extlib=None, refs: Refs | None = None, fr=None, test=None, scorer=None) -> tuple[dict, dict]:
     """The lists ({molecule: frame in the gate's order}) through the steps named: the same frames with their rows in the new
     order, and what each step did. A step that breaks as a whole leaves the lists as they were before it and is named in
     the second value (on_error(step, err) is called; with none, the error is raised). net_w: the weight of the step net
     (None or 0: NET_W). libx reads the pack's cache and the bank of extlib (refs: references already read) and runs last,
-    on the frames the other steps left."""
+    on the frames the other steps left; fr325 after it reads the files of casmi26.zero.fr325 in fr and the query file test
+    (scorer: one already made)."""
     steps = parse(steps)
     net_w = check_net_w(net_w, steps)
     state = State(lists, final)
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
     for step in steps:
-        if step == "libx":
+        if step in ("libx", "fr325"):
             continue
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
@@ -990,6 +994,19 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
             if on_error is None:
                 raise
             on_error("libx", err)
+    if "fr325" in steps:
+        from casmi26.zero import fr325 as zfr
+
+        try:
+            sc = scorer if scorer is not None else zfr.Scorer(fr, test)
+            out, info["fr325"] = zfr.rerank(out, store.molecules, sc)
+            _say("after fr325: done", start)
+        except Exception as err:  # noqa: BLE001
+            info["failed_steps"].append("fr325")
+            info["fr325"] = {"error": f"{type(err).__name__}: {err}"}
+            if on_error is None:
+                raise
+            on_error("fr325", err)
     info["lists"] = int(len(state.ids))
     info["lists_changed"] = int(sum(out[i]["metric_key"].tolist() != lists[i]["metric_key"].tolist() for i in state.ids))
     info["firsts_changed"] = int(sum(1 for i in state.ids if len(out[i]) and out[i]["metric_key"].iloc[0] != first0[i]))
@@ -1036,6 +1053,10 @@ def lines(info: dict) -> list[str]:
                        f"{d['hits']:,} of {LIBX_FROM:g} or more: {d['moved_first']:,} moved first, {d['put_first']:,} put first, {d['first_already']:,} "
                        f"already first; {d['tier2_hits']:,} of {LIBX_SECOND:g} to {LIBX_FROM:g}: {d['moved_second']:,} moved second, "
                        f"{d['put_second']:,} put second, {d['second_already']:,} already first or second")
+        elif step == "fr325":
+            out.append(f"ZINFER after fr325: {d['scored']:,} of {d['lists']:,} lists scored by FRNet in {d['seconds']:.0f} s (weight {d['weight']:g}; "
+                       f"{d['few_peaks']:,} with too few peaks, {d['no_scores']:,} without scores, {d['short']:,} short, {d['over_budget']:,} past the "
+                       f"budget, {d['errors']:,} errors): {d['changed']:,} lists changed, {d['third_changed']:,} third places")
         elif step == "keep1":
             out.append(f"ZINFER after keep1: the gate's first structure back first in {d['firsts_changed']:,} of {d['lists']:,} lists"
                        + (f" ({d['not_in_the_list']:,} lists no longer hold it)" if d["not_in_the_list"] else "")

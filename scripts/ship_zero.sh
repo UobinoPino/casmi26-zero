@@ -44,7 +44,9 @@
 #               formula that fp, emb, s and x all prefer; the best derivative second on the lists the library does
 #               not know), or --after libx (the 0.531 notebook's own overlay: their cosine on 4 peaks or more
 #               against the training file's spectra and the bank of --ext, 0.80 first, 0.72 second, even a structure
-#               the list did not hold). Their letters: k, n, a, u, s, sw, d2, l, lx.
+#               the list did not hold), or --after libx,fr325 (fr325 last: the public notebook's FR 3-25, their FRNet
+#               ordering places 3 to 25 again, places 1 and 2 fixed; the kernel attaches their public dataset, whose
+#               id ZERO_FR_DATASET=OWNER/casmi26-fr3to25-clean names). Their letters: k, n, a, u, s, sw, d2, l, lx, fr.
 #               They need nothing the pack does not hold. The kernel has a name of its own, casmi26-z-LIST[-NAME]-XX
 #               (the steps' first letters), so that two of them run side by side, and its output a folder of its own
 #               (kout-...-aXX). Not with gen or chain4g. The list compared with the cluster's is the one the gate left.
@@ -161,13 +163,18 @@ if [[ -n "$AFTER" ]]; then
   [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--after is for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   asked=",$AFTER,"; AFTER=""
   for s in ${asked//,/ }; do
-    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib|libx) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx (like net,uniq), not '$s'"; exit 2 ;; esac
+    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib|libx|fr325) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, fr325 (like net,uniq), not '$s'"; exit 2 ;; esac
   done
-  for s in keep1 net adducts uniq synth swap d2 lib libx; do
-    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; libx) tag=lx ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
+  for s in keep1 net adducts uniq synth swap d2 lib libx fr325; do
+    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; libx) tag=lx ;; fr325) tag=fr ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
     if [[ "$asked" == *",$s,"* ]]; then AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG$tag"; fi
   done
-  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx (like net,uniq)"; exit 2; }
+  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, fr325 (like net,uniq)"; exit 2; }
+fi
+FRDS=""
+if [[ ",$AFTER," == *,fr325,* ]]; then
+  FRDS="${ZERO_FR_DATASET:-}"
+  [[ "$FRDS" =~ ^[A-Za-z0-9_-]+/casmi26-fr3to25-clean$ ]] || { echo "--after fr325 attaches the public dataset of FR 3-25: set ZERO_FR_DATASET=OWNER/casmi26-fr3to25-clean (its id on Kaggle)"; exit 2; }
 fi
 NETW_PY=0.0
 if [[ -n "$NETW" ]]; then
@@ -320,11 +327,11 @@ if [[ -z "$RESUME" ]]; then
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
   # a list with lane 5 runs with a GPU: Kaggle's T4s (ZERO_GPU names another machine; empty leaves the choice to Kaggle)
-  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$EXT" "${ISDB:+1}" <<'EOF'
+  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$EXT" "${ISDB:+1}" "$FRDS" <<'EOF'
 import json
 import sys
 
-folder, owner, kernel, pack, which, comp, image, lane5, machine, docs, ext, isdb = sys.argv[1:13]
+folder, owner, kernel, pack, which, comp, image, lane5, machine, docs, ext, isdb, frds = sys.argv[1:14]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
 data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub") else [])
 if lane5 == "1":
@@ -335,6 +342,8 @@ if ext == "1":
     data.append(f"{owner}/casmi26-zero-extlib")
 if isdb == "1":
     data.append(f"{owner}/casmi26-zero-isdb")
+if frds:
+    data.append(frds)
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": lane5 == "1", "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -435,6 +444,7 @@ if (( FAST )); then   # the fast commit: what the kernel attaches, and the clust
     expect "this image's RDKit has the scorer" "ZINFER np scorer: "
   fi
   if [[ -n "$AFTER" ]]; then expect "the steps after the gate were asked" "| after the gate: $AFTER"; fi
+  if [[ -n "$FRDS" ]]; then expect "the files of FR 3-25 are attached" "ZINFER FR 3-25 files: "; fi
   if [[ -n "$NETW" ]]; then expect "the weight of the step net was asked" "| net weight $NETW"; fi
   if (( EXT )); then
     expect "the public libraries were asked" " | external library"

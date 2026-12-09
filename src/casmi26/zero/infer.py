@@ -839,7 +839,8 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
-        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0) -> dict:
+        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0,
+        fr=None) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -856,6 +857,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     and its weight inside the set K: a known candidate takes weight x its best similarity to its predicted spectrum (0
     when LOTUS does not hold it), weighed in where the NP-likeness is.
     net_w: the weight of the step net after the gate (0: the module's own, casmi26.zero.after.NET_W).
+    fr: the folder of the public FR 3-25 files (casmi26.zero.fr325), for the step fr325 of after.
     extlib: the folder of casmi26.zero.extlib (public libraries outside the training file): their structures join the
     known ones, and a K candidate the training file never measured takes its library columns from their spectra.
     writings: the file casmi26.zero.lane5.write left for the same query file (or its frame): the generator's writings
@@ -869,6 +871,13 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         raise ValueError(f"--after is for a list that goes through the gate ({', '.join(GATED)}), not {which}: its steps add to the gate's "
                          "probabilities")
     net_w = zafter.check_net_w(net_w, after) or 0.0           # (a weight without its step stops the run here too)
+    if "fr325" in after:
+        from casmi26.zero import fr325 as zfr
+
+        if fr is None or zfr.find(fr) is None:
+            raise FileNotFoundError(f"the step fr325 needs the public files of FR 3-25 ({zfr.SLUG}: fragfeat.py, model.py, fr_model.pt with "
+                                    f"their pinned hashes): --fr names a folder that holds them, not {fr}")
+        fr = zfr.find(fr)
     mass = float(mass or 0.0)
     docs_w = zevid.parse_docs(docs_weight)
     np_w = znp.parse(np_weight)
@@ -1612,7 +1621,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
 
             marked = zafter.mark_gate_first(lists, bare) if "keep1" in after else lists   # keep1: the gate's first, before the evidence
             final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
-                                                net_w=net_w or None, extlib=extlib)
+                                                net_w=net_w or None, extlib=extlib, fr=fr, test=test)
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise
@@ -1887,10 +1896,12 @@ def cli(argv=None) -> None:
     ap.add_argument("--net-w", type=float, default=0.0, help="the weight of the step net of --after (0: casmi26.zero.after.NET_W)")
     ap.add_argument("--extlib", default=None, help="the folder of casmi26.zero.extlib: public libraries outside the training file")
     ap.add_argument("--isdb", default=None, help="the bank of casmi26.zero.isdb (ISDB-LOTUS, cluster/zero_isdb.sh)")
+    ap.add_argument("--fr", default=None, help="the folder of the public FR 3-25 files (casmi26.zero.fr325), for --after ...,fr325")
     ap.add_argument("--isdb-weight", type=float, default=0.0, help="the weight of ISDB-LOTUS inside the set K (0: not read)")
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
-        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight)
+        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight,
+        fr=a.fr)
 
 
 if __name__ == "__main__":

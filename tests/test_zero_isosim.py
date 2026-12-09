@@ -1,0 +1,62 @@
+"""The isomers of a list put in order again by a simulator's similarity (casmi26.zero.isosim): only the candidates past
+the first two that share the first one's formula move, inside the places they held; on Phase 1 of the synthetic world a
+similarity that knows the answers lifts the lists."""
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from casmi26.zero import isosim
+
+
+def test_the_order_moves_only_the_isomers_past_the_first_two():
+    f = np.array(["C6", "C6", "C5", "C6", "C6", None, "C6"], dtype=object)
+    v = np.array([0.0, 0.0, 9.0, 0.1, 0.2, 9.0, 0.9])
+    o = isosim.order(f, v, 3.0)
+    assert list(o[:3]) == [0, 1, 2] and o[5] == 5                     # the first two, the other formula and the unread one stay
+    assert o[3] == 6 and sorted(o[[3, 4, 6]]) == [3, 4, 6]             # the isomer with the best value climbs inside the block
+    assert list(isosim.order(f, v, 0.0)) == list(range(7))             # no weight: nothing moves
+    assert list(isosim.order(f, np.full(7, np.nan), 3.0)) == list(range(7))
+    every = isosim.order(f, v, 3.0, iso=False)
+    assert every[2] in (2, 5) and every[0] == 0 and every[1] == 1
+    assert list(isosim.order(np.array([None, "C6", "C6", "C6"], dtype=object), np.array([0, 0, 0, 1.0]), 5.0)) == [0, 1, 2, 3]
+
+
+def test_reorder_keeps_the_lists_apart():
+    rows = pd.DataFrame({"mol": ["a"] * 4 + ["b"] * 3, "world": ["A"] * 7, "final": [4, 3, 2, 1, 3, 2, 1.0],
+                         "formula": ["X", "X", "X", "X", "Y", "Y", "Y"], "value": [0, 0, 0, 1.0, 0, 0, 0]})
+    out, moved = isosim.reorder(rows, 5.0)
+    assert moved == {"lists": 2, "changed": 1, "third_changed": 1}
+    assert list(out["value"][:4]) == [0, 0, 1.0, 0] and list(out["mol"]) == list(rows["mol"])
+    assert (out.groupby("mol")["final"].apply(lambda x: x.is_monotonic_decreasing)).all()
+
+
+pytest.importorskip("rdkit")
+pytest.importorskip("lightgbm")
+from test_zero_rank import chain  # noqa: E402,F401  (the world, the lanes and the table of Phase 1)
+
+
+def test_the_lab_on_phase_1(chain, capsys):  # noqa: F811
+    from casmi26.zero import rank
+
+    tmp, folds = chain["tmp"], chain["w"]["folds"]
+    made = tmp / "rank"
+    if not (made / "rank.json").exists():
+        rank.run(made, folds, tmp / "bench", made, procs=2, rounds=40)
+    t = pd.read_parquet(made / "table.parquet")
+    rng = np.random.default_rng(3)
+    pairs = t[["mol", "key14", "y"]].drop_duplicates(["mol", "key14"])
+    g = np.where(pairs["y"].to_numpy(bool), 0.9, rng.uniform(0.0, 0.5, len(pairs)))     # a simulator that knows the answers
+    pd.DataFrame({"mol": pairs["mol"], "key14": pairs["key14"], "g": g}).to_parquet(tmp / "iso_rows.parquet", index=False)
+    capsys.readouterr()
+    res = isosim.lab(made, folds, tmp / "bench", tmp / "isosim", col="g", rows=tmp / "iso_rows.parquet", procs=2)
+    said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZISOSIM")]
+    v = res["variants"]
+    ship = [k for k in v if k.startswith("shipped evidence")][0]
+    assert {"isomers 3-25, W 3", "isomers 2-25, W 1 (keep 1)", "every candidate 3-25, W 3"} <= set(v)
+    assert v["every candidate 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"]
+    assert v["isomers 3-25, W 3"]["board"]["every"] >= v[ship]["board"]["every"] - 1e-9
+    assert said[-1].startswith("ZISOSIM done") and json.loads((tmp / "isosim" / "isosim_lab.json").read_text())["variants"].keys() == v.keys()
+    with pytest.raises(SystemExit, match="no column"):
+        isosim.lab(made, folds, tmp / "bench", tmp / "isosim2", col="nothing", procs=1)

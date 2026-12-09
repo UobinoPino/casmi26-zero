@@ -1130,6 +1130,8 @@ def test_isdb_lotus(kaggle):
         infer.run(test, pack, tmp / "i_bad" / "submission.csv", which="known", isdb=tmp / "nowhere", isdb_weight=2.0, errors="raise", **how)
     with pytest.raises(FileNotFoundError, match="no isdb_meta.parquet there"):
         infer.run(test, pack, tmp / "i_bad" / "submission.csv", isdb=tmp / "nowhere", isdb_weight=2.0, errors="raise", **how)
+    with pytest.raises(FileNotFoundError, match="the step fr325 needs the public files of FR 3-25"):
+        infer.run(test, pack, tmp / "i_bad" / "submission.csv", after="fr325", fr=tmp / "nowhere", errors="raise", **how)
     assert not (tmp / "i_bad").exists()
     infer.run(test, pack, tmp / "i_plain" / "submission.csv", errors="raise", **how)
     c0 = pd.read_parquet(tmp / "i_plain" / "zinfer_candidates.parquet")
