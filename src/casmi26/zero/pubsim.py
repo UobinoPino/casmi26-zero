@@ -274,6 +274,33 @@ def predict(P, model, entries: list, device: str, workers: int, batch: int, spar
     return rows, refused, finished, near
 
 
+# what a checkpoint of ms-pred may hold besides tensors (its hyperparameters: paths, numbers of numpy), allowed one by one
+# to torch.load with weights_only kept on (torch 2.6 and later): nothing in the file is run
+SAFE_GLOBALS = {"pathlib.PosixPath", "pathlib.PurePosixPath", "pathlib._local.PosixPath", "pathlib._local.PurePosixPath", "argparse.Namespace", "numpy.dtype", "numpy.core.multiarray.scalar",
+                "numpy._core.multiarray.scalar"}
+
+
+def load_safely(load, torch, tries: int = 12):
+    """load() with the globals of SAFE_GLOBALS allowed as torch.load names them; any other global stops it (said)."""
+    import importlib
+    import re
+
+    for _ in range(tries):
+        try:
+            return load()
+        except Exception as err:  # noqa: BLE001
+            m = re.search(r"Unsupported global: GLOBAL ([\w.]+)", str(err))
+            name = m.group(1) if m else None
+            if name is None or (name not in SAFE_GLOBALS and not name.startswith("numpy.dtypes.")):
+                if name:
+                    log(f"the checkpoint holds the global {name}, which is not among the ones allowed (SAFE_GLOBALS): not loaded")
+                raise
+            mod, _, attr = name.rpartition(".")
+            torch.serialization.add_safe_globals([getattr(importlib.import_module(mod), attr)])
+            log(f"the checkpoint holds {name}: allowed to torch.load (weights only)")
+    return load()
+
+
 def predict_iceberg(model, entries: list, device: str, batch: int, writer: Writer, top: tuple, stop_at: float, failed: dict, torch,
                     adduct: str, instrument: str, last_try: bool = False, max_nodes: int = 100) -> tuple[int, list, bool, list]:
     """ICEBERG (ms_pred.iceberg.joint_model.JointModel.predict_mol, as ms_pred.iceberg.predict_smis calls it) over
@@ -354,7 +381,7 @@ def main(argv=None) -> int:
         from ms_pred.iceberg import joint_model as IJ
 
         P = None
-        model = IJ.JointModel.from_checkpoints(a.checkpoint, a.inten)
+        model = load_safely(lambda: IJ.JointModel.from_checkpoints(a.checkpoint, a.inten), torch)
         adducts = getattr(model.gen_model_obj, "supported_adducts", None)
         instruments = getattr(model.gen_model_obj, "supported_instruments", None)
     else:
