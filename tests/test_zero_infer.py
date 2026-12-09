@@ -896,8 +896,8 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
                              "sids": rng.integers(2, 60, len(half)).astype(np.int32), "pmids": rng.integers(0, 40, len(half)).astype(np.int32)},
                             schema=zdocs.SCHEMA), table_d, row_group_size=64)
     for bad, text in ((dict(mass=-1.0), "--mass is the weight of the mass evidence"), (dict(docs_weight="0.3"), "--docs-weight needs the table"),
-                      (dict(mass=1.0, which="known"), "--mass, --docs and --np are for a list that goes through the gate"),
-                      (dict(np_weight="1", which="known"), "--mass, --docs and --np are for a list that goes through the gate"),
+                      (dict(mass=1.0, which="known"), "--mass, --docs, --np and --isdb are for a list that goes through the gate"),
+                      (dict(np_weight="1", which="known"), "--mass, --docs, --np and --isdb are for a list that goes through the gate"),
                       (dict(np_weight="X:1"), "--np names the sets K, P, D"),
                       (dict(docs=table_d, docs_weight="D:1"), "--docs-weight names the sets K, P")):
         with pytest.raises(ValueError, match=text):                         # said before anything is read or written
@@ -1113,3 +1113,60 @@ def test_the_public_libraries(kaggle):
     assert sub["molecule_id"].tolist() == kaggle["asked"]
     assert all(len(x.split(";")) <= 25 for x in sub["smiles"])
     assert any(x.startswith("ZINFER after libx") for x in infer.lines(lx))
+
+
+def test_isdb_lotus(kaggle):
+    """--isdb (casmi26.zero.isdb): a known candidate whose predicted spectrum looks like the query's climbs its list, inside
+    the set K only; the list without it is written next to the submission, and asked wrongly the run stops before a lane."""
+    from test_zero_isdb import _mgf
+
+    from casmi26.zero import isdb as zisdb
+
+    tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
+    how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
+    with pytest.raises(ValueError, match="--isdb-weight needs the bank"):
+        infer.run(test, pack, tmp / "i_bad" / "submission.csv", isdb_weight=2.0, errors="raise", **how)
+    with pytest.raises(ValueError, match="--mass, --docs, --np and --isdb are for a list"):
+        infer.run(test, pack, tmp / "i_bad" / "submission.csv", which="known", isdb=tmp / "nowhere", isdb_weight=2.0, errors="raise", **how)
+    with pytest.raises(FileNotFoundError, match="no isdb_meta.parquet there"):
+        infer.run(test, pack, tmp / "i_bad" / "submission.csv", isdb=tmp / "nowhere", isdb_weight=2.0, errors="raise", **how)
+    assert not (tmp / "i_bad").exists()
+    infer.run(test, pack, tmp / "i_plain" / "submission.csv", errors="raise", **how)
+    c0 = pd.read_parquet(tmp / "i_plain" / "zinfer_candidates.parquet")
+    store = infer.Store(test)
+    records, chosen = [], {}
+    for i, g in c0[c0["set"] == "K"].groupby("mol"):
+        if len(g) < 3 or g["key14"].iloc[-1] in chosen.values():
+            continue
+        r = store.query_rows(int(i), 8)
+        if not len(r):
+            continue
+        r = int(r[0])
+        mz = np.asarray(store.mz[store.off[r]:store.off[r + 1]], np.float64)
+        it = np.asarray(store.it[store.off[r]:store.off[r + 1]], np.float64)
+        if len(mz) < 4:
+            continue
+        p = 1 if store.row_pol[r] >= 0 else -1
+        key = g["key14"].iloc[-1]                                          # the list's last known candidate
+        records.append({"mode": "positive" if p > 0 else "negative", "charge": "1+" if p > 0 else "1-", "smiles": g["smiles"].iloc[-1],
+                        "key": key, "prec": float(store.row_prec[r]), "peaks": list(zip(mz, it * 100))})
+        chosen[int(i)] = key
+    assert len(chosen) >= 3
+    raw = tmp / "i_raw"
+    raw.mkdir()
+    _mgf(raw / zisdb.FILES[0], [x for x in records if x["mode"] == "positive"])
+    _mgf(raw / zisdb.FILES[1], [x for x in records if x["mode"] == "negative"])
+    zisdb.build(raw, tmp / "i_bank")
+    info = infer.run(test, pack, tmp / "i_isdb" / "submission.csv", isdb=tmp / "i_bank", isdb_weight=8.0, errors="raise", **how)
+    assert info["fallbacks"] == [] and info["failed"] == []
+    d = info["isdb"]
+    assert d["weight"] == 8.0 and d["in_lotus"] >= len(chosen) and d["with_a_spectrum"] >= len(chosen) and d["median"] > 0.9
+    assert d["firsts"]["other"] > 0
+    assert (tmp / "i_isdb" / infer.BEFORE).read_bytes() == (tmp / "i_plain" / "submission.csv").read_bytes()   # the list without it
+    c1 = pd.read_parquet(tmp / "i_isdb" / "zinfer_candidates.parquet")
+    up = 0
+    for i, key in chosen.items():
+        g = c1[(c1["mol"] == i) & (c1["set"] == "K")]
+        up += int(g.loc[g["prob"].idxmax(), "key14"] == key)
+    assert up >= len(chosen) // 2                                           # the matched candidate is the set's first now
+    assert any(x.startswith("ZINFER isdb: weight 8 inside K") for x in infer.lines(info))

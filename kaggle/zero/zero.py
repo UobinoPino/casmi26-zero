@@ -11,6 +11,8 @@ Attached through the kernel's metadata, which scripts/ship_zero.sh writes:
   casmi26-zero-extlib  the bank of cluster/zero_extlib.sh, only with EXT: public spectral libraries outside the
                     training file (casmi26.zero.extlib), whose structures join the known ones and whose spectra give the
                     library columns of the K candidates the training file never measured
+  casmi26-zero-isdb the bank of cluster/zero_isdb.sh (ZISDB_UPLOAD=1), only with ISDB: ISDB-LOTUS, spectra CFM-ID
+                    predicted for LOTUS's natural products (casmi26.zero.isdb)
 LIST says which list is written: main (the gate over the known structures and PubChem), known (the known structures
 alone, by their ranker), library (only the candidates with a reference spectrum, by its similarity) or derived (main
 with the derivatives of known structures, lane 4, as a third set of the gate); chain and chain4 are main and derived
@@ -33,6 +35,8 @@ K and P ("0.3", or "K:0.2,P:0.4"). The list compared with the cluster's is then 
 NP is evidence of the same kind (casmi26.zero.nplike): how much a candidate looks like a natural product by RDKit's
 NP-likeness, weighed inside the sets ("0.5": every set, or "P:1,K:0.5"). The scorer is tried at the kernel's first
 lines, in the fast commit too: a kernel whose RDKit has none stops there, where its log can be read.
+ISDB is the weight of ISDB-LOTUS inside the set K (casmi26.zero.isdb): a known candidate takes ISDB x its best
+similarity to its predicted spectrum, weighed in where NP is. The list compared with the cluster's is then the one without it.
 NET_W is the weight of the step net of AFTER (0: the module's own, casmi26.zero.after.NET_W).
 EXT reads the public libraries: the sets change, so the list is not compared with the cluster's (the cluster made its
 lists without them).
@@ -80,6 +84,7 @@ DOCS = ""                                                                   # th
 NP = ""                                                                     # the NP-likeness' weight inside the sets: "0.5", "P:1,K:0.5" ("": not read)
 NET_W = 0.0                                                                 # the weight of the step net of AFTER (0: casmi26.zero.after.NET_W)
 EXT = False                                                                 # the public libraries of casmi26-zero-extlib (False: not read)
+ISDB = 0.0                                                                  # the weight of ISDB-LOTUS inside K (casmi26-zero-isdb; 0: not read)
 HOLD = False                                                                # lane 5's beam held to the query's mass (casmi26.zero.massbeam)
 CONDS = 1                                                                   # conditions lane 5 writes a molecule from (1: the whole ensemble's bits alone)
 FAST = False                                                                # the fast commit: outside the scoring run, the cluster's rehearsed list
@@ -182,6 +187,14 @@ if EXT:
     em = json.loads((extlib / "ext_meta.json").read_text())
     print(f"ZINFER external library table: {em['spectra']:,} spectra of {em['molecules']:,} molecules ({', '.join(em['libs'])})", flush=True)
 
+isdb = None
+if ISDB:
+    found = sorted(p.parent for folder in under("casmi26-zero-isdb") for p in folder.rglob("isdb_meta.parquet"))
+    if not found:
+        raise RuntimeError("no isdb_meta.parquet under a dataset called casmi26-zero-isdb: attach the bank of cluster/zero_isdb.sh")
+    isdb = found[0]
+    print(f"ZINFER ISDB bank: {pq.ParquetFile(isdb / 'isdb_meta.parquet').metadata.num_rows:,} predicted spectra", flush=True)
+
 from casmi26.paths import data_dir  # noqa: E402
 from casmi26.zero import after as zafter  # noqa: E402
 from casmi26.zero import infer  # noqa: E402
@@ -213,7 +226,7 @@ def left() -> float:
 
 print(f"ZINFER list {LIST} | Kaggle's scoring run: {'yes' if RERUN else 'no'}" + (f" | mass {MASS:g}" if MASS else "")
       + (f" | docs {DOCS}" if DOCS else "") + (f" | np {NP}" if NP else "") + (f" | after the gate: {AFTER}" if AFTER else "")
-      + (f" | net weight {NET_W:g}" if NET_W else "") + (" | external library" if EXT else ""), flush=True)
+      + (f" | net weight {NET_W:g}" if NET_W else "") + (" | external library" if EXT else "") + (f" | isdb {ISDB:g}" if ISDB else ""), flush=True)
 info = None
 writings, broke5 = None, 0
 fast = False
@@ -251,12 +264,12 @@ if BASE is not None and not fast:
                      **({"writings": writings} if writings is not None else {}), **({"after": AFTER} if AFTER else {}),
                      **({"mass": MASS} if MASS else {}), **({"docs": docs, "docs_weight": DOCS} if DOCS else {}),
                      **({"np_weight": NP} if NP else {}), **({"net_w": NET_W} if NET_W else {}),
-                     **({"extlib": extlib} if EXT else {}))
+                     **({"extlib": extlib} if EXT else {}), **({"isdb": isdb, "isdb_weight": ISDB} if ISDB else {}))
 
     try:  # the submission is written: nothing below may stop a scoring run
         there = pack / f"rehearsal_{BASE}.csv"
         gate_s = OUT.with_name(infer.BEFORE)                   # with AFTER, MASS, DOCS or NP: the list without them is the one the cluster made
-        ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS or NP) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
+        ours = pd.read_csv(gate_s if (AFTER or MASS or DOCS or NP or ISDB) and gate_s.exists() else OUT).set_index("molecule_id")["smiles"]
         theirs = pd.read_csv(there).set_index("molecule_id")["smiles"] if there.exists() else None
         if EXT:
             if theirs is not None and len(ours) == len(theirs) and set(ours.index) == set(theirs.index):

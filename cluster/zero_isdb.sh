@@ -10,6 +10,8 @@
 #   ZENC_RUN=e6s35 bash cluster/zero_isdb.sh --submit [--after JOBID]
 # The job is queued on the node of the bench, where the environment is built and the library's cache of the training
 # spectra lives (zero_rank.sh; it is built again here if the node lost it).
+# ZISDB_UPLOAD=1: the bank alone, uploaded as the private Kaggle dataset casmi26-zero-isdb (what the kernels of
+#   scripts/ship_zero.sh --isdb W attach); no measurement then, and Phase 1 is not needed.
 # The lines to read: grep -hE "^ZISDB|FAILED" $(ls -t $CASMI_RESULTS/logs/zisdb.*.log | head -1)
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -23,7 +25,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the measurement is queued there"; }
-  for v in ZENC_RUN ZISDB_AGAIN ZEVID_DOCS ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZISDB_AGAIN ZISDB_UPLOAD ZEVID_DOCS ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zisdb --cpus 28 --mem 64 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_isdb.sh
 fi
@@ -45,10 +47,12 @@ fi
 echo "[$(date -Is)] zero_isdb on $(hostname): $P cores, Phase 1 in $R, bank $BANK, spectra $C, the documentation's table ${docs:-NOT FOUND (no docs)}, results $O"
 ls "$RAW"/isdb_lotus_*_energySum.mgf >/dev/null 2>&1 || [ -s "$BANK/isdb_meta.parquet" ] \
   || { echo "ZISDB FAILED: no isdb_lotus_*_energySum.mgf in $RAW (Zenodo record 14887271)"; exit 2; }
-[ -s "$F/molecules.parquet" ] || { echo "ZISDB FAILED: no split in $F"; exit 2; }
-[ -s "$R/table.parquet" ] && [ -s "$R/oof.parquet" ] && [ -s "$R/rank.json" ] \
-  || { echo "ZISDB FAILED: Phase 1 did not finish in $R (grep -h 'ZRANK' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
-[ -s "$B/reach.csv" ] || { echo "ZISDB FAILED: no bench in $B"; exit 2; }
+if [ "${ZISDB_UPLOAD:-0}" != 1 ]; then
+  [ -s "$F/molecules.parquet" ] || { echo "ZISDB FAILED: no split in $F"; exit 2; }
+  [ -s "$R/table.parquet" ] && [ -s "$R/oof.parquet" ] && [ -s "$R/rank.json" ] \
+    || { echo "ZISDB FAILED: Phase 1 did not finish in $R (grep -h 'ZRANK' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
+  [ -s "$B/reach.csv" ] || { echo "ZISDB FAILED: no bench in $B"; exit 2; }
+fi
 zero_env || { echo "ZISDB FAILED: the environment could not be built on $(hostname)"; exit 1; }
 
 echo "== 1 the bank"
@@ -58,6 +62,24 @@ else
   rm -rf "$BANK.tmp"
   "$ZPY" -m casmi26.zero.isdb build --raw "$RAW" --out "$BANK.tmp" || { echo "ZISDB FAILED: the bank"; exit 1; }
   rm -rf "$BANK" && mv "$BANK.tmp" "$BANK"
+fi
+if [ "${ZISDB_UPLOAD:-0}" = 1 ]; then
+  slug=casmi26-zero-isdb
+  ls -lh "$BANK"; du -sh "$BANK"
+  # the account: the one the wheel's dataset names (the laptop's scripts/ship_zero.sh reads the same file), else this node's own
+  owner="${KAGGLE_USERNAME:-$("${ZPY:-python3}" -c "
+import json, os
+try:
+    print(json.load(open('kaggle/code-dataset/dataset-metadata.json'))['id'].split('/')[0])
+except Exception:
+    print(json.load(open(os.path.expanduser('~/.kaggle/kaggle.json')))['username'])" 2>/dev/null)}"
+  [ -n "$owner" ] || { echo "ZISDB FAILED: no Kaggle account found: the bank waits in $BANK"; exit 1; }
+  bash "$here/upload_models.sh" "$owner/$slug" "$slug" "$BANK" > "$X/upload.log" 2>&1
+  rc=$?; tail -3 "$X/upload.log" | grep -o "status: .*" | tail -1
+  [ "$rc" = 0 ] && grep -q "ready" "$X/upload.log" || { tail -15 "$X/upload.log"; echo "ZISDB FAILED: the upload of $slug (whole output in $X/upload.log); the bank waits in $BANK: launch again, it is not built twice"; exit 1; }
+  echo "ZISDB uploaded: $slug (ready)"
+  echo "ZISDB done: on the laptop, bash scripts/ship_zero.sh ... --isdb 2 ... \"MESSAGE\""
+  echo "[$(date -Is)] zero_isdb done"; exit 0
 fi
 echo "== 2 the training spectra (the cache of zero_rank.sh)"
 mkdir -p "$C" "$O"

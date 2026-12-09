@@ -67,6 +67,10 @@
 #               casmi26-zero-extlib, which cluster/zero_extlib.sh uploads; its name takes x among the letters of --mass,
 #               --docs and --np (-x, -mdx), its output a folder of its own (kout-...-eX...). The sets change, so the list
 #               is not held to the cluster's. Not with gen or chain4g. Nothing of the bench or of Phase 1 reads them.
+#   --isdb W    the weight of ISDB-LOTUS inside the set K (casmi26.zero.isdb: a known candidate takes W x its best
+#               similarity to the spectrum CFM-ID predicted for it, 0 when LOTUS does not hold it), like --isdb 2 (the
+#               bench's best, cluster/zero_isdb.sh). The kernel attaches casmi26-zero-isdb, which
+#               ZISDB_UPLOAD=1 bash cluster/zero_isdb.sh --submit uploads; its name takes i and the weight (-mdp1xi2).
 #   --net-w W   the weight of the step net of --after (casmi26.zero.after.NET_W, 0.3, when left out), like --net-w 0.6;
 #               the kernel's name takes w and the weight after the steps' letters (-nw06)
 #   --submit    submit the kernel when its log passes every check; without it the command that submits is printed
@@ -95,7 +99,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 FAST=0 GENH=1.5 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 GENH=1.5 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1 ISDB=""
 usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--gen-hours H] [--after STEPS] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
@@ -119,6 +123,7 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --np) NP="${2:-}"; shift 2 ;;
     --net-w) NETW="${2:-}"; shift 2 ;;
     --ext) EXT=1; shift ;;
+    --isdb) ISDB="${2:-}"; shift 2 ;;
     --hold) HOLD=1; shift ;;
     --conds) CONDS="${2:-}"; shift 2 ;;
     *) echo "unknown option $1"; echo "$usage"; exit 2 ;;
@@ -190,6 +195,13 @@ if [[ -n "$NP" ]]; then
 fi
 EXT_PY=False
 if (( EXT )); then ETAG="${ETAG}x"; EXT_PY=True; fi
+ISDB_PY=0.0
+if [[ -n "$ISDB" ]]; then
+  [[ "$ISDB" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] && awk -v x="$ISDB" 'BEGIN { exit !(x + 0 > 0) }' || { echo "--isdb is the weight of ISDB-LOTUS inside the set K, above 0, like 2"; exit 2; }
+  ISDB=$(awk -v x="$ISDB" 'BEGIN { printf "%g", x }')        # as the kernel's log writes it
+  ISDB_PY=$(awk -v x="$ISDB" 'BEGIN { printf "%.6f", x }')
+  ETAG="${ETAG}i$(tr -cd '0-9' <<<"$ISDB")"
+fi
 HOLD_PY=False HTAG=""
 if (( HOLD )); then
   (( G5 )) || { echo "--hold is for the beam of lane 5: gen, chain4g, chain5"; exit 2; }
@@ -201,7 +213,7 @@ if [[ "$CONDS" != 1 ]]; then
   HTAG="${HTAG}c$CONDS"
 fi
 if [[ -n "$ETAG" ]]; then
-  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass, --docs and --np are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
+  [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--mass, --docs, --np and --isdb are for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   case "$BASE" in main|derived|chain|chain4|pub|chainpub|chain4pub) ;; *) echo "--mass, --docs and --np weigh the gate's chances: not for the list $LIST"; exit 2 ;; esac
 fi
 
@@ -278,6 +290,7 @@ if [[ -z "$RESUME" ]]; then
   if (( G5 )); then need+=(casmi26-zero-gen); fi
   if [[ -n "$DOCS" ]]; then need+=(casmi26-zero-docs); fi
   if (( EXT )); then need+=(casmi26-zero-extlib); fi
+  if [[ -n "$ISDB" ]]; then need+=(casmi26-zero-isdb); fi
   for d in "${need[@]}"; do
     status=$(uv run kaggle datasets status "$OWNER/$d" 2>&1 || true)
     if [[ "$status" != *ready* ]]; then
@@ -286,6 +299,7 @@ if [[ -z "$RESUME" ]]; then
       echo "  the generator's weights (casmi26-zero-gen) too: bash cluster/zero_gen_pack.sh, as a job"
       echo "  the documentation's table (casmi26-zero-docs): bash cluster/zero_docs.sh --submit"
       echo "  the public libraries (casmi26-zero-extlib): bash cluster/zero_extlib.sh --submit"
+      echo "  ISDB-LOTUS (casmi26-zero-isdb): ZISDB_UPLOAD=1 bash cluster/zero_isdb.sh --submit"
       exit 1
     fi
     echo "  $d: ready"
@@ -297,20 +311,20 @@ if [[ -z "$RESUME" ]]; then
     -e "s/^SURE = [0-9.]*/SURE = $SURE_PY/" -e "s/^SURE_AT = [0-9]*/SURE_AT = $SURE_AT/" -e "s/^SURE_TAKE = [0-9]*/SURE_TAKE = $SURE_TAKE/" \
     -e "s/^WIDTH = [0-9]*/WIDTH = $WIDTH/" -e "s/^RERANK = [-0-9.]*/RERANK = $RERANK_PY/" -e "s/^AFTER = \"[a-z0-9,]*\"/AFTER = \"$AFTER\"/" \
     -e "s/^MASS = [0-9.]*/MASS = $MASS_PY/" -e "s/^DOCS = \"[A-Z0-9:.,]*\"/DOCS = \"$DOCS\"/" -e "s/^FAST = [A-Za-z]*/FAST = $FAST_PY/" \
-    -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" -e "s/^EXT = [A-Za-z]*/EXT = $EXT_PY/" \
+    -e "s/^NP = \"[A-Z0-9:.,]*\"/NP = \"$NP\"/" -e "s/^NET_W = [0-9.]*/NET_W = $NETW_PY/" -e "s/^EXT = [A-Za-z]*/EXT = $EXT_PY/" -e "s/^ISDB = [0-9.]*/ISDB = $ISDB_PY/" \
     -e "s/^HOLD = [A-Za-z]*/HOLD = $HOLD_PY/" -e "s/^CONDS = [0-9]*/CONDS = $CONDS/" \
     -e "s/^GEN_HOURS = [0-9.]*/GEN_HOURS = $GENH_PY/" kaggle/zero/zero.py > "$K/zero.py"
-  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?|HOLD = $HOLD_PY( .*)?|CONDS = $CONDS( .*)?|GEN_HOURS = $GENH_PY( .*)?)$" "$K/zero.py") != 19 ]]; then
-    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W, EXT, HOLD, CONDS and GEN_HOURS lines to set"; exit 1
+  if [[ $(grep -cE "^(LIST = \"$LIST\"|PACK = \"$PACK\"|AT = $AT( .*)?|TAKE = $TAKE( .*)?|SURE = $SURE_PY( .*)?|SURE_AT = $SURE_AT( .*)?|SURE_TAKE = $SURE_TAKE( .*)?|WIDTH = $WIDTH( .*)?|RERANK = $RERANK_PY( .*)?|AFTER = \"$AFTER\"( .*)?|MASS = $MASS_PY( .*)?|DOCS = \"$DOCS\"( .*)?|FAST = $FAST_PY( .*)?|NP = \"$NP\"( .*)?|NET_W = $NETW_PY( .*)?|EXT = $EXT_PY( .*)?|ISDB = $ISDB_PY( .*)?|HOLD = $HOLD_PY( .*)?|CONDS = $CONDS( .*)?|GEN_HOURS = $GENH_PY( .*)?)$" "$K/zero.py") != 20 ]]; then
+    echo "kaggle/zero/zero.py has no LIST, PACK, AT, TAKE, SURE, SURE_AT, SURE_TAKE, WIDTH, RERANK, AFTER, MASS, DOCS, FAST, NP, NET_W, EXT, ISDB, HOLD, CONDS and GEN_HOURS lines to set"; exit 1
   fi
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
   # a list with lane 5 runs with a GPU: Kaggle's T4s (ZERO_GPU names another machine; empty leaves the choice to Kaggle)
-  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$EXT" <<'EOF'
+  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$EXT" "${ISDB:+1}" <<'EOF'
 import json
 import sys
 
-folder, owner, kernel, pack, which, comp, image, lane5, machine, docs, ext = sys.argv[1:12]
+folder, owner, kernel, pack, which, comp, image, lane5, machine, docs, ext, isdb = sys.argv[1:13]
 compile(open(folder + "/zero.py").read(), "zero.py", "exec")
 data = [f"{owner}/casmi26-code", f"{owner}/casmi26-wheels", f"{owner}/{pack}"] + ([f"{owner}/casmi26-zero-db"] if which in ("main", "derived", "chain", "chain4", "pub", "chainpub", "chain4pub") else [])
 if lane5 == "1":
@@ -319,6 +333,8 @@ if docs == "1":
     data.append(f"{owner}/casmi26-zero-docs")
 if ext == "1":
     data.append(f"{owner}/casmi26-zero-extlib")
+if isdb == "1":
+    data.append(f"{owner}/casmi26-zero-isdb")
 meta = {"id": f"{owner}/{kernel}", "title": kernel, "code_file": "zero.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": lane5 == "1", "enable_tpu": False, "enable_internet": False, "dataset_sources": data,
         "competition_sources": [comp], "kernel_sources": [], "model_sources": []}
@@ -345,7 +361,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$GENH" != 1.5 ]] && echo " --gen-hours $GENH" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$ISDB" ]] && echo " --isdb $ISDB" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$GENH" != 1.5 ]] && echo " --gen-hours $GENH" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"
@@ -424,6 +440,10 @@ if (( FAST )); then   # the fast commit: what the kernel attaches, and the clust
     expect "the public libraries were asked" " | external library"
     expect "the public libraries' table is attached" "ZINFER external library table: "
   fi
+  if [[ -n "$ISDB" ]]; then
+    expect "ISDB-LOTUS was asked" "| isdb $ISDB"
+    expect "the bank of ISDB-LOTUS is attached" "ZINFER ISDB bank: "
+  fi
   if (( G5 )); then
     expect "the generator as the cluster wrote it" "gen.pt of the size the cluster wrote"
     refuse "the kernel had a GPU" "GPU: NONE"
@@ -474,6 +494,11 @@ if (( EXT )); then
   expect "the public libraries were asked" "| external library"
   expect "the public libraries are attached" "ZINFER external library table: "
   expect "the public libraries gave the K candidates their spectra" "ZINFER external library: "
+fi
+if [[ -n "$ISDB" ]]; then
+  expect "ISDB-LOTUS was asked" "| isdb $ISDB"
+  expect "the bank of ISDB-LOTUS is attached" "ZINFER ISDB bank: "
+  expect "ISDB-LOTUS was weighed in" "ZINFER isdb: weight $ISDB inside K"
 fi
 if [[ -n "$AFTER" ]]; then
   expect "the steps after the gate were asked" "| after the gate: $AFTER"

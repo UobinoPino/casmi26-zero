@@ -89,6 +89,7 @@ from casmi26.spectra import Spectra, _offsets, _ranges
 from casmi26.zero import after as zafter
 from casmi26.zero import docs as zdocs
 from casmi26.zero import evid as zevid
+from casmi26.zero import isdb as zisdb
 from casmi26.zero import nplike as znp
 from casmi26.zero import bench, lanes, libev, table
 from casmi26.zero import extlib as zext
@@ -838,7 +839,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 # ---- the whole thing --------------------------------------------------------------------------------
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
-        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None) -> dict:
+        docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -851,6 +852,9 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     chances as they were and says so (FALLBACK), as a step after the gate does.
     np_weight: how much a candidate looks like a natural product (casmi26.zero.nplike), weighed in the same way and at the
     same place: '0.5' inside every set, or 'P:1,K:0.5'; inside a set it adds to the documentation.
+    isdb + isdb_weight: the bank of casmi26.zero.isdb (ISDB-LOTUS, spectra CFM-ID predicted for LOTUS's natural products)
+    and its weight inside the set K: a known candidate takes weight x its best similarity to its predicted spectrum (0
+    when LOTUS does not hold it), weighed in where the NP-likeness is.
     net_w: the weight of the step net after the gate (0: the module's own, casmi26.zero.after.NET_W).
     extlib: the folder of casmi26.zero.extlib (public libraries outside the training file): their structures join the
     known ones, and a K candidate the training file never measured takes its library columns from their spectra.
@@ -868,15 +872,22 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     mass = float(mass or 0.0)
     docs_w = zevid.parse_docs(docs_weight)
     np_w = znp.parse(np_weight)
+    isdb_w = float(isdb_weight or 0.0)
+    if isdb_w < 0 or not np.isfinite(isdb_w):
+        raise ValueError(f"--isdb-weight is the weight of ISDB-LOTUS inside the set K, 0 or more, not {isdb_w}")
+    if isdb_w and isdb is None:
+        raise ValueError("--isdb-weight needs the bank of ISDB-LOTUS (--isdb BANK, cluster/zero_isdb.sh)")
     if mass < 0 or not np.isfinite(mass):
         raise ValueError(f"--mass is the weight of the mass evidence, 0 or more, not {mass}")
     if docs_w and docs is None:
         raise ValueError("--docs-weight needs the table of the documentation (--docs docs.parquet, cluster/zero_docs.sh)")
-    if (mass or docs_w or np_w) and which not in GATED:
-        raise ValueError(f"--mass, --docs and --np are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
+    if (mass or docs_w or np_w or isdb_w) and which not in GATED:
+        raise ValueError(f"--mass, --docs, --np and --isdb are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
                          "the gate's chances")
     if extlib is not None and not zext.found(extlib):          # said before any lane runs, as the documentation is
         raise FileNotFoundError(f"{extlib}: no ext_meta.json there (the dataset casmi26-zero-extlib of cluster/zero_extlib.sh)")
+    if isdb_w and not (Path(isdb) / "isdb_meta.parquet").is_file():   # said before any lane runs, as the documentation is
+        raise FileNotFoundError(f"{isdb}: no isdb_meta.parquet there (the dataset casmi26-zero-isdb of cluster/zero_isdb.sh)")
     extra = Path(extlib) / "ext_known.parquet" if extlib is not None else None
     if docs_w and not Path(docs).is_file():                    # said before any lane runs: on Kaggle that is hours
         raise FileNotFoundError(f"{docs}: no table of the documentation there (the dataset casmi26-zero-docs of cluster/zero_docs.sh)")
@@ -1432,7 +1443,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
     # against the query's. The list without them is made first: it is the one the cluster rehearsed, and it is written
     # next to the submission
     bare = None
-    if which in GATED and (mass or docs_w or np_w):
+    if which in GATED and (mass or docs_w or np_w or isdb_w):
         _, bare = cut()
         mol = t["mol"].to_numpy()
         added: dict = {}                                      # what the evidence adds inside a set, before its softmax
@@ -1527,6 +1538,34 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             except Exception as err:  # noqa: BLE001
                 back(kept)
                 info["np"] = lost("the NP-likeness", err)
+        if isdb_w:
+            kept = keep()
+            try:
+                began = time.time()
+                if "K" not in within:
+                    raise ValueError(f"the list {which} has no set K: --isdb weighs the known structures")
+                bank = zisdb.Bank(isdb)
+                sel = within["K"][0]
+                idx = np.flatnonzero(sel)
+                keys = t["key14"].to_numpy(dtype=object)[idx]
+                val = np.full(len(idx), np.nan)
+                for m, j in pd.Series(np.arange(len(idx))).groupby(t["mol"].to_numpy()[idx]).indices.items():
+                    q_rows = store.query_rows(int(m), zisdb.MAX_SPEC)
+                    if not len(q_rows):
+                        continue
+                    lens = store.off[q_rows + 1] - store.off[q_rows]
+                    g = _ranges(store.off[q_rows], lens)
+                    q = zisdb.ready(Spectra(_offsets(lens), np.asarray(store.mz[g], np.float32), np.asarray(store.it[g], np.float32)))
+                    val[j] = bank.best(q, store.row_pol[q_rows], keys[j])
+                into_sets({"K": isdb_w * np.nan_to_num(val, nan=0.0)})
+                info["isdb"] = {"weight": isdb_w, "candidates": int(len(idx)), "in_lotus": int(sum(k in bank.keys for k in keys)),
+                                "with_a_spectrum": int(np.isfinite(val).sum()),
+                                "median": round(float(np.nanmedian(val)), 4) if np.isfinite(val).any() else None,
+                                "bank": int(len(bank.meta)), "seconds": round(time.time() - began, 1),
+                                "firsts": firsts(kept[2], t["prob"].to_numpy(np.float64))}
+            except Exception as err:  # noqa: BLE001
+                back(kept)
+                info["isdb"] = lost("ISDB-LOTUS", err)
         if mass:
             try:
                 m = zevid.fit(t)
@@ -1823,6 +1862,7 @@ def lines(info: dict) -> list[str]:
            *([expects_line(info["expects"], info["list"])] if info.get("expects") else []),
            *([zevid.docs_line(info["docs"])] if info.get("docs") else []),
            *([znp.line(info["np"])] if info.get("np") else []),
+           *([zisdb.line(info["isdb"])] if info.get("isdb") else []),
            *([zevid.mass_line(info["mass"])] if info.get("mass") else []),
            *(zafter.lines(info["after"]) if info.get("after") else []),
            f"ZINFER lists: {ln['full']:,} with {GUESSES} structures, {ln['empty']:,} empty (a molecule without a list gets one carbon atom), "
@@ -1846,9 +1886,11 @@ def cli(argv=None) -> None:
     ap.add_argument("--np", dest="np_weight", default="", help="the weight of the NP-likeness inside the sets (casmi26.zero.nplike): 0.5, or P:1,K:0.5")
     ap.add_argument("--net-w", type=float, default=0.0, help="the weight of the step net of --after (0: casmi26.zero.after.NET_W)")
     ap.add_argument("--extlib", default=None, help="the folder of casmi26.zero.extlib: public libraries outside the training file")
+    ap.add_argument("--isdb", default=None, help="the bank of casmi26.zero.isdb (ISDB-LOTUS, cluster/zero_isdb.sh)")
+    ap.add_argument("--isdb-weight", type=float, default=0.0, help="the weight of ISDB-LOTUS inside the set K (0: not read)")
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
-        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib)
+        docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight)
 
 
 if __name__ == "__main__":

@@ -29,9 +29,12 @@ lab    what it is worth on the bench, on the files of Phase 1 (out of fold), on 
        reads its world-C gain from the bench itself: the lines to read are those on the set K alone ("K only"), whose
        cost in world C (other known structures of LOTUS pushed above a PubChem answer) is real.
 
+A list for Kaggle takes it with --isdb W (casmi26.zero.infer --isdb BANK --isdb-weight W; scripts/ship_zero.sh --isdb W,
+the dataset casmi26-zero-isdb that ZISDB_UPLOAD=1 bash cluster/zero_isdb.sh uploads): inside the set K, W x isdb_best.
+
   python -m casmi26.zero.isdb build --raw RAW --out BANK
   python -m casmi26.zero.isdb score --bank BANK --cache CACHE --rank RANK --out OUT [--procs N]
-  python -m casmi26.zero.isdb lab --bank BANK --rows OUT/isdb_rows.parquet --rank RANK --folds FOLDS --lanes BENCH --out OUT
+  python -m casmi26.zero.isdb lab --rows OUT/isdb_rows.parquet --rank RANK --folds FOLDS --lanes BENCH --out OUT
                                   [--docs docs.parquet] [--procs N]
 """
 from __future__ import annotations
@@ -200,6 +203,17 @@ class Bank:
             sim = entropy_similarity(mz, it, refs, TOL)
             np.fmax.at(out, who[ok], sim[ok])
         return out
+
+
+def line(d: dict) -> str:
+    """What the evidence did to a file's lists, for the log (casmi26.zero.infer)."""
+    if d.get("error"):
+        return f"ZINFER isdb: FAILED ({d['error'][:200]}): the lists are without it"
+    f = d["firsts"]
+    return (f"ZINFER isdb: weight {d['weight']:g} inside K, a bank of {d['bank']:,} predicted spectra: of {d['candidates']:,} known candidates "
+            f"{d['in_lotus']:,} are in LOTUS, {d['with_a_spectrum']:,} with a spectrum of their query's polarity (median similarity "
+            + (f"{d['median']:.3f}" if d.get("median") is not None else "-") + f"), in {d['seconds']:.0f} s | another first structure for "
+            f"{f['other']:,} of {f['of']:,} molecules")
 
 
 # ---- the panel -------------------------------------------------------------------------------------------------------
