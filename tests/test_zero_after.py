@@ -651,18 +651,83 @@ def test_libx_runs_last_through_apply(tmp_path):
 
 
 def test_xdocs_puts_a_far_more_documented_candidate_of_p_over_a_first_of_k(tmp_path):
-    lists = {0: a_list([("k1", 0.5, "K"), ("k2", 0.2, "K"), ("p1", 0.1, "P"), ("p2", 0.05, "P")]),       # P leads by 4: moved
-             1: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")]),                                           # P leads by 2: stays
+    assert (after.XDOCS_T, after.XDOCS_POP, after.XDOCS_Z, after.XDOCS_P, after.XDOCS_LIB, after.XDOCS_OVER) == (0.0, 8.0, None, None, None, ("K",))
+    lists = {0: a_list([("k1", 0.5, "K"), ("k2", 0.2, "K"), ("p1", 0.1, "P"), ("p2", 0.05, "P")]),       # P leads by 7, 8 of its own: moved
+             1: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")]),                                           # P leads by 2, 3 of its own: stays
              2: a_list([("p1", 0.5, "P"), ("k1", 0.1, "K")]),                                           # the first is of P: stays
-             3: a_list([("k1", 0.5, "K"), ("k2", 0.1, "K")])}                                           # no candidate of P
-    for g, docs in zip(lists.values(), ([1.0, 9.0, 5.0, 9.0], [1.0, 3.0], [0.0, 9.0], [0.0, 9.0])):
+             3: a_list([("k1", 0.5, "K"), ("k2", 0.1, "K")]),                                           # no candidate of P
+             4: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")]),                                           # P leads by 2, 9 of its own: moved
+             5: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")])}                                           # as documented as the first: stays
+    for g, docs in zip(lists.values(), ([1.0, 9.0, 8.0, 9.0], [1.0, 3.0], [0.0, 9.0], [0.0, 9.0], [7.0, 9.0], [9.0, 9.0])):
         g["docs"] = docs
     out, info = after.apply("xdocs", lists, None, tmp_path, ADDUCTS, N_TEST)
-    assert order(out) == {0: ["p1", "k1", "k2", "p2"], 1: ["k1", "p1"], 2: ["p1", "k1"], 3: ["k1", "k2"]}
+    assert order(out) == {0: ["p1", "k1", "k2", "p2"], 1: ["k1", "p1"], 2: ["p1", "k1"], 3: ["k1", "k2"], 4: ["p1", "k1"], 5: ["k1", "p1"]}
     d = info["xdocs"]
-    assert (d["first_of_k"], d["with_p"], d["moved"], d["lead_median"]) == (3, 2, 1, 4.0) and info["firsts_changed"] == 1
-    assert any(x.startswith("ZINFER after xdocs: 3 of 4 lists have a first of K, 2 of them a candidate of P") for x in after.lines(info))
+    assert (d["first_of_k"], d["with_p"], d["moved"], d["lead_median"]) == (5, 4, 2, 4.5) and info["firsts_changed"] == 2
+    assert d["short"] == {"lead": 1, "pop": 1, "spectrum": 0, "library": 0}
+    assert any(x.startswith("ZINFER after xdocs: 5 of 6 lists have a first of K, 4 of them a candidate of P") for x in after.lines(info))
     for g in lists.values():
         del g["docs"]
     with pytest.raises(ValueError, match="xdocs needs --docs"):
         after.apply("xdocs", lists, None, tmp_path, ADDUCTS, N_TEST)
+
+
+def test_xdocs_asks_what_the_public_promotion_asks_when_told(tmp_path, monkeypatch):
+    def made():
+        lists = {0: a_list([("k1", 0.5, "K", 0.1), ("p1", 0.1, "P"), ("p2", 0.05, "P")]),      # documented, ahead in its set, unknown to the library
+                 1: a_list([("k1", 0.5, "K", 0.1), ("p1", 0.1, "P")]),                         # documented, not ahead in its set
+                 2: a_list([("k1", 0.5, "K", 0.95), ("p1", 0.1, "P")]),                        # the library recognises the first
+                 3: a_list([("d1", 0.5, "D"), ("p1", 0.1, "P")]),                              # a first of D (no documentation of its own)
+                 4: a_list([("k1", 0.5, "K", 0.2), ("k2", 0.3, "K", 0.92), ("p1", 0.1, "P")])}  # the library recognises the second
+        docs = ([1.0, 9.0, 0.0], [1.0, 9.0], [1.0, 9.0], [np.nan, 9.0], [1.0, 0.0, 4.5])
+        set_z = ([0.0, 3.0, -1.0], [0.0, 0.5], [0.0, 3.0], [0.0, 3.0], [0.0, 0.0, 3.0])
+        set_p = ([0.5, 0.9, 0.1], [0.5, 0.3], [0.5, 0.9], [1.0, 0.9], [0.5, 0.5, 0.9])
+        for g, d, z, q in zip(lists.values(), docs, set_z, set_p):
+            g["docs"], g["set_z"], g["set_p"] = d, z, q
+        return lists
+
+    def moved(**kw):
+        out, d = after.xdocs(made(), **{"t": 3.0, **kw})
+        return sorted(i for i, g in out.items() if g["set"].iloc[0] == "P"), d
+
+    assert moved()[0] == [0, 1, 2, 4]                                        # the step as it began: the lead alone (3)
+    got, d = moved(z=2.0)
+    assert got == [0, 2, 4] and d["short"] == {"lead": 0, "pop": 0, "spectrum": 1, "library": 0}
+    assert moved(p=0.8)[0] == [0, 2, 4] and moved(z=2.0, p=0.95)[0] == []
+    got, d = moved(pop=5.0)
+    assert got == [0, 1, 2] and d["short"]["pop"] == 1
+    got, d = moved(lib=0.9)                                                  # the strongest match of the list
+    assert got == [0, 1] and d["short"]["library"] == 2
+    assert moved(lib=0.9, lib_by="first")[0] == [0, 1, 4] and moved(lib=0.05)[0] == []
+    assert moved(over=("K", "D"))[0] == [0, 1, 2, 4]                         # a first of D has no documentation: no lead to speak of
+    got, d = moved(t=None, pop=5.0, z=2.0, lib=0.9, over=("K", "D"))         # the public rule's shape
+    assert got == [0, 3] and d["first_of_k"] == 5 and d["with_p"] == 5 and d["lead_median"] == 8.0
+    assert after.xdocs(made(), t=3.0, z=2.0)[0][0]["smiles"].tolist() == ["p1", "k1", "p2"]
+    with pytest.raises(ValueError, match="asks nothing of PubChem's candidate"):
+        after.xdocs(made(), t=None)
+    with pytest.raises(ValueError, match="XDOCS_LIB_BY"):
+        after.xdocs(made(), lib=0.9, lib_by="best")
+    bare = made()
+    for g in bare.values():
+        del g["set_z"]
+    with pytest.raises(ValueError, match="the lists carry no set_z"):
+        after.xdocs(bare, t=3.0, z=2.0)
+    assert sorted(i for i, g in after.xdocs(bare, t=3.0)[0].items() if g["set"].iloc[0] == "P") == [0, 1, 2, 4]   # not asked: not needed
+    # the kernel reads the constants when the step runs, and the log says what was asked and what stopped a list
+    for name, v in (("XDOCS_T", None), ("XDOCS_POP", 5.0), ("XDOCS_Z", 2.0), ("XDOCS_LIB", 0.9), ("XDOCS_OVER", ("K", "D"))):
+        monkeypatch.setattr(after, name, v)
+    out, info = after.apply("xdocs", made(), None, tmp_path, ADDUCTS, N_TEST)
+    assert sorted(i for i, g in out.items() if g["set"].iloc[0] == "P") == [0, 3] and info["xdocs"]["moved"] == 2
+    said = [x for x in after.lines(info) if x.startswith("ZINFER after xdocs:")]
+    assert said == [("ZINFER after xdocs: 5 of 5 lists have a first of K or D, 5 of them a candidate of P; P's first its own documentation 5 or more, "
+                     "its z-score in its set 2 or more, no library match of 0.9 or more (top) went first in 2 (its lead, median 8.0); "
+                     "stopped by the pop 1, the spectrum 1, the library 1")]
+    # the marks of a whole set, as casmi26.zero.infer writes them and casmi26.zero.xdlab measures them
+    z, q = after.inside_marks(np.array([7, 7, 7, 7, 7, 3, 3, 9, 3]), np.array([4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, np.nan]))
+    assert z[:5].tolist() == pytest.approx([2.0, -0.5, -0.5, -0.5, -0.5]) and z[5:8].tolist() == [0.0, 0.0, 0.0] and np.isnan(z[8])
+    assert q[0] == pytest.approx(np.exp(4) / (np.exp(4) + 4)) and q[5:8].tolist() == pytest.approx([0.5, 0.5, 1.0]) and np.isnan(q[8])
+    from casmi26.zero import xdlab
+
+    a = xdlab.marks(pd.DataFrame({"sid": [0, 0, 0, 1, 1, 2], "sc": [1.5, -0.2, 0.3, 2.0, 2.0, np.nan]}))
+    z2, q2 = after.inside_marks(a["sid"].to_numpy(), a["sc"].to_numpy())
+    assert np.allclose(a["sc_z"], z2, equal_nan=True) and np.allclose(a["sc_p"], q2, equal_nan=True)

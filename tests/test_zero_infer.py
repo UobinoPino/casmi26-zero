@@ -951,12 +951,14 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
         g = g.sort_values("pop")
         assert g["gain"].iloc[-1] - g["gain"].iloc[0] == pytest.approx(2.0 * (g["pop"].iloc[-1] - g["pop"].iloc[0]), abs=1e-6)
 
-    # xdocs: P's first over a first of K, across the sets, when more documented by more than XDOCS_T (0 here)
+    # xdocs: P's first over a first of K, across the sets, when more documented by more than XDOCS_T (0, and here
+    # nothing asked of its own documentation: the fixture's candidates have little)
     from casmi26.zero import after as zafter
 
     with pytest.raises(ValueError, match="the step xdocs of --after compares the documentation across the sets"):
         infer.run(test, pack, tmp / "e_bad" / "submission.csv", after="xdocs", errors="raise", **how)
     monkeypatch.setattr(zafter, "XDOCS_T", 0.0)
+    monkeypatch.setattr(zafter, "XDOCS_POP", None)
     xd = infer.run(test, pack, tmp / "e_xdocs" / "submission.csv", docs=table_d, docs_weight="2", after="xdocs", errors="raise", **how)
     d = xd["after"]["xdocs"]
     assert xd["fallbacks"] == [] and d["moved"] > 0 and d["with_p"] >= d["moved"] and d["first_of_k"] >= d["with_p"]
@@ -967,6 +969,19 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     p_smiles = set(c2.loc[c2["set"] == "P", "smiles"])
     assert all(y.split(";")[0] in p_smiles for _, y in moved)
     assert any(x.startswith("ZINFER after xdocs:") for x in infer.lines(xd))
+    # the step's condition on the ranker's own word inside the set P (the lists carry set_z and set_p): out of reach
+    # nothing moves and the log says what stopped the lists; within everyone's reach the lists are the lead's own
+    monkeypatch.setattr(zafter, "XDOCS_Z", 1e9)
+    xz = infer.run(test, pack, tmp / "e_xdz" / "submission.csv", docs=table_d, docs_weight="2", after="xdocs", errors="raise", **how)
+    assert xz["fallbacks"] == [] and xz["after"]["xdocs"]["moved"] == 0 and xz["after"]["xdocs"]["short"]["spectrum"] == d["moved"]
+    assert pd.read_csv(tmp / "e_xdz" / "submission.csv")["smiles"].tolist() == c["smiles"].tolist()
+    monkeypatch.setattr(zafter, "XDOCS_Z", -1e9)
+    monkeypatch.setattr(zafter, "XDOCS_P", 0.0)
+    xa = infer.run(test, pack, tmp / "e_xda" / "submission.csv", docs=table_d, docs_weight="2", after="xdocs", errors="raise", **how)
+    assert xa["fallbacks"] == [] and xa["after"]["xdocs"]["moved"] == d["moved"]
+    assert pd.read_csv(tmp / "e_xda" / "submission.csv")["smiles"].tolist() == cx["smiles"].tolist()
+    monkeypatch.setattr(zafter, "XDOCS_Z", None)
+    monkeypatch.setattr(zafter, "XDOCS_P", None)
 
     # how much a candidate looks like a natural product, inside the sets: every set keeps its own chance, and a candidate
     # gains on another of its set by the weight times the difference of their NP-likeness (cut at the ends)

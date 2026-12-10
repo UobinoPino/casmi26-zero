@@ -1478,6 +1478,12 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 t.loc[(t["set"] == kind).to_numpy(), "sc"] = v
             t["set_place"] = t.groupby("gid", sort=False)["sc"].rank(method="first", ascending=False)
             t["f_ranker"] = t["final"].to_numpy(np.float64)
+        if "xdocs" in after:                                  # the ranker's word inside every whole set, two ways: the step's conditions
+            t["set_z"], t["set_p"] = np.nan, np.nan           # (casmi26.zero.after.XDOCS_Z, XDOCS_P) read them of P's first candidate
+            for kind, v in inside.items():
+                sel = (t["set"] == kind).to_numpy()
+                zz, pp = zafter.inside_marks(t.loc[sel, "gid"].to_numpy(), v)
+                t.loc[sel, "set_z"], t.loc[sel, "set_p"] = zz, pp
     elif which == "known":
         t["final"] = np.where(t["set"] == "K", t["score"], np.nan)
     else:

@@ -58,11 +58,18 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            of another Phase 1 is refused. It runs before libx.
   xdocs    the documentation across the sets. The documentation weighs in inside a set (casmi26.zero.evid), never
            between sets: the gate alone says how much of the list K and P take. When the first comes from K and the
-           first candidate of P in the list is more documented by more than XDOCS_T (ln deposits + ln(1 + articles):
-           3 is about twenty times), that candidate goes first and the others move down by one. Only the first place;
-           the lists carry the documentation (column docs) only with --docs. On the bench (casmi26.zero.isodiag,
-           crossdocs) the answer in P is more documented than a wrong first of K in 85% of the gold lists, a right first
-           of K is less documented than P's first in 99%; at 3 it gains on the gold and leaves the silver where it was.
+           first candidate of P in the list is more documented by more than XDOCS_T (ln deposits + ln(1 + articles))
+           and is itself documented XDOCS_POP or more, that candidate goes first and the others move down by one. Only
+           the first place; the lists carry the documentation (column docs) only with --docs. On the bench
+           (casmi26.zero.isodiag, crossdocs) the answer in P is more documented than a wrong first of K in 85% of the
+           gold lists, a right first of K is less documented than P's first in 99%. The two thresholds are the bench's
+           (casmi26.zero.xdlab): any lead and 8 or more of its own gains more on the gold than the lead over 3 the step
+           began with, and moves no silver list. The public pipeline's own promotion asks other things, and the step
+           can ask them too (the constants XDOCS_*; the bench found no use for them, they are off): the spectrum's word
+           for the candidate on the scale of the ranker P, as a z-score inside its whole set (XDOCS_Z) or as its chance
+           inside its set (XDOCS_P; the lists carry set_z and set_p), and the library's guard: no promotion on a list
+           the library recognises (XDOCS_LIB: the strongest match of the list, or the first candidate's own with
+           XDOCS_LIB_BY 'first'). XDOCS_OVER names the sets whose first may be passed.
            It runs after stack and before libx.
   fr325    the public notebooks' FR 3-25 (casmi26.zero.fr325): their FRNet scores how well every candidate's fragment graph
            explains the query's unprocessed peaks, and places 3 to 25 are ordered by -place + 3 x the score's z inside
@@ -135,7 +142,17 @@ LIBX_SECOND = 0.72  # ... the one that takes the second place
 LIBX_SHIELD = 0.90  # ... a first place matched this well is not moved
 LIBX_PEAKS = 4      # ... a pair counts with this many matched peaks or more
 LIBX_TOL = 0.015    # ... Da, two peaks match within this
-XDOCS_T = 3.0       # xdocs: the documentation (ln deposits + ln(1 + articles)) PubChem's candidate must lead the first by
+# xdocs: the lead and the candidate's own documentation are the bench's choice (casmi26.zero.xdlab on e6s3x, 27,002 cells):
+# with a lead over 0 and 8 or more of its own the gold gains 0.0345 (84 lists moved, 83 of them right now) and no silver
+# list moves; the lead over 3 alone gained 0.0285 and moved 7 silver lists, 4 of them right before. The library's guard
+# and the ranker's word inside P took right promotions away at every threshold and saved none: they stay off.
+XDOCS_T = 0.0       # xdocs: the documentation (ln deposits + ln(1 + articles)) PubChem's candidate must lead the first by (None: not asked)
+XDOCS_OVER = ("K",)  # ... the sets whose first candidate may be passed (("K", "D"): a derivative's too)
+XDOCS_POP = 8.0     # ... the candidate's own documentation, this or more (None: not asked); 8 is about 150 deposits and 20 articles
+XDOCS_Z = None      # ... its score by the ranker P as a z-score inside its whole set, this or more (None: not asked)
+XDOCS_P = None      # ... its chance inside its set P by the ranker alone, this or more (None: not asked)
+XDOCS_LIB = None    # ... no promotion on a list the library matches this well (None: no guard)
+XDOCS_LIB_BY = "top"  # ... "top": the strongest match among the list's candidates; "first": the first candidate's own
 LIBX_PPM, LIBX_DA = 10.0, 0.002    # ... a reference is compared when its precursor is this near the query's
 LIBX_MASS_PPM = 15.0               # ... the structure's mass against the query's neutral mass
 LIBX_KEEP = 25                     # ... the list's length after a structure came in
@@ -954,27 +971,80 @@ def check_net_w(net_w, steps) -> float | None:
     return net_w
 
 
-def xdocs(lists: dict, t: float = XDOCS_T) -> tuple[dict, dict]:
-    """P's first candidate goes first in a list whose first comes from K when it is more documented by more than t."""
-    out, firsts_k, with_p, moved, leads = {}, 0, 0, 0, []
+def inside_marks(group: np.ndarray, sc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Every candidate's score inside its own set (`group`: one number per set), two ways: as a z-score over the whole
+    set (0 in a set of one candidate or of one value) and as its chance by the set's softmax. A score that is not a
+    number has neither."""
+    _, g = np.unique(np.asarray(group), return_inverse=True)
+    sc = np.asarray(sc, np.float64)
+    ok = np.isfinite(sc)
+    n = int(g.max()) + 1 if len(g) else 0
+    v = np.where(ok, sc, 0.0)
+    cnt = np.maximum(np.bincount(g[ok], minlength=n).astype(np.float64), 1.0)
+    mean = np.bincount(g[ok], v[ok], minlength=n) / cnt
+    sd = np.sqrt(np.bincount(g[ok], (v[ok] - mean[g[ok]]) ** 2, minlength=n) / cnt)
+    wide = sd[g] > 1e-8
+    z = np.where(ok, np.where(wide, (v - mean[g]) / np.where(wide, sd[g], 1.0), 0.0), np.nan)
+    top = np.full(n, -np.inf)
+    np.maximum.at(top, g[ok], v[ok])
+    e = np.where(ok, np.exp(v - np.where(np.isfinite(top[g]), top[g], 0.0)), 0.0)
+    total = np.bincount(g, e, minlength=n)
+    return z, np.where(ok, e / np.maximum(total[g], 1e-300), np.nan)
+
+
+def xdocs(lists: dict, t: float | None = XDOCS_T, pop: float | None = None, z: float | None = None, p: float | None = None,
+          lib: float | None = None, lib_by: str = "top", over=("K",)) -> tuple[dict, dict]:
+    """P's first candidate goes first in a list whose first comes from a set of `over` when every condition asked holds:
+    it is more documented than the first by more than t; its own documentation is pop or more; its z-score inside its
+    whole set (the lists' column set_z) is z or more; its chance inside its set (set_p) is p or more; and the library
+    does not recognise the list (no match of lib or more: the strongest of the list, or the first candidate's own with
+    lib_by 'first'). None: not asked; one of t, pop, z, p must be."""
+    if t is None and pop is None and z is None and p is None:
+        raise ValueError("xdocs asks nothing of PubChem's candidate: one of XDOCS_T, XDOCS_POP, XDOCS_Z, XDOCS_P must be set")
+    if lib_by not in ("top", "first"):
+        raise ValueError(f"XDOCS_LIB_BY is 'top' or 'first', not {lib_by!r}")
+    over = tuple(over)
+    out, firsts, with_p, moved, leads = {}, 0, 0, 0, []
+    short = {"lead": 0, "pop": 0, "spectrum": 0, "library": 0}             # the lists each condition stopped, in this order
     for i, g in lists.items():
         out[i] = g
-        if not len(g) or "set" not in g or g["set"].iloc[0] != "K":
+        if not len(g) or "set" not in g or g["set"].iloc[0] not in over:
             continue
         if "docs" not in g:
             raise ValueError("the lists carry no documentation: xdocs needs --docs")
-        firsts_k += 1
-        p = np.flatnonzero(g["set"].to_numpy(dtype=object) == "P")
-        if not len(p):
+        firsts += 1
+        at = np.flatnonzero(g["set"].to_numpy(dtype=object) == "P")
+        if not len(at):
             continue
         with_p += 1
+        c = int(at[0])
         d = g["docs"].to_numpy(np.float64)
-        lead = d[p[0]] - d[0]
-        if np.isfinite(lead) and lead > t:
-            out[i] = g.iloc[np.r_[p[0], np.delete(np.arange(len(g)), p[0])]]
-            moved += 1
+        lead = d[c] - d[0]
+        if t is not None and not (np.isfinite(lead) and lead > t):
+            short["lead"] += 1
+            continue
+        if pop is not None and not (np.isfinite(d[c]) and d[c] >= pop):
+            short["pop"] += 1
+            continue
+        for name, least in (("set_z", z), ("set_p", p)):
+            if least is not None and name not in g:
+                raise ValueError(f"the lists carry no {name}: the step's condition on the ranker's score needs it (casmi26.zero.infer writes it)")
+        said = [float(g[name].to_numpy(np.float64)[c]) for name, least in (("set_z", z), ("set_p", p)) if least is not None]
+        asked = [least for least in (z, p) if least is not None]
+        if any(not (np.isfinite(v) and v >= least) for v, least in zip(said, asked)):
+            short["spectrum"] += 1
+            continue
+        if lib is not None:
+            m = np.nan_to_num(g["lib_best"].to_numpy(np.float64), nan=0.0) if "lib_best" in g else np.zeros(len(g))
+            if (m[0] if lib_by == "first" else m.max()) >= lib:
+                short["library"] += 1
+                continue
+        out[i] = g.iloc[np.r_[c, np.delete(np.arange(len(g)), c)]]
+        moved += 1
+        if np.isfinite(lead):
             leads.append(float(lead))
-    return out, {"t": t, "lists": int(len(lists)), "first_of_k": int(firsts_k), "with_p": int(with_p), "moved": int(moved),
+    return out, {"t": t, "pop": pop, "z": z, "p": p, "lib": lib, "lib_by": lib_by, "over": list(over), "lists": int(len(lists)),
+                 "first_of_k": int(firsts), "with_p": int(with_p), "moved": int(moved), "short": short,
                  "lead_median": float(np.median(leads)) if leads else None}
 
 
@@ -1045,7 +1115,7 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
             on_error("stack", err)
     if "xdocs" in steps:
         try:
-            out, info["xdocs"] = xdocs(out, XDOCS_T)
+            out, info["xdocs"] = xdocs(out, XDOCS_T, XDOCS_POP, XDOCS_Z, XDOCS_P, XDOCS_LIB, XDOCS_LIB_BY, XDOCS_OVER)
             _say("after xdocs: done", start)
         except Exception as err:  # noqa: BLE001
             info["failed_steps"].append("xdocs")
@@ -1140,9 +1210,14 @@ def lines(info: dict) -> list[str]:
 
             out.append(zstack.lines(d))
         elif step == "xdocs":
-            out.append(f"ZINFER after xdocs: {d['first_of_k']:,} of {d['lists']:,} lists have a first of K, {d['with_p']:,} of them a candidate of P; "
-                       f"P's first more documented by more than {d['t']:g} went first in {d['moved']:,}"
-                       + (f" (its lead, median {d['lead_median']:.1f})" if d["lead_median"] is not None else ""))
+            asks = ([f"more documented by more than {d['t']:g}"] if d.get("t") is not None else []) + [
+                f"{what} {d[k]:g} or more" for k, what in (("pop", "its own documentation"), ("z", "its z-score in its set"), ("p", "its chance in its set"))
+                if d.get(k) is not None] + ([f"no library match of {d['lib']:g} or more ({d.get('lib_by', 'top')})"] if d.get("lib") is not None else [])
+            short = d.get("short") or {}
+            out.append(f"ZINFER after xdocs: {d['first_of_k']:,} of {d['lists']:,} lists have a first of {' or '.join(d.get('over') or ['K'])}, "
+                       f"{d['with_p']:,} of them a candidate of P; P's first {', '.join(asks)} went first in {d['moved']:,}"
+                       + (f" (its lead, median {d['lead_median']:.1f})" if d["lead_median"] is not None else "")
+                       + ("; stopped by " + ", ".join(f"the {k} {v:,}" for k, v in short.items() if v) if any(short.values()) else ""))
         elif step == "iso":
             out.append(f"ZINFER after iso: {'+'.join(d['sources'])} (W {d['weight']:g}, the isomers of the first from the place {d['keep'] + 1} on): "
                        f"{d['with_value']:,} of {d['lists']:,} lists have a value, {d['changed']:,} changed, the place {d['keep'] + 1} in {d['second_changed']:,}")
