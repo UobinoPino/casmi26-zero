@@ -405,11 +405,12 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,iso,fr325,stack") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,iso,fr325,stack,xdocs") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("libx,xdocs,stack") == ("stack", "xdocs", "libx")
     assert after.parse("libx,lib") == ("lib", "libx") and after.parse("fr325,libx,stack") == ("stack", "libx", "fr325")
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
     assert after.parse("lib,swap,d2,synth,keep1") == ("keep1", "synth", "swap", "d2", "lib")
-    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, libx, iso, fr325, not \\['sink'\\]"):
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, xdocs, libx, iso, fr325, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
@@ -647,3 +648,21 @@ def test_libx_runs_last_through_apply(tmp_path):
     out, info = after.apply("libx", lists, store, tmp_path, ADDUCTS, N_TEST, refs=refs)
     assert out[0]["smiles"].tolist() == ["CCO", "x", "y"] and info["firsts_changed"] == 1 and info["lists_changed"] == 1
     assert any(line.startswith("ZINFER after libx: 1 reference spectra") for line in after.lines(info))
+
+
+def test_xdocs_puts_a_far_more_documented_candidate_of_p_over_a_first_of_k(tmp_path):
+    lists = {0: a_list([("k1", 0.5, "K"), ("k2", 0.2, "K"), ("p1", 0.1, "P"), ("p2", 0.05, "P")]),       # P leads by 4: moved
+             1: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")]),                                           # P leads by 2: stays
+             2: a_list([("p1", 0.5, "P"), ("k1", 0.1, "K")]),                                           # the first is of P: stays
+             3: a_list([("k1", 0.5, "K"), ("k2", 0.1, "K")])}                                           # no candidate of P
+    for g, docs in zip(lists.values(), ([1.0, 9.0, 5.0, 9.0], [1.0, 3.0], [0.0, 9.0], [0.0, 9.0])):
+        g["docs"] = docs
+    out, info = after.apply("xdocs", lists, None, tmp_path, ADDUCTS, N_TEST)
+    assert order(out) == {0: ["p1", "k1", "k2", "p2"], 1: ["k1", "p1"], 2: ["p1", "k1"], 3: ["k1", "k2"]}
+    d = info["xdocs"]
+    assert (d["first_of_k"], d["with_p"], d["moved"], d["lead_median"]) == (3, 2, 1, 4.0) and info["firsts_changed"] == 1
+    assert any(x.startswith("ZINFER after xdocs: 3 of 4 lists have a first of K, 2 of them a candidate of P") for x in after.lines(info))
+    for g in lists.values():
+        del g["docs"]
+    with pytest.raises(ValueError, match="xdocs needs --docs"):
+        after.apply("xdocs", lists, None, tmp_path, ADDUCTS, N_TEST)

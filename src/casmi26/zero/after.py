@@ -56,6 +56,14 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            its set, its formula, the columns the rankers read). The first keeps its place unless another beats it by the
            bonus the fit chose. Its files (stack.txt, stack.json) are in the pack, or in the folder --stack names; a stack
            of another Phase 1 is refused. It runs before libx.
+  xdocs    the documentation across the sets. The documentation weighs in inside a set (casmi26.zero.evid), never
+           between sets: the gate alone says how much of the list K and P take. When the first comes from K and the
+           first candidate of P in the list is more documented by more than XDOCS_T (ln deposits + ln(1 + articles):
+           3 is about twenty times), that candidate goes first and the others move down by one. Only the first place;
+           the lists carry the documentation (column docs) only with --docs. On the bench (casmi26.zero.isodiag,
+           crossdocs) the answer in P is more documented than a wrong first of K in 85% of the gold lists, a right first
+           of K is less documented than P's first in 99%; at 3 it gains on the gold and leaves the silver where it was.
+           It runs after stack and before libx.
   fr325    the public notebooks' FR 3-25 (casmi26.zero.fr325): their FRNet scores how well every candidate's fragment graph
            explains the query's unprocessed peaks, and places 3 to 25 are ordered by -place + 3 x the score's z inside
            the list; places 1 and 2 never move. Their weights, pinned by hash; it runs last, after libx.
@@ -90,7 +98,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "stack", "libx", "iso", "fr325")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "stack", "xdocs", "libx", "iso", "fr325")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -127,6 +135,7 @@ LIBX_SECOND = 0.72  # ... the one that takes the second place
 LIBX_SHIELD = 0.90  # ... a first place matched this well is not moved
 LIBX_PEAKS = 4      # ... a pair counts with this many matched peaks or more
 LIBX_TOL = 0.015    # ... Da, two peaks match within this
+XDOCS_T = 3.0       # xdocs: the documentation (ln deposits + ln(1 + articles)) PubChem's candidate must lead the first by
 LIBX_PPM, LIBX_DA = 10.0, 0.002    # ... a reference is compared when its precursor is this near the query's
 LIBX_MASS_PPM = 15.0               # ... the structure's mass against the query's neutral mass
 LIBX_KEEP = 25                     # ... the list's length after a structure came in
@@ -945,6 +954,30 @@ def check_net_w(net_w, steps) -> float | None:
     return net_w
 
 
+def xdocs(lists: dict, t: float = XDOCS_T) -> tuple[dict, dict]:
+    """P's first candidate goes first in a list whose first comes from K when it is more documented by more than t."""
+    out, firsts_k, with_p, moved, leads = {}, 0, 0, 0, []
+    for i, g in lists.items():
+        out[i] = g
+        if not len(g) or "set" not in g or g["set"].iloc[0] != "K":
+            continue
+        if "docs" not in g:
+            raise ValueError("the lists carry no documentation: xdocs needs --docs")
+        firsts_k += 1
+        p = np.flatnonzero(g["set"].to_numpy(dtype=object) == "P")
+        if not len(p):
+            continue
+        with_p += 1
+        d = g["docs"].to_numpy(np.float64)
+        lead = d[p[0]] - d[0]
+        if np.isfinite(lead) and lead > t:
+            out[i] = g.iloc[np.r_[p[0], np.delete(np.arange(len(g)), p[0])]]
+            moved += 1
+            leads.append(float(lead))
+    return out, {"t": t, "lists": int(len(lists)), "first_of_k": int(firsts_k), "with_p": int(with_p), "moved": int(moved),
+                 "lead_median": float(np.median(leads)) if leads else None}
+
+
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
           failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None,
           extlib=None, refs: Refs | None = None, fr=None, test=None, scorer=None, iso=None, iso_w: float | None = None,
@@ -964,7 +997,7 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
     for step in steps:
-        if step in ("stack", "libx", "iso", "fr325"):
+        if step in ("stack", "xdocs", "libx", "iso", "fr325"):
             continue
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
@@ -1010,6 +1043,16 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
             if on_error is None:
                 raise
             on_error("stack", err)
+    if "xdocs" in steps:
+        try:
+            out, info["xdocs"] = xdocs(out, XDOCS_T)
+            _say("after xdocs: done", start)
+        except Exception as err:  # noqa: BLE001
+            info["failed_steps"].append("xdocs")
+            info["xdocs"] = {"error": f"{type(err).__name__}: {err}"}
+            if on_error is None:
+                raise
+            on_error("xdocs", err)
     if "libx" in steps:
         try:
             out, info["libx"] = libx(out, store, refs if refs is not None else refs_of(pack, extlib))
@@ -1096,6 +1139,10 @@ def lines(info: dict) -> list[str]:
             from casmi26.zero import stack as zstack
 
             out.append(zstack.lines(d))
+        elif step == "xdocs":
+            out.append(f"ZINFER after xdocs: {d['first_of_k']:,} of {d['lists']:,} lists have a first of K, {d['with_p']:,} of them a candidate of P; "
+                       f"P's first more documented by more than {d['t']:g} went first in {d['moved']:,}"
+                       + (f" (its lead, median {d['lead_median']:.1f})" if d["lead_median"] is not None else ""))
         elif step == "iso":
             out.append(f"ZINFER after iso: {'+'.join(d['sources'])} (W {d['weight']:g}, the isomers of the first from the place {d['keep'] + 1} on): "
                        f"{d['with_value']:,} of {d['lists']:,} lists have a value, {d['changed']:,} changed, the place {d['keep'] + 1} in {d['second_changed']:,}")

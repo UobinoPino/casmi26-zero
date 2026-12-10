@@ -409,6 +409,45 @@ def lists_of(a: pd.DataFrame, judge, kinds, procs: int = 1) -> tuple[pd.DataFram
     return L, a, S
 
 
+def xdocs(L: pd.DataFrame, a: pd.DataFrame, t: float, depth: int = TOP) -> tuple[pd.DataFrame, dict]:
+    """The lists as the kernel's step xdocs leaves them (casmi26.zero.after.xdocs): where the first comes from K and the
+    first candidate of P in the first `depth` places is more documented by more than t, that candidate goes first and
+    the others move down by one. Returns `a` with `final` raised for those candidates (lists_of reads the lists again
+    from it) and what the step did."""
+    if "docs" not in a.columns or not np.isfinite(a["docs"].to_numpy(np.float64)).any():
+        raise SystemExit("ZERRS FAILED: --xdocs compares the documentation across the sets: it needs --docs")
+    g = a["lid"].to_numpy()
+    final = a["final"].to_numpy(np.float64)
+    o, pos, _ = ordered(g, final)
+    p_rows = o[(a["set"].to_numpy(dtype=object)[o] == "P") & (pos < depth)]
+    first_p = pd.Series(p_rows).groupby(g[p_rows]).first()                 # sorted rows: the first of each list is its best
+    frow = L["first_row"].to_numpy()
+    lists = first_p.index.to_numpy()
+    fr = frow[lists]
+    ok = fr >= 0
+    lists, fr, ch = lists[ok], fr[ok], first_p.to_numpy()[ok]
+    of_k = a["set"].to_numpy(dtype=object)[fr] == "K"
+    docs = a["docs"].to_numpy(np.float64)
+    lead = docs[ch] - docs[fr]
+    take = of_k & np.isfinite(lead) & (lead > t)
+    a = a.copy()
+    new = a["final"].to_numpy(np.float64).copy()
+    new[ch[take]] = final[fr[take]] + 1e-6
+    a["final"] = new
+    role = L["role"].to_numpy(dtype=object)[lists[take]]
+    right = L["place"].to_numpy()[lists[take]] == 1
+    won = a["y"].to_numpy(bool)[ch[take]]
+    return a, {"t": t, "first_of_k": int((a["set"].to_numpy(dtype=object)[frow[frow >= 0]] == "K").sum()), "with_p": int(of_k.sum()),
+               "moved": {r: int((role == r).sum()) for r in ROLES}, "first_was_right": {r: int((right & (role == r)).sum()) for r in ROLES},
+               "now_right": {r: int((won & (role == r)).sum()) for r in ROLES}}
+
+
+def xdocs_line(d: dict) -> str:
+    return (f"the lists as the step xdocs leaves them (T {d['t']:g}): of {d['with_p']:,} lists with a first of K and a candidate of P, P's first went "
+            f"first in " + ", ".join(f"{r} {d['moved'][r]:,} (the first was right in {d['first_was_right'][r]:,}, now right in {d['now_right'][r]:,})"
+                                    for r in READ))
+
+
 def kind_of_first(isomer, tanimoto) -> np.ndarray:
     """What a wrong first candidate is next to the answer, as one of six words."""
     isomer, tanimoto = np.asarray(isomer, bool), np.asarray(tanimoto, np.float64)
@@ -618,7 +657,7 @@ def depth_line(place, sel) -> tuple[str, list]:
     return shares(b, int(sel.sum())), b.tolist()
 
 
-def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None) -> dict:
+def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None, xd: float | None = None) -> dict:
     from casmi26.zero import rank
 
     start = time.time()
@@ -629,10 +668,14 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
     a, votes, kinds, found, with_docs, report, told = candidates(rank_dir, docs, procs, sims, start, chain, folds, lanes)
     judge = rank.Judge(folds, lanes, a, procs)
     L, a, S = lists_of(a, judge, kinds, procs)
+    xd_said = None
+    if xd is not None:                                      # the lists as the kernel's step xdocs leaves them
+        a, xd_said = xdocs(L, a, float(xd))
+        L, a, S = lists_of(a, judge, kinds, procs)
     board = Board(L, judge.worlds)
     worlds = list(judge.worlds)
     res: dict = {"rank": str(rank_dir), "kinds": kinds, "worlds": worlds, "docs": with_docs, "sims": {k: list(v) for k, v in (sims or {}).items()},
-                 "found": found, "gate": told, "lists": int(len(L)), "candidates": int(len(a)), "quota_covered": {r: round(board.covered(r), 2) for r in ROLES}}
+                 "found": found, "gate": told, "xdocs": xd_said, "lists": int(len(L)), "candidates": int(len(a)), "quota_covered": {r: round(board.covered(r), 2) for r in ROLES}}
     world, role = L["world"].to_numpy(dtype=object), L["role"].to_numpy(dtype=object)
     place = L["place"].to_numpy()
     base = rr(place)
@@ -652,6 +695,8 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
                         + ", ".join(f"{k} " + (f"a model, AUC {i['auc']:.3f}" if i["by"] == "model" and i.get("auc") is not None else "its share") for k, i in told["sets"].items()) + ")"))
     for n, d in told["left_empty"].items():
         say(f"the column {n} is left empty in the sets {', '.join(d)}: there only the answers had a value (the file was asked for the known structures)")
+    if xd_said:
+        say(xdocs_line(xd_said))
     say(f"{len(L):,} lists the bench scores ({', '.join(f'{w} {int((world == w).sum()):,}' for w in worlds)}), {len(a):,} candidates, sets "
         + ", ".join(f"{k} {int(L[f'n_{k}'].gt(0).sum()):,}" for k in kinds))
     for r in READ:
@@ -1259,6 +1304,7 @@ def main(argv=None) -> None:
     ap.add_argument("--gate", default=None, help="BY:STRENGTH (columns:0.5, rankers:1, ...): the sets merged by the chain of casmi26.zero.gate, fitted "
                                                  "out of fold, as the kernel's lists chain and chain4 merge them; left out: the constants of rank.json")
     ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--xdocs", type=float, default=None, help="T: the lists as the kernel's step xdocs leaves them (--after xdocs; 3 there)")
     a = ap.parse_args(argv)
     chain = None
     if a.gate:
@@ -1266,7 +1312,7 @@ def main(argv=None) -> None:
         if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
             raise SystemExit(f"ZERRS FAILED: --gate is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1, not {a.gate}")
         chain = (by, float(strength or 1))
-    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim), chain)
+    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim), chain, a.xdocs)
 
 
 if __name__ == "__main__":

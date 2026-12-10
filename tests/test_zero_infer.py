@@ -950,6 +950,23 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
         g = g.sort_values("pop")
         assert g["gain"].iloc[-1] - g["gain"].iloc[0] == pytest.approx(2.0 * (g["pop"].iloc[-1] - g["pop"].iloc[0]), abs=1e-6)
 
+    # xdocs: P's first over a first of K, across the sets, when more documented by more than XDOCS_T (0 here)
+    from casmi26.zero import after as zafter
+
+    with pytest.raises(ValueError, match="the step xdocs of --after compares the documentation across the sets"):
+        infer.run(test, pack, tmp / "e_bad" / "submission.csv", after="xdocs", errors="raise", **how)
+    monkeypatch.setattr(zafter, "XDOCS_T", 0.0)
+    xd = infer.run(test, pack, tmp / "e_xdocs" / "submission.csv", docs=table_d, docs_weight="2", after="xdocs", errors="raise", **how)
+    d = xd["after"]["xdocs"]
+    assert xd["fallbacks"] == [] and d["moved"] > 0 and d["with_p"] >= d["moved"] and d["first_of_k"] >= d["with_p"]
+    assert (tmp / "e_xdocs" / infer.BEFORE).exists()
+    cx = pd.read_csv(tmp / "e_xdocs" / "submission.csv")
+    moved = [(x, y) for x, y in zip(c["smiles"], cx["smiles"]) if x.split(";")[0] != y.split(";")[0]]
+    assert len(moved) == d["moved"] and all(sorted(x.split(";")) == sorted(y.split(";")) for x, y in moved)   # the same structures, the first other
+    p_smiles = set(c2.loc[c2["set"] == "P", "smiles"])
+    assert all(y.split(";")[0] in p_smiles for _, y in moved)
+    assert any(x.startswith("ZINFER after xdocs:") for x in infer.lines(xd))
+
     # how much a candidate looks like a natural product, inside the sets: every set keeps its own chance, and a candidate
     # gains on another of its set by the weight times the difference of their NP-likeness (cut at the ends)
     from casmi26.zero import nplike

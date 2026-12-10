@@ -91,3 +91,15 @@ def test_the_pairs_of_phase_1(chain, capsys):  # noqa: F811
     capsys.readouterr()
     blind = isodiag.run(made, folds, tmp / "bench", tmp / "iso2", procs=1)                 # no cache: no section spectrum
     assert not blind["spectra"] and "spectrum" not in blind and blind["pairs"] == res["pairs"]
+
+
+def test_the_lists_as_xdocs_leaves_them():
+    from casmi26.zero import errs
+
+    a = pd.DataFrame({"lid": [0, 0, 0, 1, 1, 2, 2], "set": ["K", "K", "P", "K", "P", "P", "K"], "final": [5.0, 4.0, 3.0, 5.0, 4.0, 5.0, 4.0],
+                      "docs": [1.0, 0.0, 6.0, 1.0, 3.0, 0.0, 9.0], "y": [False, False, True, True, False, False, True]})
+    L = pd.DataFrame({"first_row": [0, 3, 5], "place": [3, 1, 2], "role": ["gold", "gold", "silver"]})
+    b, d = errs.xdocs(L, a, 3.0)
+    assert b["final"].tolist()[2] > 5.0 and b["final"].drop(index=2).tolist() == a["final"].drop(index=2).tolist()
+    assert (d["first_of_k"], d["with_p"], d["moved"]["gold"], d["first_was_right"]["gold"], d["now_right"]["gold"]) == (2, 2, 1, 0, 1)
+    assert errs.xdocs(L, a, 6.0)[1]["moved"]["gold"] == 0 and "T 3" in errs.xdocs_line(d)

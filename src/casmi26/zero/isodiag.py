@@ -435,7 +435,7 @@ def cross(L: pd.DataFrame, a: pd.DataFrame, board, say) -> dict:
     return res
 
 
-def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None, cache=None) -> dict:
+def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None, cache=None, xd: float | None = None) -> dict:
     from casmi26.zero import errs, rank
 
     start = time.time()
@@ -445,6 +445,10 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
     a, votes, kinds, found, with_docs, report, told = errs.candidates(rank_dir, docs, procs, sims, start, chain, folds, lanes)
     judge = rank.Judge(folds, lanes, a, procs)
     L, a, S = errs.lists_of(a, judge, kinds, procs)
+    xd_said = None
+    if xd is not None:                                      # the lists as the kernel's step xdocs leaves them
+        a, xd_said = errs.xdocs(L, a, float(xd))
+        L, a, S = errs.lists_of(a, judge, kinds, procs)
     board = errs.Board(L, judge.worlds)
     P = pairs_of(L, a, S)
     _log(f"{len(P):,} pairs: {int((P['pair'] == 'list').sum()):,} lists whose first is wrong, {int((P['pair'] == 'set').sum()):,} sets whose ranker "
@@ -462,13 +466,15 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
             P[f"{c}_first"] = a[c].to_numpy(np.float64)[P["first_row"].to_numpy()]
     has_spec = "spec_both" in P.columns
     res: dict = {"rank": str(rank_dir), "kinds": kinds, "docs": with_docs, "gate": told, "pairs": int(len(P)), "spectra": bool(has_spec),
-                 "spectra_failed": len(spec_err)}
+                 "spectra_failed": len(spec_err), "xdocs": xd_said}
     place = P["place"].to_numpy(np.float64)
     P["loss"] = np.where(P["pair"] == "list", 1.0 - errs.rr(place), np.nan)
 
     say.head("pairs: the answer against the candidate first in its place (list: the merged list; set: the ranker of a set alone)")
     say(f"{len(L):,} lists, {len(a):,} candidates, the gate: {told['by']}" + ("" if with_docs else ", NO documentation (docs 0)")
         + ("" if has_spec else ", NO spectra (no --cache: the section spectrum is left out)"))
+    if xd_said:
+        say(errs.xdocs_line(xd_said))
     res["pairs_by"] = {}
     for r in ("gold", "silver"):
         sel = P["role"].to_numpy(dtype=object) == r
@@ -637,6 +643,7 @@ def main(argv=None) -> None:
     ap.add_argument("--gate", default=None, help="BY:STRENGTH, as casmi26.zero.errs (left out: the constants of rank.json)")
     ap.add_argument("--cache", default=None, help="the encoder's cache, where the queries' spectra are (left out: no section spectrum)")
     ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--xdocs", type=float, default=None, help="T: the lists as the kernel's step xdocs leaves them (--after xdocs; 3 there)")
     a = ap.parse_args(argv)
     chain = None
     if a.gate:
@@ -644,7 +651,7 @@ def main(argv=None) -> None:
         if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
             raise SystemExit(f"ZISO FAILED: --gate is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1, not {a.gate}")
         chain = (by, float(strength or 1))
-    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim), chain, a.cache)
+    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, isosim.parse_sims(a.sim), chain, a.cache, a.xdocs)
 
 
 if __name__ == "__main__":

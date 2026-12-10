@@ -917,6 +917,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         raise ValueError(f"--mass is the weight of the mass evidence, 0 or more, not {mass}")
     if docs_w and docs is None:
         raise ValueError("--docs-weight needs the table of the documentation (--docs docs.parquet, cluster/zero_docs.sh)")
+    if "xdocs" in after and not docs_w:
+        raise ValueError("the step xdocs of --after compares the documentation across the sets: it needs --docs-weight and --docs")
     if (mass or docs_w or np_w or isdb_w) and which not in GATED:
         raise ValueError(f"--mass, --docs, --np and --isdb are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
                          "the gate's chances")
@@ -1562,6 +1564,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 q = t["q_mass"].to_numpy(np.float64)
                 found = zdocs.read(docs, np.unique(q[np.isfinite(q)]), zevid.DOCS_PPM)
                 pop = zdocs.of(found, t["key14"].to_numpy(dtype=object))
+                t["docs"] = pop                               # the step xdocs of --after reads it across the sets
                 more, sets_said = {}, {}
                 for kind, w in docs_w.items():
                     if kind not in within:

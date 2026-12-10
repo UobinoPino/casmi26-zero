@@ -9,6 +9,7 @@
 # From the login node (every option after --submit goes to submit.sh):
 #   ZENC_RUN=e6s3x bash cluster/zero_isodiag.sh --submit [--after JOBID]
 # ZERRS_SIMS, ZERRS_GATE, ZERRS_PACK and ZEVID_DOCS as cluster/zero_errs.sh (the same lists).
+# ZERRS_XDOCS=3: the lists as the kernel's step xdocs leaves them (results in isodiag-RUN-xd3).
 # Without the cache the section spectrum is left out (the log says so).
 # The lines to read: grep -hE "^ZISO|FAILED" $(ls -t $CASMI_RESULTS/logs/ziso.*.log | head -1)
 #   or the file itself: $CASMI_RESULTS/zero/isodiag[-NAME]/isodiag.txt
@@ -24,7 +25,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the reading is queued there"; }
-  for v in ZENC_RUN ZERRS_SIMS ZERRS_GATE ZERRS_PACK ZEVID_DOCS ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZERRS_SIMS ZERRS_GATE ZERRS_PACK ZEVID_DOCS ZERRS_XDOCS ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name ziso --cpus 28 --mem 64 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_isodiag.sh
 fi
@@ -33,7 +34,9 @@ source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"; R="$CASMI_RESULTS/zero/rank${run:+-$run}"
-O="$CASMI_RESULTS/zero/isodiag${run:+-$run}"
+xd="${ZERRS_XDOCS:-}"
+[[ -z "$xd" || "$xd" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "ZISO FAILED: ZERRS_XDOCS is the lead T of the step xdocs, like 3, not $xd"; exit 2; }
+O="$CASMI_RESULTS/zero/isodiag${run:+-$run}${xd:+-xd$xd}"
 C="${ZRANK_CACHE:-/scratch_local/$USER/zero-lib/cache}"
 [ -s "$C/meta.json" ] || { echo "no cache in $C (not the bench's node?): the section spectrum is left out"; C=""; }
 P="${CASMI_CPUS:-16}"
@@ -79,6 +82,6 @@ echo "[$(date -Is)] zero_isodiag on $(hostname): $P cores, Phase 1 in $R, the sp
 zero_env || { echo "ZISO FAILED: the environment could not be built on $(hostname)"; exit 1; }
 mkdir -p "$O"
 "$ZPY" -m casmi26.zero.isodiag --rank "$R" --folds "$F" --lanes "$B" --out "$O" --procs "$P" ${sims[@]+"${sims[@]}"} \
-  ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} ${C:+--cache "$C"} || { echo "ZISO FAILED: the reading"; exit 1; }
+  ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} ${xd:+--xdocs "$xd"} ${C:+--cache "$C"} || { echo "ZISO FAILED: the reading"; exit 1; }
 echo "ZISO results: $O"
 echo "[$(date -Is)] zero_isodiag done"

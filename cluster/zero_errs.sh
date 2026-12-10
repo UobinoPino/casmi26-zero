@@ -18,6 +18,7 @@
 #   that is left out too); the constants when no pack holds a chain. The first line of the log says which.
 # A column of a file counts in the sets the file was asked for: where under 5% of a set's candidates have a value, the few
 # that do are the answers themselves and the column is left empty there (the log says so).
+# The lists as the kernel's step xdocs leaves them (--after xdocs, T 3 there): ZERRS_XDOCS=3 (results in errs-RUN-xd3).
 # The lines to read: grep -hE "^ZERRS|FAILED" $(ls -t $CASMI_RESULTS/logs/zerrs.*.log | head -1)
 #   or the file itself: $CASMI_RESULTS/zero/errs[-NAME]/errs.txt
 set -uo pipefail
@@ -32,7 +33,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the reading is queued there"; }
-  for v in ZENC_RUN ZERRS_SIMS ZERRS_GATE ZERRS_PACK ZEVID_DOCS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZERRS_SIMS ZERRS_GATE ZERRS_PACK ZEVID_DOCS ZERRS_XDOCS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zerrs --cpus 28 --mem 64 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_errs.sh
 fi
@@ -41,7 +42,9 @@ source "$here/zero_env.sh"
 cd "$CASMI_REPO"
 run="${ZENC_RUN:-}"
 F="$CASMI_RESULTS/zero/folds"; B="$CASMI_RESULTS/zero/bench${run:+-$run}"; R="$CASMI_RESULTS/zero/rank${run:+-$run}"
-O="$CASMI_RESULTS/zero/errs${run:+-$run}"
+xd="${ZERRS_XDOCS:-}"
+[[ -z "$xd" || "$xd" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "ZERRS FAILED: ZERRS_XDOCS is the lead T of the step xdocs, like 3, not $xd"; exit 2; }
+O="$CASMI_RESULTS/zero/errs${run:+-$run}${xd:+-xd$xd}"
 P="${CASMI_CPUS:-16}"
 words="${ZERRS_SIMS:-}"
 if [ -z "$words" ]; then                                   # the public simulators' columns, where a job wrote them
@@ -85,6 +88,6 @@ echo "[$(date -Is)] zero_errs on $(hostname): $P cores, Phase 1 in $R, the docum
 zero_env || { echo "ZERRS FAILED: the environment could not be built on $(hostname)"; exit 1; }
 mkdir -p "$O"
 "$ZPY" -m casmi26.zero.errs --rank "$R" --folds "$F" --lanes "$B" --out "$O" --procs "$P" ${sims[@]+"${sims[@]}"} \
-  ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} || { echo "ZERRS FAILED: the reading"; exit 1; }
+  ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} ${xd:+--xdocs "$xd"} || { echo "ZERRS FAILED: the reading"; exit 1; }
 echo "ZERRS results: $O"
 echo "[$(date -Is)] zero_errs done"
