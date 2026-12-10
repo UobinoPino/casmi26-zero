@@ -127,6 +127,40 @@ def test_the_documentation_table(tmp_path):
         docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, out, check=True)
     assert out.read_bytes() == before and not out.with_name(out.name + ".part").exists()
 
+    # the names and the patents: lines of CID, tab, a text; each file given adds its column, the rows stay the same
+    n_syn, n_pat = rng.integers(0, 6, 401), np.where(rng.random(401) < 0.2, rng.integers(1, 9, 401), 0)
+    with gzip.open(tmp_path / "CID-Synonym-filtered.gz", "wt") as f:
+        for c in range(1, 401):
+            for j in range(n_syn[c]):
+                f.write(f"{c}\tname {j} of {c}\n")
+        f.write("999\ta compound our table does not hold\n")
+    with gzip.open(tmp_path / "CID-Patent.gz", "wt") as f:
+        for c in rng.permutation(np.arange(1, 401)):
+            for j in range(n_pat[c]):
+                f.write(f"{c}\tUS-{c}{j}-A1\n")
+    out2 = tmp_path / "docs" / "docs2.parquet"
+    info2 = docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, out2, row_group=32, batch=90, syn=tmp_path / "CID-Synonym-filtered.gz",
+                       pat=tmp_path / "CID-Patent.gz")
+    got2 = pd.read_parquet(out2)
+    assert list(got2.columns) == ["key14", "mass", "sids", "pmids", "syns", "pats"] and info2["columns"] == ["sids", "pmids", "syns", "pats"]
+    assert got2[["key14", "mass", "sids", "pmids"]].equals(got) and info2["syns"]["lines"] == int(n_syn[1:].sum()) + 1
+    want2 = pd.DataFrame({"key14": keys, "syns": n_syn[cid], "pats": n_pat[cid]}).groupby("key14").sum().loc[got2["key14"]]
+    assert got2["syns"].tolist() == want2["syns"].tolist() and got2["pats"].tolist() == want2["pats"].tolist()
+    only = tmp_path / "docs" / "docs_pat.parquet"
+    docs.build(tmp_path / "CID-SID.gz", tmp_path / "CID-PMID.gz", pc, only, row_group=32, batch=90, pat=tmp_path / "CID-Patent.gz")
+    assert list(pd.read_parquet(only).columns) == ["key14", "mass", "sids", "pmids", "pats"]
+    near2 = docs.read(out2, q, 12.0)
+    assert list(near2.columns) == ["key14", "sids", "pmids", "syns", "pats"] and set(near2["key14"]) == set(near["key14"])
+    said = docs.more(near2, asked)
+    row2 = near2.iloc[0]
+    assert list(said) == ["d_sids", "d_pmids", "d_syns", "d_pats"] and all(v[1] == 0.0 for v in said.values())
+    assert said["d_sids"][0] + said["d_pmids"][0] == pytest.approx(docs.of(near2, asked)[0])
+    assert said["d_syns"][0] == pytest.approx(np.log1p(row2["syns"])) and said["d_pats"][0] == pytest.approx(np.log1p(row2["pats"]))
+    assert list(docs.more(near, asked)) == ["d_sids", "d_pmids"]                    # a table of the two counts: the two
+    (tmp_path / "names.txt").write_text("cid\tname\n1\tx\n")
+    with pytest.raises(ValueError, match="is not lines of CID, tab, a text"):
+        docs.lines_of(tmp_path / "names.txt")
+
 
 def test_the_library_promotes_the_best_match_of_a_list():
     group = np.array(["a", "a", "a", "b", "b", "c", "c", "d"], dtype=object)
