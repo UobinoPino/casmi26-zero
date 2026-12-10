@@ -161,6 +161,35 @@ def test_the_documentation_table(tmp_path):
     with pytest.raises(ValueError, match="is not lines of CID, tab, a text"):
         docs.lines_of(tmp_path / "names.txt")
 
+    # the same table from the one of the two counts: its rows, deposits and articles kept, the two count files not read
+    for at, batch in enumerate((90, 37, 1000)):
+        ext = tmp_path / "docs" / f"docs_ext{at}.parquet"
+        info3 = docs.extend(out, pc, ext, syn=tmp_path / "CID-Synonym-filtered.gz", pat=tmp_path / "CID-Patent.gz", row_group=32, batch=batch)
+        assert pd.read_parquet(ext).equals(got2) and info3["kept"] == info3["found"] == len(got) and info3["structures"] == 200
+        assert pq.ParquetFile(ext).schema_arrow.equals(pq.ParquetFile(out2).schema_arrow)
+    docs.extend(out, pc, ext, pat=tmp_path / "CID-Patent.gz", batch=90)
+    assert pd.read_parquet(ext).equals(pd.read_parquet(only))
+    with pytest.raises(ValueError, match="give --syn, --pat or both"):
+        docs.extend(out, pc, ext)
+    with pytest.raises(ValueError, match="it is not a table `build` wrote"):
+        docs.extend(pc, pc, ext, pat=tmp_path / "CID-Patent.gz")
+    kept = ext.read_bytes()
+    with pytest.raises(SystemExit, match="ZDOCS FAILED: CID-Synonym-filtered.gz gives caffeine and aspirin fewer than 20 names"):
+        docs.extend(out, pc, ext, syn=tmp_path / "CID-Synonym-filtered.gz", check=True)
+    assert ext.read_bytes() == kept and not ext.with_name(ext.name + ".part").exists()
+    # a row whose structure the PubChem table does not hold (the table was built from another): no name, no patent, and said
+    lone = pd.concat([got, pd.DataFrame({"key14": ["ZZZZZZZZZZZZZZ"], "mass": [got["mass"].iloc[40]], "sids": [5], "pmids": [1]})]).sort_values(
+        ["mass", "key14"], kind="stable").reset_index(drop=True).astype(got.dtypes)
+    pq.write_table(pa.Table.from_pandas(lone, schema=docs.SCHEMA, preserve_index=False), tmp_path / "lone.parquet", row_group_size=32)
+    info4 = docs.extend(tmp_path / "lone.parquet", pc, ext, syn=tmp_path / "CID-Synonym-filtered.gz", pat=tmp_path / "CID-Patent.gz", batch=90)
+    got4 = pd.read_parquet(ext)
+    assert info4["kept"] == len(got) + 1 and info4["found"] == len(got) and got4[["key14", "mass", "sids", "pmids"]].equals(lone)
+    assert got4.loc[got4["key14"] == "ZZZZZZZZZZZZZZ", ["syns", "pats"]].to_numpy().tolist() == [[0, 0]]
+    assert got4[got4["key14"] != "ZZZZZZZZZZZZZZ"].reset_index(drop=True).equals(got2)
+    pq.write_table(pq.read_table(pc).slice(0, 40), tmp_path / "few.parquet")
+    with pytest.raises(SystemExit, match="found their structure"):
+        docs.extend(tmp_path / "lone.parquet", tmp_path / "few.parquet", ext, pat=tmp_path / "CID-Patent.gz", check=True)
+
 
 def test_the_library_promotes_the_best_match_of_a_list():
     group = np.array(["a", "a", "a", "b", "b", "c", "c", "d"], dtype=object)

@@ -24,8 +24,14 @@ library deposited the compound. On the bench a molecule hidden from the known st
 Kaggle a candidate of PubChem that had them would be a known structure, not a candidate of PubChem. The column would
 tell the bench what it hid.
 
+  extend  a table already built + the files of the names and of the patents + our PubChem table -> the same rows, with the
+          same deposits and articles, and the new columns: the two count files are not read again (the site may not
+          give them a second time).
+
   python -m casmi26.zero.docs build --sid CID-SID.gz --pmid CID-PMID.gz --pubchem pubchem_smiles.parquet --out docs.parquet
                                     [--syn CID-Synonym-filtered.gz] [--pat CID-Patent.gz]
+  python -m casmi26.zero.docs extend --base docs.parquet --pubchem pubchem_smiles.parquet --out docs2.parquet
+                                     [--syn CID-Synonym-filtered.gz] [--pat CID-Patent.gz]
 """
 from __future__ import annotations
 
@@ -246,6 +252,127 @@ def build(sid, pmid, pubchem, out, row_group: int = 65_536, batch: int = 2_000_0
     return info
 
 
+def extend(base, pubchem, out, syn=None, pat=None, row_group: int = 65_536, batch: int = 2_000_000, check: bool = False) -> dict:
+    """The table `base` (key14, mass, sids, pmids, sorted by mass: what `build` wrote) with the columns of the names and of
+    the patents (syn, pat: the files; each one given adds its column), counted per structure of the PubChem table as `build`
+    counts them. The rows, their order, the deposits and the articles are the base's own; a row whose structure the
+    PubChem table does not hold (at its mass, to 0.001) gets 0. check: write nothing unless most rows found their
+    structure and caffeine or aspirin have the names and the patents everyone knows."""
+    start = time.time()
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    extra, extra_info = {}, {}
+    for name, path in zip(EXTRA, (syn, pat)):
+        if path:
+            extra[name], extra_info[name] = lines_of(path, start)
+    if not extra:
+        raise ValueError("extend adds the names and the patents to a table: give --syn, --pat or both")
+    bf = pq.ParquetFile(base)
+    lacking = [c for c in SCHEMA.names if c not in bf.schema_arrow.names]
+    if lacking:
+        raise ValueError(f"{base} has no column {lacking}: it is not a table `build` wrote")
+    pf = pq.ParquetFile(pubchem)
+    missing = [c for c in ("key14", "mass", "cid") if c not in pf.schema_arrow.names]
+    if missing:
+        raise ValueError(f"{pubchem} has no column {missing}: the table of cluster/zero_db.sh has smiles, key14, mass, cid")
+    schema = pa.schema([*SCHEMA, *((name, pa.int32()) for name in extra)])
+    counted = ["sids", "pmids", *extra]
+    tmp = out.with_name(out.name + ".part")
+    writer = pq.ParquetWriter(tmp, schema, compression="zstd")
+    rows_of_base = bf.iter_batches(batch_size=batch, columns=list(SCHEMA.names))
+    held = pd.DataFrame({c: pd.Series([], dtype=object if c == "key14" else np.float64 if c == "mass" else np.int32) for c in SCHEMA.names})
+    ended = False
+    seen = structures = kept = found = 0
+    top, base_top = -np.inf, -np.inf
+    known: dict = {}
+    carry = None
+
+    def before(mass: float) -> pd.DataFrame:
+        """The base's rows lighter than `mass`, in their order, once each."""
+        nonlocal held, ended, base_top
+        while not ended and (not len(held) or held["mass"].iloc[-1] < mass):
+            b = next(rows_of_base, None)
+            if b is None:
+                ended = True
+                break
+            g = b.to_pandas()
+            m = g["mass"].to_numpy(np.float64)
+            if len(m) and (m[0] < base_top - 1e-9 or (np.diff(m) < -1e-9).any()):
+                raise ValueError(f"{base} is not sorted by mass")
+            base_top = float(m[-1]) if len(m) else base_top
+            held = pd.concat([held, g], ignore_index=True) if len(held) else g
+        cut = int(np.searchsorted(held["mass"].to_numpy(np.float64), mass, side="left"))
+        got, held = held.iloc[:cut], held.iloc[cut:].reset_index(drop=True)
+        return got
+
+    def flush(f: pd.DataFrame, upto: float) -> None:
+        nonlocal structures, kept, found
+        rows = before(upto)
+        if len(f):
+            a = f.groupby(["key14", f["mass"].round(3).rename("m3")], sort=False).agg(**{c: (c, "sum") for c in extra}).reset_index()
+            structures += len(a)
+        else:
+            a = pd.DataFrame({"key14": pd.Series([], dtype=object), "m3": pd.Series([], dtype=np.float64), **{c: pd.Series([], dtype=np.int64) for c in extra}})
+        if not len(rows):
+            return
+        j = rows.assign(m3=rows["mass"].round(3)).merge(a.assign(_in=1), on=["key14", "m3"], how="left", sort=False)
+        found += int(j["_in"].notna().sum())
+        kept += len(j)
+        for name, key in KNOWN.items():
+            got = j[j["key14"] == key]
+            if len(got):
+                known[name] = tuple(int(np.nan_to_num(got[c].max())) for c in counted)
+        writer.write_table(pa.table({"key14": pa.array(j["key14"].to_numpy(dtype=object), pa.string()),
+                                     "mass": pa.array(j["mass"].to_numpy(np.float64)),
+                                     **{c: pa.array(np.minimum(np.nan_to_num(j[c].to_numpy(np.float64)), 2**31 - 1).astype(np.int32)) for c in counted}},
+                                    schema=schema), row_group_size=row_group)
+
+    try:
+        for b in pf.iter_batches(batch_size=batch, columns=["key14", "mass", "cid"]):
+            f = b.to_pandas()
+            if not len(f):
+                continue
+            mass = f["mass"].to_numpy(np.float64)
+            if mass[0] < top - 1e-9 or (np.diff(mass) < -1e-9).any():
+                raise ValueError(f"{pubchem} is not sorted by mass")
+            top = float(mass[-1])
+            seen += len(f)
+            cid = f["cid"].to_numpy(np.int64)
+            f = f.assign(**{c: _take(v, cid) for c, v in extra.items()}).drop(columns="cid")
+            if carry is not None and len(carry):
+                f = pd.concat([carry, f], ignore_index=True)
+            cut = int(np.searchsorted(f["mass"].to_numpy(np.float64), top - 2e-3, side="left"))   # the last masses wait for the next rows
+            flush(f.iloc[:cut], top - 2e-3)
+            carry = f.iloc[cut:]
+            if seen % (10 * batch) < batch:
+                _log(f"{seen:,} compounds of the table, {structures:,} structures, {kept:,} rows of {Path(base).name} written", start)
+        flush(carry if carry is not None else pd.DataFrame({"key14": [], "mass": [], **{c: [] for c in extra}}), np.inf)
+    finally:
+        writer.close()
+    total = int(bf.metadata.num_rows)
+    words = {"sids": "deposits", "pmids": "articles", "syns": "names", "pats": "patents"}
+    info = {"base": Path(base).name, **extra_info, "columns": counted, "compounds": seen, "structures": structures, "kept": kept, "found": found,
+            "known": known, "seconds": round(time.time() - start, 1)}
+    print("ZDOCS " + ", ".join(f"{name}: " + " and ".join(f"{n:,} {words[c]}" for c, n in zip(counted, v)) for name, v in known.items()) if known
+          else "ZDOCS neither caffeine nor aspirin is in the table", flush=True)
+    if kept != total:
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(f"ZDOCS FAILED: {kept:,} rows written of the {total:,} of {Path(base).name}: nothing was kept")
+    if check and found < 0.9 * max(kept, 1):
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(f"ZDOCS FAILED: only {found:,} of the {kept:,} rows of {Path(base).name} found their structure in {Path(pubchem).name}: "
+                         "the table was built from another PubChem table; nothing was written")
+    for at, (c, path) in enumerate(zip(extra, (q for q in (syn, pat) if q)), 2):
+        if check and not any(v[at] >= KNOWN_EXTRA for v in known.values()):
+            tmp.unlink(missing_ok=True)
+            raise SystemExit(f"ZDOCS FAILED: {Path(path).name} gives caffeine and aspirin fewer than {KNOWN_EXTRA} {words[c]} ({known}): it is not "
+                             f"CID, tab, a text as the code reads it (first lines: {head(path)}); nothing was written")
+    tmp.replace(out)
+    print(f"ZDOCS table: the {kept:,} rows of {Path(base).name} with " + " and ".join(words[c] for c in extra) + f" ({found:,} found their structure among "
+          f"the {structures:,} of our PubChem table, {found / max(kept, 1):.1%}); {out.stat().st_size / 2**20:,.0f} MB in {out}", flush=True)
+    return info
+
+
 def read(path, masses, ppm: float = 12.0) -> pd.DataFrame:
     """The table's rows within `ppm` of any of `masses`, one per structure (key14, sids, pmids, and the counts of EXTRA the
     table has): only the row groups that overlap are read."""
@@ -310,8 +437,18 @@ def main() -> None:
     b.add_argument("--syn", default=None, help="CID-Synonym-filtered.gz: the column syns, a compound's names")
     b.add_argument("--pat", default=None, help="CID-Patent.gz: the column pats, the patents that name a compound")
     b.add_argument("--check", action="store_true", help="write nothing unless caffeine or aspirin are as documented as everyone knows")
+    e = sub.add_parser("extend")
+    e.add_argument("--base", required=True, help="docs.parquet: the table whose rows, deposits and articles are kept")
+    e.add_argument("--pubchem", required=True)
+    e.add_argument("--out", required=True)
+    e.add_argument("--syn", default=None, help="CID-Synonym-filtered.gz: the column syns, a compound's names")
+    e.add_argument("--pat", default=None, help="CID-Patent.gz: the column pats, the patents that name a compound")
+    e.add_argument("--check", action="store_true", help="write nothing unless the rows find their structures and caffeine or aspirin have names and patents")
     a = ap.parse_args()
-    build(a.sid, a.pmid, a.pubchem, a.out, check=a.check, syn=a.syn, pat=a.pat)
+    if a.what == "extend":
+        extend(a.base, a.pubchem, a.out, syn=a.syn, pat=a.pat, check=a.check)
+    else:
+        build(a.sid, a.pmid, a.pubchem, a.out, check=a.check, syn=a.syn, pat=a.pat)
 
 
 if __name__ == "__main__":

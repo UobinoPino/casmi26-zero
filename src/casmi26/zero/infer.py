@@ -840,7 +840,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
         docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0,
-        fr=None, sims=None, iso="", iso_w: float = 0.0, stack=None) -> dict:
+        fr=None, sims=None, iso="", iso_w: float = 0.0, stack=None, promo=None) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -898,6 +898,19 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         zstack.load(stack)
     elif stack:
         raise ValueError("--stack names the folder of the step stack: --after does not name it (like --after stack,fr325)")
+    promo_reads: list = []
+    if "promo" in after:                                      # (a pack without its promotion stops the run here, before any lane)
+        from casmi26.zero import promo as zpromo
+
+        promo = Path(promo) if promo else Path(pack)
+        promo_said = zpromo.load(promo)[1]
+        if (Path(pack) / "rank.json").exists():               # ... and one of another Phase 1 too
+            from casmi26.zero import gate as zgate
+
+            zpromo.same_phase1(promo_said, promo, zgate.mark(json.loads((Path(pack) / "rank.json").read_text())))
+        promo_reads = zpromo.reads(promo_said["features"])
+    elif promo:
+        raise ValueError("--promo names the folder of the step promo: --after does not name it (like --after promo,fr325)")
     if "fr325" in after:
         from casmi26.zero import fr325 as zfr
 
@@ -919,6 +932,18 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         raise ValueError("--docs-weight needs the table of the documentation (--docs docs.parquet, cluster/zero_docs.sh)")
     if "xdocs" in after and not docs_w:
         raise ValueError("the step xdocs of --after compares the documentation across the sets: it needs --docs-weight and --docs")
+    if "promo" in after:
+        if not docs_w:
+            raise ValueError("the step promo of --after compares the documentation across the sets: it needs --docs-weight and --docs")
+        if "np" in promo_reads and not {"K", "P"} <= set(np_w):
+            raise ValueError("the promotion of the step promo reads the NP-likeness of K's and P's candidates: it needs --np-weight for both sets")
+        import pyarrow.parquet as pq
+
+        table_has = pq.ParquetFile(docs).schema_arrow.names
+        lacks = [c for c in promo_reads if c in zdocs.MORE and zdocs.MORE[c] not in table_has]
+        if lacks:
+            raise ValueError(f"the promotion of the step promo reads {lacks} and the documentation's table {Path(docs).name} has no "
+                             f"{[zdocs.MORE[c] for c in lacks]}: it was fitted on the table with the names and the patents (cluster/zero_docs2.sh)")
     if (mass or docs_w or np_w or isdb_w) and which not in GATED:
         raise ValueError(f"--mass, --docs, --np and --isdb are for a list that goes through the gate ({', '.join(GATED)}), not {which}: they weigh "
                          "the gate's chances")
@@ -1478,7 +1503,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 t.loc[(t["set"] == kind).to_numpy(), "sc"] = v
             t["set_place"] = t.groupby("gid", sort=False)["sc"].rank(method="first", ascending=False)
             t["f_ranker"] = t["final"].to_numpy(np.float64)
-        if "xdocs" in after:                                  # the ranker's word inside every whole set, two ways: the step's conditions
+        if "xdocs" in after or "promo" in after:              # the ranker's word inside every whole set, two ways: the step's conditions
             t["set_z"], t["set_p"] = np.nan, np.nan           # (casmi26.zero.after.XDOCS_Z, XDOCS_P) read them of P's first candidate
             for kind, v in inside.items():
                 sel = (t["set"] == kind).to_numpy()
@@ -1571,6 +1596,9 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 found = zdocs.read(docs, np.unique(q[np.isfinite(q)]), zevid.DOCS_PPM)
                 pop = zdocs.of(found, t["key14"].to_numpy(dtype=object))
                 t["docs"] = np.where(t["set"].isin(zevid.DOCS_KINDS).to_numpy(), pop, np.nan)   # K and P only, as the bench: xdocs and the stack read it
+                if "promo" in after:                          # the counts apart, for the learned promotion (casmi26.zero.promo.COUNTS)
+                    for name, v in zdocs.more(found, t["key14"].to_numpy(dtype=object)).items():
+                        t[name] = np.where(t["set"].isin(zevid.DOCS_KINDS).to_numpy(), v, np.nan)
                 more, sets_said = {}, {}
                 for kind, w in docs_w.items():
                     if kind not in within:
@@ -1692,7 +1720,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
                                                 net_w=net_w or None, extlib=extlib, fr=fr, test=test,
                                                 **({"iso": iso, "iso_w": iso_w or None} if "iso" in after else {}),
-                                                **({"stack": stack} if "stack" in after else {}))
+                                                **({"stack": stack} if "stack" in after else {}),
+                                                **({"promo": promo} if "promo" in after else {}))
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise
@@ -1969,6 +1998,7 @@ def cli(argv=None) -> None:
     ap.add_argument("--isdb", default=None, help="the bank of casmi26.zero.isdb (ISDB-LOTUS, cluster/zero_isdb.sh)")
     ap.add_argument("--fr", default=None, help="the folder of the public FR 3-25 files (casmi26.zero.fr325), for --after ...,fr325")
     ap.add_argument("--stack", default=None, help="the folder of the step stack (stack.txt, stack.json of casmi26.zero.stack); left out: the pack")
+    ap.add_argument("--promo", default=None, help="the folder of the step promo (promo.txt, promo.json of casmi26.zero.promo); left out: the pack")
     ap.add_argument("--isdb-weight", type=float, default=0.0, help="the weight of ISDB-LOTUS inside the set K (0: not read)")
     ap.add_argument("--sim", action="append", default=[], help="NAME=STORE, once per simulator of the step iso (glacier=..., iceberg=...)")
     ap.add_argument("--iso", default="", help="the simulators the step iso of --after reads: glacier, iceberg, s or a combination like glacier+s")
@@ -1976,7 +2006,7 @@ def cli(argv=None) -> None:
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
         docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight,
-        fr=a.fr, sims=dict(x.split("=", 1) for x in a.sim), iso=a.iso, iso_w=a.iso_w, stack=a.stack)
+        fr=a.fr, sims=dict(x.split("=", 1) for x in a.sim), iso=a.iso, iso_w=a.iso_w, stack=a.stack, promo=a.promo)
 
 
 if __name__ == "__main__":

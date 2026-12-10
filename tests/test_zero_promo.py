@@ -113,7 +113,7 @@ def test_a_choice_made_blind_cannot_see_the_fold_it_is_read_on():
     assert not none.any() and set(said.values()) == {None}                   # no promotion is a setting too
 
 
-def grown(tmp_path, tau=0.5, cands=1, which="docs"):
+def grown(tmp_path, tau=0.5, cands=1, which="docs", counts=promo.COUNTS, phase1="abc"):
     """A model that promotes the far more documented candidate, written as the measure writes it."""
     rng = np.random.default_rng(0)
     n = 600
@@ -122,12 +122,12 @@ def grown(tmp_path, tau=0.5, cands=1, which="docs"):
     for c in promo.LIST:
         P[c] = rng.uniform(0, 3, n)
     y = (P["c_docs"] - P["f_docs"] > 3) & (P["c_docs"] > 6)
-    cols = promo.names(which)
+    cols = promo.names(which, counts)
     model = promo.grow(promo.design(P, cols), y.to_numpy(), np.ones(n), cols)
     tmp_path.mkdir(parents=True, exist_ok=True)
     model.save_model(str(tmp_path / "promo.txt"))
-    (tmp_path / "promo.json").write_text(json.dumps({"features": cols, "set": which, "counts": list(promo.COUNTS), "tau": tau, "cands": cands, "over": ["K"],
-                                                     "depth": 25, "phase1": "abc"}))
+    (tmp_path / "promo.json").write_text(json.dumps({"features": cols, "set": which, "counts": list(counts), "tau": tau, "cands": cands, "over": ["K"],
+                                                     "depth": 25, "phase1": phase1}))
     return model
 
 

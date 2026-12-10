@@ -71,6 +71,13 @@ from. Four kinds of evidence are left out by that, and each is a step here (casm
            the library recognises (XDOCS_LIB: the strongest match of the list, or the first candidate's own with
            XDOCS_LIB_BY 'first'). XDOCS_OVER names the sets whose first may be passed.
            It runs after stack and before libx.
+  promo    the same promotion, learned (casmi26.zero.promo): a small model fitted on the bench's lists out of fold says
+           whether a candidate of P among the first places goes over a first of K, from the documentation of the two
+           count by count, what each one's ranker said inside its set, the library's match, the NP-likeness, the gap in
+           the list; the candidate goes first when the model's chance is the one the fit chose or more. In place of
+           xdocs, not with it (named together, xdocs runs first and promo finds a first of P where it moved one). Its
+           files (promo.txt, promo.json) are in the pack, or in the folder --promo names; a promotion of another
+           Phase 1 is refused. It needs --docs, and --np when the model reads the NP-likeness. Before libx.
   fr325    the public notebooks' FR 3-25 (casmi26.zero.fr325): their FRNet scores how well every candidate's fragment graph
            explains the query's unprocessed peaks, and places 3 to 25 are ordered by -place + 3 x the score's z inside
            the list; places 1 and 2 never move. Their weights, pinned by hash; it runs last, after libx.
@@ -105,7 +112,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "stack", "xdocs", "libx", "iso", "fr325")       # the order they run in
+STEPS = ("keep1", "net", "adducts", "uniq", "synth", "swap", "d2", "lib", "stack", "xdocs", "promo", "libx", "iso", "fr325")       # the order they run in
 FLOOR = 1e-12       # the least probability a listed candidate is read with
 FIRM = 0.90         # a first place the library recognises this well never moves
 
@@ -1051,7 +1058,7 @@ def xdocs(lists: dict, t: float | None = XDOCS_T, pop: float | None = None, z: f
 def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, final: str = "final", procs: int = 1,
           failed: list | None = None, start: float | None = None, on_error=None, net_w: float | None = None,
           extlib=None, refs: Refs | None = None, fr=None, test=None, scorer=None, iso=None, iso_w: float | None = None,
-          stack=None) -> tuple[dict, dict]:
+          stack=None, promo=None) -> tuple[dict, dict]:
     """The lists ({molecule: frame in the gate's order}) through the steps named: the same frames with their rows in the new
     order, and what each step did. A step that breaks as a whole leaves the lists as they were before it and is named in
     the second value (on_error(step, err) is called; with none, the error is raised). net_w: the weight of the step net
@@ -1060,14 +1067,15 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
     (scorer: one already made). iso, after libx and before fr325: the isomers of a list's first, from the place 2 on,
     ordered again by the similarity of the simulators named (casmi26.zero.isosim: 'glacier', 'glacier+s', ...; the lists
     carry their columns) with the weight iso_w (None or 0: casmi26.zero.isosim.SHIP_W). stack, before libx: the first
-    places through the model of the folder `stack` (None: the pack's own; casmi26.zero.stack)."""
+    places through the model of the folder `stack` (None: the pack's own; casmi26.zero.stack). promo, after xdocs: the
+    learned promotion of the folder `promo` (None: the pack's own; casmi26.zero.promo)."""
     steps = parse(steps)
     net_w = check_net_w(net_w, steps)
     state = State(lists, final)
     first0 = {i: (state.key[i][0] if state.key[i] else None) for i in state.ids}
     info: dict = {"steps": list(steps), "failed_steps": []}
     for step in steps:
-        if step in ("stack", "xdocs", "libx", "iso", "fr325"):
+        if step in ("stack", "xdocs", "promo", "libx", "iso", "fr325"):
             continue
         keep = ({i: s.copy() for i, s in state.score.items()}, {i: o.copy() for i, o in state.order.items()})
         try:
@@ -1123,6 +1131,23 @@ def apply(steps, lists: dict, store, pack, adduct_names: list, n_adducts: int, f
             if on_error is None:
                 raise
             on_error("xdocs", err)
+    if "promo" in steps:
+        from casmi26.zero import promo as zpromo
+
+        try:
+            mark = None
+            if pack is not None and (Path(pack) / "rank.json").exists():
+                from casmi26.zero import gate as zgate
+
+                mark = zgate.mark(json.loads((Path(pack) / "rank.json").read_text()))
+            out, info["promo"] = zpromo.apply(out, promo if promo is not None else pack, mark, procs)
+            _say("after promo: done", start)
+        except Exception as err:  # noqa: BLE001
+            info["failed_steps"].append("promo")
+            info["promo"] = {"error": f"{type(err).__name__}: {err}"}
+            if on_error is None:
+                raise
+            on_error("promo", err)
     if "libx" in steps:
         try:
             out, info["libx"] = libx(out, store, refs if refs is not None else refs_of(pack, extlib))
@@ -1209,6 +1234,10 @@ def lines(info: dict) -> list[str]:
             from casmi26.zero import stack as zstack
 
             out.append(zstack.lines(d))
+        elif step == "promo":
+            from casmi26.zero import promo as zpromo
+
+            out.append(zpromo.lines(d))
         elif step == "xdocs":
             asks = ([f"more documented by more than {d['t']:g}"] if d.get("t") is not None else []) + [
                 f"{what} {d[k]:g} or more" for k, what in (("pop", "its own documentation"), ("z", "its z-score in its set"), ("p", "its chance in its set"))

@@ -405,12 +405,12 @@ def test_the_training_files_synthetic_compounds_go_to_the_end(tmp_path):
 
 def test_the_steps_named_and_their_order():
     assert after.parse("synth, net") == ("net", "synth") and after.parse(["uniq", "adducts"]) == ("adducts", "uniq")
-    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,iso,fr325,stack,xdocs") == after.STEPS and after.parse("net,net") == ("net",)
-    assert after.parse("libx,xdocs,stack") == ("stack", "xdocs", "libx")
+    assert after.parse("lib,net,adducts,uniq,synth,swap,d2,keep1,libx,iso,fr325,promo,stack,xdocs") == after.STEPS and after.parse("net,net") == ("net",)
+    assert after.parse("libx,xdocs,stack") == ("stack", "xdocs", "libx") and after.parse("fr325,iso,promo,xdocs") == ("xdocs", "promo", "iso", "fr325")
     assert after.parse("libx,lib") == ("lib", "libx") and after.parse("fr325,libx,stack") == ("stack", "libx", "fr325")
     assert after.parse("") == () and after.parse(None) == () and after.parse(()) == ()
     assert after.parse("lib,swap,d2,synth,keep1") == ("keep1", "synth", "swap", "d2", "lib")
-    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, xdocs, libx, iso, fr325, not \\['sink'\\]"):
+    with pytest.raises(ValueError, match="--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, xdocs, promo, libx, iso, fr325, not \\['sink'\\]"):
         after.parse("net,sink")
 
 
@@ -731,3 +731,52 @@ def test_xdocs_asks_what_the_public_promotion_asks_when_told(tmp_path, monkeypat
     a = xdlab.marks(pd.DataFrame({"sid": [0, 0, 0, 1, 1, 2], "sc": [1.5, -0.2, 0.3, 2.0, 2.0, np.nan]}))
     z2, q2 = after.inside_marks(a["sid"].to_numpy(), a["sc"].to_numpy())
     assert np.allclose(a["sc_z"], z2, equal_nan=True) and np.allclose(a["sc_p"], q2, equal_nan=True)
+
+
+def test_promo_is_the_learned_promotion_through_apply(tmp_path):
+    """The step promo: the promotion of casmi26.zero.promo, from the folder named or from the pack, of the pack's own
+    Phase 1 only; one that breaks leaves the lists as they were."""
+    from test_zero_promo import grown
+
+    from casmi26.zero import gate as zgate
+
+    def made():
+        lists = {0: a_list([("k1", 0.5, "K"), ("k2", 0.2, "K"), ("p1", 0.1, "P"), ("p2", 0.05, "P")]),   # P's first far more documented: moved
+                 1: a_list([("k1", 0.5, "K"), ("p1", 0.1, "P")]),                                       # a small lead: stays
+                 2: a_list([("p1", 0.5, "P"), ("k1", 0.1, "K")]),                                       # the first is of P: stays
+                 3: a_list([("k1", 0.5, "K"), ("k2", 0.1, "K")])}                                       # no candidate of P
+        for g, docs in zip(lists.values(), ([1.0, 9.0, 9.5, 0.0], [8.0, 9.0], [9.0, 0.0], [0.0, 0.0])):
+            g["docs"] = docs
+        return lists
+
+    grown(tmp_path / "m")
+    out, info = after.apply("promo", made(), None, tmp_path, ADDUCTS, N_TEST, promo=tmp_path / "m")
+    assert order(out) == {0: ["p1", "k1", "k2", "p2"], 1: ["k1", "p1"], 2: ["p1", "k1"], 3: ["k1", "k2"]}
+    d = info["promo"]
+    assert (d["lists"], d["with_p"], d["moved"], d["deeper"]) == (4, 2, 1, 0) and info["firsts_changed"] == 1 and info["lists_changed"] == 1
+    assert [x for x in after.lines(info) if x.startswith("ZINFER after promo: 2 of 4 lists have a first of K and a candidate of P")]
+    # after xdocs (which here moves the lists 0 and 1 itself: promo finds a first of P there) and before the others
+    both, info2 = after.apply("promo,xdocs", made(), None, tmp_path, ADDUCTS, N_TEST, promo=tmp_path / "m")
+    assert info2["steps"] == ["xdocs", "promo"] and order(both) == {**order(out), 1: ["p1", "k1"]}
+    assert info2["xdocs"]["moved"] == 2 and (info2["promo"]["with_p"], info2["promo"]["moved"]) == (0, 0)
+    # left out, the folder is the pack's; the pack's own Phase 1 only
+    with pytest.raises(FileNotFoundError, match="no promotion in"):
+        after.apply("promo", made(), None, tmp_path, ADDUCTS, N_TEST)
+    pack = tmp_path / "pack"
+    grown(pack)
+    report = {"kaggle": {"K": 1}, "temperature": 1.0, "features": ["a"], "rounds": [3], "final_rounds": 3}
+    (pack / "rank.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="is of another Phase 1 than the pack's"):
+        after.apply("promo", made(), None, pack, ADDUCTS, N_TEST)
+    info3 = json.loads((pack / "promo.json").read_text())
+    (pack / "promo.json").write_text(json.dumps({**info3, "phase1": zgate.mark(report)}))
+    assert order(after.apply("promo", made(), None, pack, ADDUCTS, N_TEST)[0]) == order(out)
+    # a step that breaks leaves the lists as they were, and the log says so
+    seen = []
+    bare = made()
+    for g in bare.values():
+        del g["docs"]
+    kept, info4 = after.apply("promo", bare, None, pack, ADDUCTS, N_TEST, on_error=lambda step, err: seen.append(step))
+    assert order(kept) == order(bare) and seen == ["promo"] and info4["failed_steps"] == ["promo"]
+    assert after.lines(info4)[0].startswith("ZINFER after promo: FAILED (ValueError: the promotion reads ['docs']")
+

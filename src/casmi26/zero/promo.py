@@ -314,13 +314,19 @@ def load(folder) -> tuple:
     return lgb.Booster(model_file=str(folder / "promo.txt")), info
 
 
+def same_phase1(info: dict, folder, mark: str | None) -> None:
+    """ValueError when the promotion (promo.json) is of another Phase 1 than the one `mark` tells (casmi26.zero.gate.mark;
+    None: not asked)."""
+    if mark is not None and info.get("phase1") and info["phase1"] != mark and not info.get("any_phase1"):
+        raise ValueError(f"the promotion of {folder} is of another Phase 1 than the pack's ({info['phase1']}, the pack's is {mark}): "
+                         "bash cluster/zero_promo.sh --submit on the pack's own run")
+
+
 def apply(lists: dict, folder, mark: str | None = None, procs: int = 1) -> tuple[dict, dict]:
     """The lists ({molecule: frame in its order}) with the candidate of P the promotion of `folder` takes put first, the
     others one place down. mark: casmi26.zero.gate.mark of the pack's Phase 1; a promotion of another is refused."""
     model, info = load(folder)
-    if mark is not None and info.get("phase1") and info["phase1"] != mark and not info.get("any_phase1"):
-        raise ValueError(f"the promotion of {folder} is of another Phase 1 than the pack's ({info['phase1']}, the pack's is {mark}): "
-                         "bash cluster/zero_promo.sh --submit on the pack's own run")
+    same_phase1(info, folder, mark)
     cols, tau = list(info["features"]), float(info["tau"])
     P, li, at = pairs_of(lists, tuple(info.get("over") or OVER), int(info.get("depth", DEPTH)), int(info.get("cands", 1)), procs)
     out = dict(lists)

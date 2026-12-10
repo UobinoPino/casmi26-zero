@@ -14,6 +14,9 @@
 # out from the start. ZDOCS_UPLOAD=1 uploads the table to Kaggle as the private dataset <account>/casmi26-zero-docs2
 # (not by default: the kernel reads it only once the promotion goes into a pack). A table that is there is not built
 # again (ZDOCS_AGAIN=1 builds it again).
+# When docs.parquet is there (next to the table, or ZDOCS2_BASE=FILE), its rows, deposits and articles are kept as they are
+# and only the names and the patents are downloaded and counted (casmi26.zero.docs extend): CID-SID.gz and CID-PMID.gz
+# are not asked of the site again. ZDOCS2_FULL=1 counts all four files anew.
 # The lines to read: grep -hE "ZDOCS|FAILED" $(ls -t $CASMI_RESULTS/logs/zdocs2.*.log | head -1)
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -33,7 +36,7 @@ if [ "${1:-}" = "--submit" ]; then
   fi
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the PubChem table is on $node: the job is queued there"; }
-  for v in ZERO_DB ZERO_RAW ZERO_DOCS ZERO_PUBCHEM_URL ZDOCS_UPLOAD ZDOCS_AGAIN ZDOCS_CHECK ZDOCS2_SKIP; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZERO_DB ZERO_RAW ZERO_DOCS ZERO_PUBCHEM_URL ZDOCS_UPLOAD ZDOCS_AGAIN ZDOCS_CHECK ZDOCS2_SKIP ZDOCS2_BASE ZDOCS2_FULL; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zdocs2 --cpus 8 --mem 48 --hours 8 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_docs2.sh
 fi
@@ -73,8 +76,19 @@ if [ -s "$OUT/docs2.parquet" ] && [ "${ZDOCS_AGAIN:-0}" != 1 ]; then
   echo "ZDOCS2 the table is there already: kept ($(mb "$(wc -c < "$OUT/docs2.parquet")"); ZDOCS_AGAIN=1 builds it again)"
 else
   zero_env || { echo "ZDOCS2 FAILED: the environment could not be built on $(hostname)"; exit 1; }
-  get "$PC/CID-SID.gz" "$RAW/CID-SID.gz" || { echo "ZDOCS2 FAILED: CID-SID.gz"; exit 1; }
-  get "$PC/CID-PMID.gz" "$RAW/CID-PMID.gz" || { echo "ZDOCS2 FAILED: CID-PMID.gz"; exit 1; }
+  base=""
+  if [ "${ZDOCS2_FULL:-0}" != 1 ]; then                     # the table of the two counts, when it is there: its rows are kept
+    for f in ${ZDOCS2_BASE:+"$ZDOCS2_BASE"} "$OUT/docs.parquet" "$CASMI_RESULTS/zero/docs/docs.parquet" "/scratch_local/$USER/zero-docs/docs.parquet"; do
+      [ -s "$f" ] && { base="$f"; break; }
+    done
+    [ -z "${ZDOCS2_BASE:-}" ] || [ "$base" = "$ZDOCS2_BASE" ] || { echo "ZDOCS2 FAILED: ZDOCS2_BASE=$ZDOCS2_BASE is not there"; exit 2; }
+  fi
+  if [ -n "$base" ]; then
+    echo "ZDOCS2 from $base: its rows, deposits and articles are kept; only the names and the patents are downloaded (ZDOCS2_FULL=1 counts all four files anew)"
+  else
+    get "$PC/CID-SID.gz" "$RAW/CID-SID.gz" || { echo "ZDOCS2 FAILED: CID-SID.gz"; exit 1; }
+    get "$PC/CID-PMID.gz" "$RAW/CID-PMID.gz" || { echo "ZDOCS2 FAILED: CID-PMID.gz"; exit 1; }
+  fi
   more=()
   for pair in "syn:CID-Synonym-filtered.gz" "pat:CID-Patent.gz"; do
     flag="${pair%%:*}"; name="${pair#*:}"
@@ -94,7 +108,13 @@ sys.exit(0 if first and all(len(x.split('\t')) >= 2 and x.split('\t')[0].strip()
   done
   rm -f "$OUT/docs2.parquet.tmp"
   check="--check"; [ "${ZDOCS_CHECK:-1}" = 0 ] && check=""   # (0: a rehearsal on a table without caffeine)
-  "$ZPY" -m casmi26.zero.docs build --sid "$RAW/CID-SID.gz" --pmid "$RAW/CID-PMID.gz" --pubchem "$pc" --out "$OUT/docs2.parquet.tmp" \
+  if [ -n "$base" ]; then
+    [ "${#more[@]}" -gt 0 ] || { echo "ZDOCS2 FAILED: neither the names nor the patents could be read: there is nothing to add to $base (the downloads stay in $RAW)"; exit 1; }
+    how=(extend --base "$base")
+  else
+    how=(build --sid "$RAW/CID-SID.gz" --pmid "$RAW/CID-PMID.gz")
+  fi
+  "$ZPY" -m casmi26.zero.docs "${how[@]}" --pubchem "$pc" --out "$OUT/docs2.parquet.tmp" \
     ${more[@]+"${more[@]}"} $check \
     && mv "$OUT/docs2.parquet.tmp" "$OUT/docs2.parquet" || { rm -f "$OUT/docs2.parquet.tmp"; echo "ZDOCS2 FAILED: the table was not built (the downloads stay in $RAW; ZDOCS2_SKIP=pat or syn leaves a file out)"; exit 1; }
   rm -f "$RAW/CID-SID.gz" "$RAW/CID-PMID.gz" "$RAW/CID-Synonym-filtered.gz" "$RAW/CID-Patent.gz"
