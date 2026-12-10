@@ -840,7 +840,7 @@ def mass_facts(store: Store, n: int, qmass: np.ndarray, lists: dict, t: pd.DataF
 def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limit: int = 0, errors: str = "molecule",
         device: str | None = None, enveda: bool = True, hours: float = 0.0, writings=None, after=(), mass: float = 0.0,
         docs=None, docs_weight=None, np_weight=None, net_w: float = 0.0, extlib=None, isdb=None, isdb_weight: float = 0.0,
-        fr=None, sims=None, iso="", iso_w: float = 0.0) -> dict:
+        fr=None, sims=None, iso="", iso_w: float = 0.0, stack=None) -> dict:
     """hours: the time the run may take, from now (0: all it needs); the module's text says what is cut when it is short.
     after: steps of casmi26.zero.after ('net,uniq', 'adducts,synth', ...) that order the finished lists again by evidence
     no ranker reads; the list as the gate left it is then written next to the submission (submission_before.csv), and a
@@ -891,6 +891,13 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         raise ValueError("--iso and --iso-w are for the step iso of --after (like --after libx,iso --iso glacier)")
     else:
         sims = {}
+    if "stack" in after:                                      # (a pack without its stack stops the run here, before any lane)
+        from casmi26.zero import stack as zstack
+
+        stack = Path(stack) if stack else Path(pack)
+        zstack.load(stack)
+    elif stack:
+        raise ValueError("--stack names the folder of the step stack: --after does not name it (like --after stack,fr325)")
     if "fr325" in after:
         from casmi26.zero import fr325 as zfr
 
@@ -1668,7 +1675,8 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             marked = zafter.mark_gate_first(lists, bare) if "keep1" in after else lists   # keep1: the gate's first, before the evidence
             final, info["after"] = zafter.apply(after, marked, store, pack, ADDUCTS, N_TEST_ADDUCTS, "final", procs, failed, start, broke,
                                                 net_w=net_w or None, extlib=extlib, fr=fr, test=test,
-                                                **({"iso": iso, "iso_w": iso_w or None} if "iso" in after else {}))
+                                                **({"iso": iso, "iso_w": iso_w or None} if "iso" in after else {}),
+                                                **({"stack": stack} if "stack" in after else {}))
         except Exception as err:  # noqa: BLE001
             if errors == "raise":
                 raise
@@ -1944,6 +1952,7 @@ def cli(argv=None) -> None:
     ap.add_argument("--extlib", default=None, help="the folder of casmi26.zero.extlib: public libraries outside the training file")
     ap.add_argument("--isdb", default=None, help="the bank of casmi26.zero.isdb (ISDB-LOTUS, cluster/zero_isdb.sh)")
     ap.add_argument("--fr", default=None, help="the folder of the public FR 3-25 files (casmi26.zero.fr325), for --after ...,fr325")
+    ap.add_argument("--stack", default=None, help="the folder of the step stack (stack.txt, stack.json of casmi26.zero.stack); left out: the pack")
     ap.add_argument("--isdb-weight", type=float, default=0.0, help="the weight of ISDB-LOTUS inside the set K (0: not read)")
     ap.add_argument("--sim", action="append", default=[], help="NAME=STORE, once per simulator of the step iso (glacier=..., iceberg=...)")
     ap.add_argument("--iso", default="", help="the simulators the step iso of --after reads: glacier, iceberg, s or a combination like glacier+s")
@@ -1951,7 +1960,7 @@ def cli(argv=None) -> None:
     a = ap.parse_args(argv)
     run(a.test, a.pack, a.out, a.pubchem, a.which, a.procs, a.limit, a.errors, a.device, hours=a.hours, writings=a.writings, after=a.after, mass=a.mass, docs=a.docs,
         docs_weight=a.docs_weight, np_weight=a.np_weight, net_w=a.net_w, extlib=a.extlib, isdb=a.isdb, isdb_weight=a.isdb_weight,
-        fr=a.fr, sims=dict(x.split("=", 1) for x in a.sim), iso=a.iso, iso_w=a.iso_w)
+        fr=a.fr, sims=dict(x.split("=", 1) for x in a.sim), iso=a.iso, iso_w=a.iso_w, stack=a.stack)
 
 
 if __name__ == "__main__":

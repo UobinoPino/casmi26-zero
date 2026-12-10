@@ -48,7 +48,7 @@
 #               ordering places 3 to 25 again, places 1 and 2 fixed; the kernel attaches their public dataset, whose
 #               id ZERO_FR_DATASET=OWNER/casmi26-fr3to25-clean names), or --after libx,iso (iso after libx: the isomers
 #               of the first, from the place 2 on, ordered again by the simulators of --iso). Their letters: k, n, a, u,
-#               s, sw, d2, l, lx, o (iso, followed by its simulators' letters: g glacier, b iceberg, s S3), fr.
+#               s, sw, d2, l, st (stack: the second stage of casmi26.zero.stack, whose files the pack holds), lx, o (iso, followed by its simulators' letters: g glacier, b iceberg, s S3), fr.
 #   --iso SIMS  the simulators of the step iso: glacier (the default), iceberg, s, or a combination like glacier+s;
 #               the kernel attaches casmi26-zero-glacier and casmi26-zero-iceberg as named, which ZSIMUP=glacier (or
 #               iceberg) bash cluster/zero_simup.sh --submit uploads. --iso-w W: their weight (default 5, the bench's).
@@ -170,10 +170,10 @@ if [[ -n "$AFTER" ]]; then
   [[ "$LIST" != gen && "$LIST" != chain4g ]] || { echo "--after is for a list casmi26.zero.infer writes whole: not gen, not chain4g"; exit 2; }
   asked=",$AFTER,"; AFTER=""
   for s in ${asked//,/ }; do
-    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib|libx|iso|fr325) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, iso, fr325 (like net,uniq), not '$s'"; exit 2 ;; esac
+    case "$s" in keep1|net|adducts|uniq|synth|swap|d2|lib|stack|libx|iso|fr325) ;; *) echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, libx, iso, fr325 (like net,uniq), not '$s'"; exit 2 ;; esac
   done
-  for s in keep1 net adducts uniq synth swap d2 lib libx iso fr325; do
-    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; libx) tag=lx ;; fr325) tag=fr ;; iso) tag=o ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
+  for s in keep1 net adducts uniq synth swap d2 lib stack libx iso fr325; do
+    case "$s" in swap) tag=sw ;; d2) tag=d2 ;; libx) tag=lx ;; fr325) tag=fr ;; iso) tag=o ;; stack) tag=st ;; *) tag="${s:0:1}" ;; esac      # (swap and synth share their first letter)
     if [[ "$asked" == *",$s,"* ]]; then
       AFTER="${AFTER:+$AFTER,}$s"; ATAG="$ATAG$tag"
       if [[ "$s" == iso ]]; then                               # the simulators, in their order, and their letters
@@ -185,7 +185,7 @@ if [[ -n "$AFTER" ]]; then
       fi
     fi
   done
-  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, libx, iso, fr325 (like net,uniq)"; exit 2; }
+  [[ -n "$AFTER" ]] || { echo "--after names steps among keep1, net, adducts, uniq, synth, swap, d2, lib, stack, libx, iso, fr325 (like net,uniq)"; exit 2; }
 fi
 if [[ ",$AFTER," != *,iso,* ]] && [[ -n "$ISO" || -n "$ISOW" ]]; then echo "--iso and --iso-w are for the step iso: --after does not name it (like --after libx,iso --iso glacier)"; exit 2; fi
 ISOW_PY=0.0
