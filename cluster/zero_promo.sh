@@ -18,6 +18,8 @@
 # ZPROMO_NP=0.5,1,1.5,2,3   the NP-likeness at every weight: the lists alone and with the promotion fitted again on each,
 #                     the weight chosen blind both ways; the model written is the one of the weight chosen (its promo.json
 #                     says it: the kernel then needs --np that weight). Up to 5 h; give it a ZPROMO_TAG (like np)
+# ZPROMO_NP_ONLY=1    with ZPROMO_NP: the lists alone at every weight, no promotion fitted, nothing written but the lines
+#                     (promo_np_lines.txt): minutes, not hours
 # ZPROMO_KEEP=1       no measure: the model already in the results' folder is the one put in the pack
 # ZPROMO_PACK=1       copies promo.txt and promo.json into the run's pack (zero/pack-RUN), where the kernel's step promo
 #                     (--after promo) finds them; only into a pack of the same Phase 1
@@ -36,7 +38,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the measure is queued there"; }
-  for v in ZENC_RUN ZERRS_GATE ZERRS_PACK ZEVID_DOCS ZPROMO_TAG ZPROMO_KEEP ZPROMO_PACK ZPROMO_FOR ZPROMO_ANY ZPROMO_UPLOAD ZPROMO_NP; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZERRS_GATE ZERRS_PACK ZEVID_DOCS ZPROMO_TAG ZPROMO_KEEP ZPROMO_PACK ZPROMO_FOR ZPROMO_ANY ZPROMO_UPLOAD ZPROMO_NP ZPROMO_NP_ONLY; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   hours=2; [ -n "${ZPROMO_NP:-}" ] && hours=5
   exec bash "$here/submit.sh" --name zpromo --cpus 28 --mem 64 --hours "$hours" --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_promo.sh
@@ -84,8 +86,9 @@ echo "[$(date -Is)] zero_promo on $(hostname): $P cores, Phase 1 in $R, the docu
 zero_env || { echo "ZPROMO FAILED: the environment could not be built on $(hostname)"; exit 1; }
 mkdir -p "$O"
 "$ZPY" -m casmi26.zero.promo --rank "$R" --folds "$F" --lanes "$B" --out "$O" --docs "$docs" --procs "$P" \
-  ${gate:+--gate "$gate"} ${npw:+--np-weights "$npw"} $([ "${ZPROMO_ANY:-0}" = 1 ] && echo --any-phase1) || { echo "ZPROMO FAILED: the measure"; exit 1; }
+  ${gate:+--gate "$gate"} ${npw:+--np-weights "$npw"} $([ "${ZPROMO_NP_ONLY:-0}" = 1 ] && echo --np-only) $([ "${ZPROMO_ANY:-0}" = 1 ] && echo --any-phase1) || { echo "ZPROMO FAILED: the measure"; exit 1; }
 echo "ZPROMO results: $O"
+[ "${ZPROMO_NP_ONLY:-0}" = 1 ] && { echo "[$(date -Is)] zero_promo done (the NP-likeness alone: nothing for the pack)"; exit 0; }
 fi
 
 # ---- into the pack, when asked and when it is of this Phase 1 (or ZPROMO_ANY=1 says another may take it)

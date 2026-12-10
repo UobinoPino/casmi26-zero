@@ -274,3 +274,14 @@ def test_the_weight_of_the_np_likeness_and_its_choice(chain, capsys):  # noqa: F
         assert info["np_w"] == res["np_w"] == (res["joint_open"] if res["np_moves"] else 1.0) and info["cands"] == 3
     with pytest.raises(SystemExit, match="are above 0"):
         promo.sweep(made, folds, tmp / "bench", tmp / "promo_np0", docs_f, [0.0], procs=2, rounds=20)
+
+
+def test_the_np_likeness_alone(chain):  # noqa: F811
+    tmp, folds = chain["tmp"], chain["w"]["folds"]
+    made = tmp / "rank"
+    docs_f = tmp / "promo_docs_np.parquet"
+    if not docs_f.exists() or not (made / "rank.json").exists():
+        pytest.skip("made by test_the_weight_of_the_np_likeness_and_its_choice")
+    res = promo.sweep(made, folds, tmp / "bench", tmp / "promo_np_only", docs_f, [0.5, 2.0], procs=2, rounds=20, only_np=True)
+    assert res["weights"] == [0.5, 1.0, 2.0] and not res["written"] and res["alone_open"] in res["weights"]
+    assert (tmp / "promo_np_only" / "promo_np_lines.txt").exists() and not (tmp / "promo_np_only" / "promo.txt").exists()

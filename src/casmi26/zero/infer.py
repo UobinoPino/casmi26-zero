@@ -938,9 +938,12 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
         if "np" in promo_reads and not {"K", "P"} <= set(np_w):
             raise ValueError("the promotion of the step promo reads the NP-likeness of K's and P's candidates: it needs --np-weight for both sets")
         fitted = float(promo_said.get("np_w", 1.0))           # (before it was said: the bench's lists of 10 Dec, np 1)
-        if any(abs(float(np_w.get(k, 0.0)) - fitted) > 1e-9 for k in ("K", "P", "D")):
+        if not np_w:
             raise ValueError(f"the promotion of the step promo was fitted on lists with the NP-likeness at {fitted:g} in every set: it needs "
-                             f"--np-weight {fitted:g}, not {np_w or 'none'}")
+                             f"--np-weight {fitted:g}, not none")
+        if any(abs(float(np_w.get(k, 0.0)) - fitted) > 1e-9 for k in ("K", "P", "D")):   # asked: said, not refused
+            print(f"ZINFER NOTE: the promotion of the step promo was fitted on lists with the NP-likeness at {fitted:g}; these lists weigh it "
+                  f"at {np_w}: the gap and the order it reads are not the ones it learned", flush=True)
         import pyarrow.parquet as pq
 
         table_has = pq.ParquetFile(docs).schema_arrow.names

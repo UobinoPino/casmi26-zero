@@ -1014,9 +1014,6 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
         infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=table_d, docs_weight="2", after="promo", promo=tmp / "promo_docs",
                   errors="raise", **how)                                  # the bench's lists weigh the NP-likeness in: so must the kernel's
     grown(tmp / "promo_np2", tau=0.05, phase1=mark, np_w=2.0)
-    with pytest.raises(ValueError, match="at 2 in every set: it needs --np-weight 2"):
-        infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=table_d, docs_weight="2", np_weight="P:2,K:2", after="promo",
-                  promo=tmp / "promo_np2", errors="raise", **how)
     assert not (tmp / "e_bad").exists()
     pr = infer.run(test, pack, tmp / "e_promo" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", after="promo",
                    promo=tmp / "promo_docs", errors="raise", **how)

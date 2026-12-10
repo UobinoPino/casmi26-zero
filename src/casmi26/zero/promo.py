@@ -625,8 +625,9 @@ def pick_weight(gain: dict, ref: float, held: list, floor: float = FLOOR) -> tup
 
 
 def sweep(rank_dir, folds, lanes, out, docs, ws, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False,
-          cands: int = CANDS[-1]) -> dict:
-    """The NP-likeness at every weight of `ws` and the learned promotion fitted again on each (the module's text)."""
+          cands: int = CANDS[-1], only_np: bool = False) -> dict:
+    """The NP-likeness at every weight of `ws` and the learned promotion fitted again on each (the module's text).
+    only_np: the lists alone, no promotion fitted and nothing written but the lines."""
     from casmi26.zero import rank
 
     start = time.time()
@@ -660,6 +661,14 @@ def sweep(rank_dir, folds, lanes, out, docs, ws, procs: int = 1, chain=None, rou
         fl = L["fold"].to_numpy(np.int64)
         lists[w] = {r: {k: board(r_, r, only=fl == k) for k in held} for r in errs.READ}
         whole = {r: board(r_, r) for r in errs.READ}
+        if only_np:
+            promo_g[w] = {r: {k: 0.0 for k in held} for r in errs.READ}
+            total[w] = lists[w]
+            per[w] = {"board": whole}
+            say(f"np {w:g}: the lists alone, board " + ", ".join(f"{r} {whole[r]:.4f}" for r in errs.READ) + " | by world: " + " | ".join(
+                f"{r} " + " ".join(f"{k} {v:.3f}" for k, v in board.worlds(r_, r).items()) for r in errs.READ))
+            _log(f"np {w:g} done", start)
+            continue
         lab, take, chose, scores, top, kept = _learned(L, a, board, held, cands, have, procs, rounds)
         ef = lab.E["fold"].to_numpy(np.int64)
         promo_g[w] = {r: {k: float(lab.dw[r][take & (ef == k)].sum()) for k in held} for r in errs.READ}
@@ -674,8 +683,8 @@ def sweep(rank_dir, folds, lanes, out, docs, ws, procs: int = 1, chain=None, rou
     for w in ws:
         dl = {r: sum(lists[w][r].values()) - sum(lists[ref][r].values()) for r in errs.READ}
         dt = {r: sum(total[w][r].values()) - sum(lists[ref][r].values()) for r in errs.READ}
-        say(f"np {w:g}: the lists alone gold {dl['gold']:+.4f}, silver {dl['silver']:+.4f} | with their promotion (blind) gold {dt['gold']:+.4f}, "
-            f"silver {dt['silver']:+.4f}")
+        say(f"np {w:g}: the lists alone gold {dl['gold']:+.4f}, silver {dl['silver']:+.4f}" + ("" if only_np else
+            f" | with their promotion (blind) gold {dt['gold']:+.4f}, silver {dt['silver']:+.4f}"))
     res: dict = {"rank": str(rank_dir), "gate": told, "weights": ws, "ref": ref, "folds": held, "cands": int(cands), "counts": have,
                  "per": {str(w): {k: v for k, v in per[w].items() if k != "kept"} for w in ws}}
 
@@ -683,6 +692,17 @@ def sweep(rank_dir, folds, lanes, out, docs, ws, procs: int = 1, chain=None, rou
         return {r: float(sum(gain[chosen[k]][r][k] - base[r][k] for k in held)) for r in errs.READ}
 
     alone_k, alone_open = pick_weight(lists, ref, held)
+    if only_np:
+        alone = blind_read(lists, lists[ref], alone_k)
+        say("== the choice of the weight, the lists alone (no promotion)")
+        say(f"blind (chosen on the other folds, read on the held one): gold {alone['gold']:+.4f}, silver {alone['silver']:+.4f} against np {ref:g} | by fold: "
+            + "; ".join(f"{k}: {w:g}" for k, w in alone_k.items()))
+        say(f"open (chosen on every fold): np {alone_open:g}")
+        res.update(alone_blind=alone, alone_by_fold=alone_k, alone_open=alone_open, written=False)
+        say(f"done in {time.time() - start:.0f}s")
+        (out / "promo_np_lines.txt").write_text("\n".join(said) + "\n")
+        (out / "promo_np.json").write_text(json.dumps(res, indent=1, default=_plain))
+        return res
     joint_k, joint_open = pick_weight(total, ref, held)
     alone = blind_read(lists, lists[ref], alone_k)
     joint = blind_read(total, lists[ref], joint_k)
@@ -730,6 +750,7 @@ def main(argv=None) -> None:
     ap.add_argument("--gate", default=None, help="BY:STRENGTH (columns:0.5, rankers:1, ...), as casmi26.zero.errs; left out: the constants of rank.json")
     ap.add_argument("--any-phase1", action="store_true", help="the promotion may be applied to the lists of a pack of another Phase 1")
     ap.add_argument("--np-weights", default=None, help="W1,W2,...: the NP-likeness at every weight, with the promotion fitted again on each")
+    ap.add_argument("--np-only", action="store_true", help="with --np-weights: the lists alone, no promotion fitted, nothing written but the lines")
     ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
     chain = None
@@ -743,7 +764,7 @@ def main(argv=None) -> None:
             ws = [float(x) for x in a.np_weights.split(",") if x.strip()]
         except ValueError:
             raise SystemExit(f"ZPROMO FAILED: --np-weights is W1,W2,... like 0.5,1,2, not {a.np_weights}") from None
-        sweep(a.rank, a.folds, a.lanes, a.out, a.docs, ws, a.procs, chain, any_phase1=a.any_phase1)
+        sweep(a.rank, a.folds, a.lanes, a.out, a.docs, ws, a.procs, chain, any_phase1=a.any_phase1, only_np=a.np_only)
     else:
         run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, chain, any_phase1=a.any_phase1)
 
