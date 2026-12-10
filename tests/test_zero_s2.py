@@ -615,6 +615,51 @@ def third(simulated, second):  # noqa: F811
     return {"fold": fold, "all": every, "out": tmp / "s3", "kw": kw}
 
 
+def test_a_phase_on_the_isomers_alone(simulated, second, tmp_path):  # noqa: F811
+    """--c-same: the negatives with the answer's formula alone, each structure once, and the judge the step is kept on
+    reads those alone; --c-reg weighs the regression."""
+    from casmi26.zero import mine
+
+    jd, w, tmp = simulated["jd"], simulated["w"], simulated["tmp"]
+    data = Data(w["cache"])
+    names = data.mols["mol"].to_numpy(dtype=object)
+    code = {name: c for c, name in mine.KINDS.items()}
+    kinds = ("near", "soft", "iso")
+    t = pd.read_parquet(jd["tmp"] / "mine" / "neg.parquet")
+    t.loc[t.index[::3], "same"] = False                                 # the world of the tests has isomers alone: some of another formula
+    t = pd.concat([t, t[t["same"].astype(bool)].iloc[:4]], ignore_index=True)   # and a structure twice (near and iso)
+    (tmp_path / "mine").mkdir()
+    t.to_parquet(tmp_path / "mine" / "neg.parquet", index=False)
+    for copy in ("fold", "all"):
+        n = sim.Negs(tmp_path / "mine", data, kinds, copy, same=True)
+        want = t[t["kind"].isin([code[k] for k in kinds]) & t["mol"].isin(set(names)) & t["same"].astype(bool)]
+        want = (want[~want["blocked"].to_numpy(bool)] if copy == "fold" else want).drop_duplicates(["mol", "key14"])
+        by = want.groupby("mol", sort=False)["smiles"].apply(list).to_dict()
+        assert n.same and int(n.count.sum()) == len(want) > 0
+        for i in range(len(names)):
+            assert [n.get(i, j) for j in range(int(n.count[i]))] == by.get(names[i], [])
+        assert int(n.count.sum()) < int(sim.Negs(tmp_path / "mine", data, kinds, copy).count.sum())     # the other formulas are out
+    mols = np.flatnonzero(np.isin(names, want["mol"].unique()))[:8]
+    iso_sets = sim.rank_sets(data, w["folds"], tmp_path / "mine", mols, procs=1, cfg=S2, same=True)
+    all_sets = sim.rank_sets(data, w["folds"], tmp_path / "mine", mols, procs=1, cfg=S2)
+    assert 0 < len(iso_sets) <= len(all_sets) and sum(len(x["structs"]) for x in iso_sets) < sum(len(x["structs"]) for x in all_sets)
+    ok = t[~t["blocked"].to_numpy(bool) & t["same"].astype(bool)].drop_duplicates(["mol", "key14"]).groupby("mol").size()
+    assert max(len(x["structs"]) - 1 for x in iso_sets) <= int(ok.max())                      # its own structure and its isomers, each once
+    kw = dict(structs=tmp / "s" / "structs", neg=tmp_path / "mine", minutes=0, workers=0, device="cpu", log_every=100, over={"lr": 3e-4, "warmup": 5},
+              contrast=2.0, c_neg=2, c_kinds=kinds, c_drop=1.0, c_same=True, c_reg=0.5)
+    fold = sim.train(w["cache"], w["folds"], tmp / "s3iso", "fold", steps=20, eval_minutes=1e9, select=50, rank_select=30,
+                     init=second["out"] / "sim_fold.pt", **kw)
+    ph = fold["phase"]
+    assert ph["same"] is True and ph["reg"] == 0.5 and ph["contrast"] == 2.0 and ph["kinds"] == list(kinds)
+    assert "isomers alone" in sim.phase_text(ph) and "regression 0.5" in sim.phase_text(ph)
+    assert fold["best"]["score"] == fold["best"]["rank"]["mrr"] >= json.loads((tmp / "s3iso" / "sim_fold.json").read_text())["before"]["rank"]["mrr"]
+    assert sim.Scorer(tmp / "s3iso" / "sim_fold.pt").note["options"].count("isomers alone") == 1
+    with pytest.raises(ValueError, match="isomers alone"):
+        sim.train(w["cache"], w["folds"], tmp / "s3bad", "fold", steps=1, init=second["out"] / "sim_fold.pt", **{**kw, "contrast": 0.0})
+    with pytest.raises(ValueError, match="regression weighs 0 or more"):
+        sim.train(w["cache"], w["folds"], tmp / "s3bad", "fold", steps=1, init=second["out"] / "sim_fold.pt", **{**kw, "c_reg": -1.0})
+
+
 def test_a_contrastive_phase_starts_from_a_simulator_and_keeps_its_cut(simulated, second, third):  # noqa: F811
     w, tmp = simulated["w"], simulated["tmp"]
     fold, every, out = third["fold"], third["all"], third["out"]

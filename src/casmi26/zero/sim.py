@@ -38,6 +38,13 @@ and cut:
                      is no more than --c-drop (0.01) under the start's; when none does better than the start, the
                      start is kept and the phase changes nothing
   --only-inst NAME   the phase reads the spectra of one instrument only (timstof: the test's platform)
+  --c-same 1         the phase is about the isomers alone: its hard negatives are only the ones with the answer's own
+                     formula (the kinds of --c-kinds that `same` marks, each structure once), and the step kept is the
+                     one whose margin molecules stand best among their isomers alone (the MRR as a judge, on isomers).
+                     A model for the step that orders a list's isomers among themselves (casmi26.zero.isocol), not for
+                     the whole list: with --c-drop 1 its cosine may fall where that buys order among the isomers
+  --c-reg W          the weight of the regression next to the contrastive loss (1: as it was; under 1 the phase leans
+                     on the order among the negatives more than on the spectrum's shape)
 The log says where the margin stood before the phase and where it stands at the step kept (ZSIM).
 As a judge it gives a candidate the cosine between what the candidate would give and what was measured, the mean over
 the query's spectra: the column s of casmi26.zero.table. casmi26.zero.frag asks which peaks a candidate's pieces can
@@ -886,7 +893,7 @@ class Negs:
     structures of the kinds asked. They are kept as one block of bytes, which the loader's workers share. The fold copy
     never gets a `blocked` one: the panel, its margin, and whatever is another drawing of one of their structures."""
 
-    def __init__(self, neg, data: Data, kinds=("near", "iso"), copy: str = "fold"):
+    def __init__(self, neg, data: Data, kinds=("near", "iso"), copy: str = "fold", same: bool = False):
         from casmi26.zero import mine
 
         kinds = tuple(kinds)
@@ -894,15 +901,21 @@ class Negs:
         if unknown or not kinds:
             raise ValueError(f"the kinds of hard negatives are {', '.join(mine.KINDS.values())}, not {', '.join(unknown) or 'none'}")
         codes = [c for c, name in mine.KINDS.items() if name in kinds]
-        t = pd.read_parquet(Path(neg) / "neg.parquet", columns=["mol", "kind", "smiles", "blocked"])
+        t = pd.read_parquet(Path(neg) / "neg.parquet", columns=["mol", "kind", "smiles", "key14", "same", "blocked"])
         keep = np.array(t["kind"].isin(codes), bool)
         if copy == "fold":
             keep &= ~t["blocked"].to_numpy(bool)
+        if same:                                                     # the isomers alone, each once (a structure may be near and iso)
+            keep &= t["same"].to_numpy(bool)
+            idx = np.flatnonzero(keep)
+            dup = np.zeros(len(t), bool)
+            dup[idx] = t.iloc[idx].duplicated(["mol", "key14"]).to_numpy()
+            keep &= ~dup
         at = pd.Index(data.mols["mol"].to_numpy(dtype=object)).get_indexer(t["mol"].to_numpy(dtype=object))
         keep &= at >= 0
         at, smiles = at[keep], t["smiles"].to_numpy(dtype=object)[keep]
         del t
-        self.kinds, self.copy = kinds, copy
+        self.kinds, self.copy, self.same = kinds, copy, bool(same)
         self.text = np.frombuffer("".join(smiles).encode("ascii", "replace"), np.uint8)
         self.s_off = _offsets(np.fromiter((len(s) for s in smiles), np.int64, len(smiles)))
         self.row = np.argsort(at, kind="stable")                     # the negatives of a molecule, in the file's order (the most alike first)
@@ -976,7 +989,9 @@ def phase_text(phase: dict | None, kept: int | None = None) -> str:
         return ""
     parts = []
     if phase.get("contrast"):
-        parts.append(f"a contrastive phase ({phase['c_neg']} {' and '.join(phase['kinds'])} negatives a molecule, weight {phase['contrast']:g})")
+        parts.append(f"a contrastive phase ({phase['c_neg']} {' and '.join(phase['kinds'])} negatives a molecule"
+                     + (", isomers alone" if phase.get("same") else "") + f", weight {phase['contrast']:g}"
+                     + (f", regression {phase['reg']:g}" if "reg" in phase else "") + ")")
     if phase.get("only_inst"):
         parts.append(f"a phase on the {phase['only_inst']} spectra alone")
     what = " and ".join(parts) or "a second phase"
@@ -1111,13 +1126,16 @@ def _rank_one(job) -> dict | None:
             "inst": data.row_inst[rows], "kind": np.asarray(kind)[keep], "hand": frag.columns(frs, spectra)[:, 0]}
 
 
-def rank_sets(data: Data, folds, neg, mols: np.ndarray, procs: int = 1, cfg: Config | None = None) -> list:
+def rank_sets(data: Data, folds, neg, mols: np.ndarray, procs: int = 1, cfg: Config | None = None, same: bool = False) -> list:
     """For molecules of the cache: their own structure and their hard negatives (casmi26.zero.mine; those a fold copy
-    may see), cut, with the query the bench would ask: what `evaluate_rank` judges."""
+    may see), cut, with the query the bench would ask: what `evaluate_rank` judges. same: the isomers alone (the
+    negatives with the molecule's formula), each structure once."""
     names = data.mols["mol"].to_numpy(dtype=object)
     truth = truths(folds).reindex(names[mols]).to_numpy(dtype=object)
-    ng = pd.read_parquet(Path(neg) / "neg.parquet", columns=["mol", "kind", "smiles", "blocked"])
+    ng = pd.read_parquet(Path(neg) / "neg.parquet", columns=["mol", "kind", "smiles", "key14", "same", "blocked"])
     ng = ng[~ng["blocked"].to_numpy(bool) & ng["mol"].isin(set(names[mols]))]
+    if same:
+        ng = ng[ng["same"].to_numpy(bool)].drop_duplicates(["mol", "key14"])
     by = {m: g for m, g in ng.groupby("mol", sort=False)}
     jobs = [(int(i), [t, *by[names[i]]["smiles"].tolist()], np.r_[0, by[names[i]]["kind"].to_numpy(np.int64)])
             for i, t in zip(mols, truth) if isinstance(t, str) and names[i] in by]
@@ -1196,9 +1214,10 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
           seed: int = 0, cfg: Config | None = None, device: str | None = None, eval_minutes: float = 10.0, select: int = 2000,
           rank_select: int = 250, limit: int = 0, log_every: int = 200, keep_every: float = 0.0, init=None, over: dict | None = None,
           contrast: float = 0.0, c_neg: int = 3, c_kinds=("near", "iso"), c_tau: float = 0.1, c_batch: int = 0, c_drop: float = 0.01,
-          only_inst: str | None = None, without: int | None = None) -> dict:
+          only_inst: str | None = None, without: int | None = None, c_same: bool = False, c_reg: float = 1.0) -> dict:
     """init: the checkpoint a second phase starts from (its network and cut are kept; `over` says what else changes,
-    the learning rate for one). contrast, c_*: the contrastive loss of that phase. only_inst: one instrument's spectra.
+    the learning rate for one). contrast, c_*: the contrastive loss of that phase (c_same: the isomers alone, as
+    negatives and as the judge the step is kept on; c_reg: the weight of the regression). only_inst: one instrument's spectra.
     without: 0 or 1, the copy never sees the molecules of that half (half_of): one of the two simulators of a cross-fit."""
     import torch
 
@@ -1209,6 +1228,8 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
     c_kinds = tuple(c_kinds)
     if contrast < 0 or c_neg < 1 or c_tau <= 0:
         raise ValueError(f"a contrastive phase has a weight of 0 or more, 1 negative or more and a temperature above 0, not {contrast}, {c_neg}, {c_tau}")
+    if c_reg < 0 or (c_same and not contrast):
+        raise ValueError(f"the regression weighs 0 or more ({c_reg}), and a phase on the isomers alone (--c-same) is a contrastive phase (--contrast above 0)")
     if contrast and not (neg and (Path(neg) / "neg.parquet").exists()):
         raise ValueError("a contrastive phase needs the hard negatives of casmi26.zero.mine (--neg)")
     if (contrast or only_inst) and not init:
@@ -1243,6 +1264,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
     if init:
         phase = {"init": str(init), "init_step": first.get("step"), "init_copy": first.get("copy"), "contrast": float(contrast), "c_neg": int(c_neg),
                  "kinds": list(c_kinds), "tau": float(c_tau), "drop": float(c_drop), "only_inst": only_inst, "lr": cfg.lr,
+                 **({"same": True} if c_same else {}), **({"reg": float(c_reg)} if c_reg != 1.0 else {}),
                  **({"before": first["phase"]} if first.get("phase") else {})}
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1263,7 +1285,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
     st = Structs(structs, data, cfg)
     if cut_text(cfg):
         log(f"this simulator: {cut_text(cfg)}; the ions of a piece: {N_TYPE * variants_of(cfg)}")
-    negs = Negs(neg, data, c_kinds, copy) if contrast else None
+    negs = Negs(neg, data, c_kinds, copy, c_same) if contrast else None
     c_batch = int(c_batch) or max(1, cfg.batch // (1 + c_neg))       # as many structures in a step as the regression had
     stream = make_stream(st, data, cfg, copy, seed, inst, negs, c_neg, c_batch, without)
     if without is not None:
@@ -1273,7 +1295,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
         raise RuntimeError(f"no molecule of {cache} to train the {copy} copy on"
                            + (f" with {only_inst} spectra" if only_inst else "") + (" and hard negatives" if contrast else ""))
     if negs is not None:
-        log(f"contrastive phase: {int(negs.count.sum()):,} hard negatives ({' and '.join(c_kinds)}) of {int((negs.count > 0).sum()):,} molecules"
+        log(f"contrastive phase: {int(negs.count.sum()):,} hard negatives ({' and '.join(c_kinds)}{', isomers alone' if c_same else ''}) of {int((negs.count > 0).sum()):,} molecules"
             + (", none of them blocked for a fold copy" if copy == "fold" else "") + f"; {c_batch} molecules in a step, each with up to {c_neg} of "
             f"its negatives; weight {contrast:g}, temperature {c_tau:g}")
     if only_inst:
@@ -1287,8 +1309,9 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
     checks = margin_batches(st, data, sel, cfg) if len(sel) else []
     sets = []
     if copy == "fold" and neg and (Path(neg) / "neg.parquet").exists() and len(sel):
-        sets = rank_sets(data, folds, neg, np.sort(rng.choice(sel, min(rank_select, len(sel)), replace=False)), max(1, workers), cfg)
-        log(f"as a judge: {len(sets):,} margin molecules with their hard negatives ({sum(len(s['structs']) for s in sets):,} structures)")
+        sets = rank_sets(data, folds, neg, np.sort(rng.choice(sel, min(rank_select, len(sel)), replace=False)), max(1, workers), cfg, c_same)
+        log(f"as a judge: {len(sets):,} margin molecules with their hard negatives{' with their formula (isomers alone)' if c_same else ''} "
+            f"({sum(len(s['structs']) for s in sets):,} structures)")
     elif copy == "fold":
         log("no hard negatives given (--neg): the checks say the cosine only")
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))   # after every fork of this process's own pools
@@ -1373,7 +1396,7 @@ def train(cache, folds, out, copy: str = "fold", structs=None, neg=None, minutes
         if "pos" in b:                                               # a contrastive step: the regression on the answers, and the answer against its negatives
             own = cos[b["pos"]]
             con, ahead = contrast_loss(cos, b["grp"], b["pos"], c_tau)
-            loss = 1.0 - own.mean() + contrast * con
+            loss = c_reg * (1.0 - own.mean()) + contrast * con
         else:
             own, con = cos, None
             loss = 1.0 - cos.mean()
@@ -1539,6 +1562,8 @@ def cli(argv=None) -> None:
     t.add_argument("--contrast", type=float, default=0.0, help="the weight of the contrastive loss of a second phase")
     t.add_argument("--c-neg", type=int, default=3); t.add_argument("--c-kinds", default="near,iso"); t.add_argument("--c-tau", type=float, default=0.1)
     t.add_argument("--c-batch", type=int, default=0); t.add_argument("--c-drop", type=float, default=0.01)
+    t.add_argument("--c-same", type=int, default=0, choices=(0, 1), help="1: the isomers alone, as negatives and as the judge the step is kept on")
+    t.add_argument("--c-reg", type=float, default=1.0, help="the weight of the regression in a contrastive phase")
     t.add_argument("--only-inst", default=None, choices=INSTRUMENTS, help="a second phase on the spectra of one instrument")
     t.add_argument("--without-half", type=int, default=None, choices=(0, 1),
                    help="the copy never sees the molecules of this half: one of the two simulators of a cross-fit (casmi26.zero.xshare --halves)")
@@ -1565,7 +1590,7 @@ def cli(argv=None) -> None:
         train(a.cache, a.folds, a.out, a.copy, a.structs, a.neg, a.minutes, a.steps, a.workers, a.seed, None if a.init else Config(**over), a.device,
               a.eval_minutes, a.select, a.rank_select, a.limit, keep_every=a.keep_every, init=a.init, over=over if a.init else None,
               contrast=a.contrast, c_neg=a.c_neg, c_kinds=tuple(k for k in a.c_kinds.split(",") if k), c_tau=a.c_tau, c_batch=a.c_batch,
-              c_drop=a.c_drop, only_inst=a.only_inst, without=a.without_half)
+              c_drop=a.c_drop, only_inst=a.only_inst, without=a.without_half, c_same=bool(a.c_same), c_reg=a.c_reg)
 
 
 if __name__ == "__main__":

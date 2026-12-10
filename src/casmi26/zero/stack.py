@@ -250,24 +250,13 @@ def choose(cells: list) -> dict:
     return max(cells, key=lambda c: c["gold"]["change"] + c["silver"]["change"])
 
 
-def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False, which: str | None = None) -> dict:
-    """The measure of every set of SETS out of fold, and the model of the setting `choose` picks (of CHOSEN_AMONG; of
-    `which` alone when it names one) on every list. The grid of every set is in the result and in stack.json."""
-    import lightgbm as lgb
+def setup(f: pd.DataFrame, L: pd.DataFrame) -> dict:
+    """What a fit on the bench's lists (bench_lists) reads: the lists' spans, the answer, the folds, every list's weight
+    (its role's, its world's share of the board), the lists that teach, the lists the library recognises (STRONG)."""
+    from casmi26.zero import bench, rank
 
-    from casmi26.zero import bench, errs, gate, rank
-
-    if which is not None and which not in SETS:
-        raise SystemExit(f"ZSTACK FAILED: --set is one of {', '.join(SETS)}, not {which}")
-    start = time.time()
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    f, L, board, now, report, told = bench_lists(rank_dir, folds, lanes, docs, procs, chain, start)
-    lacks = [c for c in OWN if c not in f.columns or not np.isfinite(f[c].to_numpy(np.float64)).any()]
-    if lacks:
-        raise SystemExit(f"ZSTACK FAILED: the bench's lists have no {lacks}: the ranker's word is what the sets `ranker` and `chance` are measured with")
     g = f["li"].to_numpy()
-    starts, size, first = spans(g)
+    starts, size, _ = spans(g)
     y = f["hit"].to_numpy(np.int32)
     lists = g[starts]
     fold = L["fold"].to_numpy(np.int64)[lists]
@@ -278,20 +267,53 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
         w[sel] *= bench.QUOTA.get(wd, 0.0) / w[sel].sum()
     w = w / w[w > 0].mean() if (w > 0).any() else np.ones(len(w))
     teaches = (w > 0) & (np.add.reduceat(y, starts) > 0)      # a list whose first places do not hold the answer teaches no order
-    rows_of = np.repeat(np.arange(len(starts)), size)
-    params = {**PARAMS, "num_threads": max(1, procs)}
     held = sorted(int(v) for v in set(fold[fold >= 0]))
     if len(held) < 2:
         raise SystemExit("ZSTACK FAILED: the panel has fewer than two folds: nothing to hold out")
     lib = f["lib_best"].to_numpy(np.float64) if "lib_best" in f.columns else np.full(len(g), np.nan)
     strong = np.maximum.reduceat(np.where(np.isfinite(lib), lib, -np.inf), starts) >= STRONG
+    return {"g": g, "starts": starts, "size": size, "y": y, "fold": fold, "w": w, "teaches": teaches, "rows_of": np.repeat(np.arange(len(starts)), size),
+            "held": held, "strong": strong}
+
+
+def grow(X: np.ndarray, cols: list, train: np.ndarray, s: dict, procs: int = 1, rounds: int = ROUNDS):
+    """One model on the lists `train` (one per list) of the rows X."""
+    import lightgbm as lgb
+
+    tr = train[s["rows_of"]]
+    data = lgb.Dataset(X[tr], label=s["y"][tr], group=s["size"][train], weight=np.repeat(s["w"][train], s["size"][train]), feature_name=cols,
+                       free_raw_data=False)
+    return lgb.train({**PARAMS, "num_threads": max(1, procs)}, data, num_boost_round=rounds)
+
+
+def oof(X: np.ndarray, cols: list, s: dict, procs: int = 1, rounds: int = ROUNDS) -> np.ndarray:
+    """The model's score of every row out of fold by molecule (NaN where no model could be grown)."""
+    pred = np.full(len(X), np.nan)
+    for v in s["held"]:
+        test = s["fold"] == v
+        if (s["teaches"] & ~test).any() and test.any():
+            pred[test[s["rows_of"]]] = grow(X, cols, s["teaches"] & ~test, s, procs, rounds).predict(X[test[s["rows_of"]]])
+    return pred
+
+
+def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False, which: str | None = None) -> dict:
+    """The measure of every set of SETS out of fold, and the model of the setting `choose` picks (of CHOSEN_AMONG; of
+    `which` alone when it names one) on every list. The grid of every set is in the result and in stack.json."""
+    from casmi26.zero import errs, gate
+
+    if which is not None and which not in SETS:
+        raise SystemExit(f"ZSTACK FAILED: --set is one of {', '.join(SETS)}, not {which}")
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    f, L, board, now, report, told = bench_lists(rank_dir, folds, lanes, docs, procs, chain, start)
+    lacks = [c for c in OWN if c not in f.columns or not np.isfinite(f[c].to_numpy(np.float64)).any()]
+    if lacks:
+        raise SystemExit(f"ZSTACK FAILED: the bench's lists have no {lacks}: the ranker's word is what the sets `ranker` and `chance` are measured with")
+    s = setup(f, L)
+    g, size, y, teaches, strong = s["g"], s["size"], s["y"], s["teaches"], s["strong"]
     official = errs.rr(now + 1)
     hit = y > 0
-
-    def grown(X: np.ndarray, cols: list, train: np.ndarray):
-        tr = train[rows_of]
-        data = lgb.Dataset(X[tr], label=y[tr], group=size[train], weight=np.repeat(w[train], size[train]), feature_name=cols, free_raw_data=False)
-        return lgb.train(params, data, num_boost_round=rounds)
 
     res: dict = {"rank": str(rank_dir), "gate": told, "lists": int(len(L)), "strong_lists": float(strong.mean()), "sets": {}}
     print(f"ZSTACK the lists: {len(L):,} the bench scores, {strong.mean():.1%} with a library match of {STRONG:g} "
@@ -308,11 +330,7 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
     for name in [n for n in SETS if told["docs"] or n != "docs"]:   # without the table the set docs would learn a column the kernel fills
         cols = names(name)
         X = features(f, cols)
-        pred = np.full(len(g), np.nan)
-        for v in held:
-            test = fold == v
-            if (teaches & ~test).any() and test.any():
-                pred[test[rows_of]] = grown(X, cols, teaches & ~test).predict(X[test[rows_of]])
+        pred = oof(X, cols, s, procs, rounds)
         scored = np.isfinite(pred)
         grid: dict = {}
         for skip in (False, True):
@@ -343,7 +361,7 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
         kept[name] = (X, cols)
     best = choose(cands)
     X, cols = kept[best["set"]]
-    model = grown(X, cols, teaches)
+    model = grow(X, cols, teaches, s, procs, rounds)
     gain = model.feature_importance("gain").astype(np.float64)
     gain = {n: round(float(v / max(gain.sum(), 1e-12)), 4) for n, v in zip(cols, gain) if v > 0}
     model.save_model(str(out / "stack.txt"))

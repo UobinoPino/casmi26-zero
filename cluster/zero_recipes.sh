@@ -58,6 +58,12 @@
 #         what is predicted where no peak is, and what is measured and not predicted, are counted in full. A second
 #         phase on it (ZDUO_S3_FROM=s4) keeps that similarity
 #   s4l   the long contrastive phase from s4 (120 minutes, 3 negatives); s4x the same for 240 minutes
+#   iso   a simulator for the isomers alone: a second phase on a trained simulator (ZDUO_ISO_FROM, default s3) whose
+#         negatives are only the structures with the answer's formula (near, soft, iso and known, each once), 6 a
+#         molecule, the contrast weighing 2 and the regression 0.5 (casmi26.zero.sim --c-same 1 --c-reg 0.5). The step
+#         kept is the one that orders best the margin's molecules among their isomers alone (1,500 of them), whatever
+#         the cosine does (--c-drop 1): it is read only inside a list's block of one formula (casmi26.zero.isocol), never
+#         on the whole list. 90 minutes; the network and the cut are the parent's
 recipe() {
   local item="$1" kind name seed="" half="" learn="--k-hard 24 --np-weight 3 --hide-inst 0.15" i
   local wide="--dg 256 --gnn-layers 6 --d 256 --layers 4 --ff 768 --head 384"
@@ -98,6 +104,8 @@ recipe() {
     sim:s4x)  R_MIN=240; R_INIT="s4"
               R_ARGS="--contrast 1 --c-neg 3 --c-drop 0.04 --lr 1e-4 --warmup 100 --eval-minutes 8 --rank-select 600" ;;
     sim:s3t)  R_MIN=20; R_INIT="${ZDUO_S3_FROM:-s2}"; R_ARGS="--only-inst timstof --lr 1e-4 --warmup 100 --eval-minutes 3" ;;
+    sim:iso)  R_MIN=90; R_INIT="${ZDUO_ISO_FROM:-s3}"
+              R_ARGS="--contrast 2 --c-reg 0.5 --c-same 1 --c-kinds near,soft,iso,known --c-neg 6 --c-drop 1 --lr 1e-4 --warmup 100 --eval-minutes 6 --rank-select 1500" ;;
     *) return 1 ;;
   esac
   case " $R_ARGS " in *" --sim-share "*) R_SPEC="${ZDUO_E2_FROM:-s2}" ;; esac   # every seed reads the same spectra
@@ -114,4 +122,4 @@ recipe() {
   fi
   return 0
 }
-RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:e3s enc:e3b enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3l sim:s2l sim:s3n sim:s3t sim:s4 sim:s4l sim:s4x (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"
+RECIPES="enc:e1 enc:e1a enc:e1b enc:e2 enc:e2a enc:e2b enc:e2s enc:e3s enc:e3b enc:base_sN sim:wide sim:base_sN sim:s2 sim:s2a sim:s2b sim:s2w sim:s2aw sim:s2bw sim:s3 sim:s3l sim:s2l sim:s3n sim:s3t sim:s4 sim:s4l sim:s4x sim:iso (any name with _sN for the seed N; a simulator's name with _h0 or _h1 for one half of a cross-fit)"

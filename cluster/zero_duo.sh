@@ -29,7 +29,7 @@
 # that has its fold copy gets its all copy.
 # ZDUO_MINUTES: the minutes of every fold copy, instead of the recipes' own; ZDUO_HOURS: the job's wall time (default
 # 15); ZDUO_HOST: the node (default gpu01); ZDUO_ENC_ARGS, ZDUO_SIM_ARGS: more options for every run of that kind, after
-# the recipe's (trials); ZDUO_S3_FROM: the simulator a second phase starts from (default s2); ZDUO_E2_FROM: the simulator
+# the recipe's (trials); ZDUO_S3_FROM: the simulator a second phase starts from (default s2; ZDUO_ISO_FROM for sim:iso, default s3); ZDUO_E2_FROM: the simulator
 # that writes the spectra an encoder e2 reads (default s2); ZDUO_E2_LIMIT: how many natural products it writes them for
 # (default 200000); ZDUO_COCONUT: the COCONUT table of the cache, when it is no longer where the cache says;
 # for the wider set of an encoder e3 (e3s, e3b): ZDUO_E3_MASS: the lowest, median and highest mass of the hidden test
@@ -82,7 +82,7 @@ if [ "${1:-}" = "--submit" ]; then
   check_runs || exit $?
   hours="${ZDUO_HOURS:-15}"
   [ "$LONGEST" -le $(( hours * 60 )) ] || { echo "ZDUO FAILED: the longer list asks for about $LONGEST minutes (two copies per run) and the job has $hours hours (ZDUO_HOURS, 16 at most on the GPU queue): move a run to the next job"; exit 2; }
-  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_E3_MASS ZDUO_E3_LIMIT ZDUO_E3_MINUTES ZDUO_E3_TABLE ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_ISO_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_E3_MASS ZDUO_E3_LIMIT ZDUO_E3_MINUTES ZDUO_E3_TABLE ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   echo "zero_duo: GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing} | about $(( LONGEST / 60 )) h $(( LONGEST % 60 )) min for the longer list, $hours hours asked"
   exec bash "$here/submit.sh" --name zduo --host "${ZDUO_HOST:-gpu01}" --gpus 2 --cpus 30 --mem 128 --hours "$hours" --no-stage "$@" -- \
     env "${keep[@]}" bash cluster/zero_duo.sh
