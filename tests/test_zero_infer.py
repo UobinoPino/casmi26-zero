@@ -936,6 +936,7 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     # the documentation alone moves chances inside the sets only: every set keeps its own
     only = infer.run(test, pack, tmp / "e_docs" / "submission.csv", docs=table_d, docs_weight="2", errors="raise", **how)
     c2 = pd.read_parquet(tmp / "e_docs" / "zinfer_candidates.parquet")
+    assert c2.loc[~c2["set"].isin(["K", "P"]), "docs"].isna().all() and (c2.loc[c2["set"] == "P", "docs"] > 0).any()   # for the stack: K and P only, as the bench
     assert c2.groupby(["mol", "set"])["prob"].sum().to_numpy() == pytest.approx(c0.groupby(["mol", "set"])["prob"].sum().to_numpy())
     assert "mass" not in only and only["docs"]["firsts"]["other"] > 0
     c = pd.read_csv(tmp / "e_docs" / "submission.csv")
@@ -978,6 +979,7 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     assert n["weights"] == {"K": 0.5, "P": 2.0} and set(n["sets"]) == {"K", "P"} and n["structures"] > 0 and n["firsts"]["of"] == len(kaggle["asked"])
     assert n["sets"]["P"]["scored"] > 0.9 and 0 <= n["sets"]["P"]["natural"] <= 1 and n["firsts"]["other"] > 0
     c3 = pd.read_parquet(tmp / "e_np" / "zinfer_candidates.parquet")
+    assert c3.loc[c3["set"].isin(["K", "P"]), "np"].notna().mean() > 0.9 and c3.loc[~c3["set"].isin(["K", "P"]), "np"].isna().all() and "docs" not in c3
     assert c3.groupby(["mol", "set"])["prob"].sum().to_numpy() == pytest.approx(c0.groupby(["mol", "set"])["prob"].sum().to_numpy())
     j = c0.merge(c3, on=["mol", "set", "smiles"], suffixes=("0", "3"))
     j = j.assign(gain=np.log(j["prob3"] / j["prob0"]))

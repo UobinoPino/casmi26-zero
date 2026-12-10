@@ -1564,7 +1564,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 q = t["q_mass"].to_numpy(np.float64)
                 found = zdocs.read(docs, np.unique(q[np.isfinite(q)]), zevid.DOCS_PPM)
                 pop = zdocs.of(found, t["key14"].to_numpy(dtype=object))
-                t["docs"] = pop                               # the step xdocs of --after reads it across the sets
+                t["docs"] = np.where(t["set"].isin(zevid.DOCS_KINDS).to_numpy(), pop, np.nan)   # K and P only, as the bench: xdocs and the stack read it
                 more, sets_said = {}, {}
                 for kind, w in docs_w.items():
                     if kind not in within:
@@ -1591,6 +1591,7 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 raw = np.full(len(t), np.nan)
                 smiles = t.loc[rows, "smiles"].to_numpy(dtype=object)
                 raw[rows] = znp.scores(smiles, procs)
+                t["np"] = raw                                 # the stack's set docs reads it
                 more, sets_said = {}, {}
                 for kind, w in np_w.items():
                     if kind not in within:

@@ -57,8 +57,9 @@ def test_the_fit_on_the_bench_and_the_kernels_step(chain, capsys, tmp_path):  # 
     capsys.readouterr()
     res = stack.fit(made, folds, tmp / "bench", tmp_path / "stack", procs=2, chain=("rankers", 1.0), rounds=30)
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZSTACK")]
-    assert list(res["sets"]) == list(stack.SETS) and len(res["grid"]) == 2 * len(stack.BONUSES)
-    assert sum("made first" in x for x in said) == len(stack.SETS) * len(res["grid"]) and sum("its best as September paid" in x for x in said) == len(stack.SETS)
+    measured = [n for n in stack.SETS if n != "docs"]                      # no documentation's table here: the set docs is left out
+    assert list(res["sets"]) == measured and len(res["grid"]) == 2 * len(stack.BONUSES) and not res["gate"]["docs"]
+    assert sum("made first" in x for x in said) == len(measured) * len(res["grid"]) and sum("its best (the most gold with the silver at" in x for x in said) == len(measured)
     for name, grid in res["sets"].items():
         for cell in grid.values():
             assert cell["set"] == name
@@ -69,8 +70,15 @@ def test_the_fit_on_the_bench_and_the_kernels_step(chain, capsys, tmp_path):  # 
     every = [res["grid"][f"every {b:g}"] for b in stack.BONUSES]
     assert all(a["lost_first"] >= b["lost_first"] for a, b in zip(every, every[1:]))            # a surer stack takes the first place from fewer answers
     assert res["chosen"]["set"] in stack.CHOSEN_AMONG and res["grid"] is res["sets"][res["chosen"]["set"]]       # `chance` is measured, not chosen
-    assert res["chosen"]["paid"] == max(c["paid"] for n in stack.CHOSEN_AMONG for c in res["sets"][n].values()) and said[-1].startswith("ZSTACK written")
-    assert sum(x.startswith("ZSTACK verdict: ") for x in said) == 1 and ("NO setting pays" in "".join(said)) == (res["chosen"]["paid"] <= 0)
+    every = [c for n in stack.CHOSEN_AMONG if n in res["sets"] for c in res["sets"][n].values()]
+    assert res["chosen"] == stack.choose(every) and said[-1].startswith("ZSTACK written")
+    ok = [c for c in every if c["silver"]["change"] >= stack.SILVER_FLOOR]
+    if ok:                                                                  # the most gold that does not lose on the silver
+        assert res["chosen"]["silver"]["change"] >= stack.SILVER_FLOOR and res["chosen"]["gold"]["change"] == max(c["gold"]["change"] for c in ok)
+    good = res["chosen"]["gold"]["change"] > 0 and res["chosen"]["silver"]["change"] >= stack.SILVER_FLOOR
+    assert sum(x.startswith("ZSTACK verdict: ") for x in said) == 1 and ("NO setting gains" in "".join(said)) == (not good)
+    with pytest.raises(SystemExit, match="--set docs reads the documentation"):
+        stack.fit(made, folds, tmp / "bench", tmp_path / "nodocs", procs=2, chain=("rankers", 1.0), rounds=30, which="docs")
     use = json.loads((tmp_path / "stack" / "stack.json").read_text())
     assert use["set"] == res["chosen"]["set"] and use["features"] == stack.names(use["set"]) and use["phase1"] == gate.mark(json.loads((made / "rank.json").read_text()))
     assert use["bonus"] == res["chosen"]["bonus"] and use["gate"] == {"by": "rankers", "strength": 1.0} and (tmp_path / "stack" / "stack.txt").exists()
@@ -124,6 +132,30 @@ def test_the_fit_on_the_bench_and_the_kernels_step(chain, capsys, tmp_path):  # 
     for c in stack.OWN:
         with pytest.raises(ValueError, match="writes the ranker's word only for the step stack"):
             stack.rerank({i: g.drop(columns=[c]) for i, g in lists.items()}, tmp_path / "chance")
+    # the set docs: the documentation and the NP-likeness as they are; a file's lists without them are refused
+    assert stack.names("docs") == stack.names("ranker") + ["docs", "docs_z", "np", "np_z"] and "docs" in stack.CHOSEN_AMONG
+    assert np.isfinite(f["np"].to_numpy(np.float64)).mean() > 0.5                     # the bench's lists carry the NP-likeness
+    rng_d = np.random.default_rng(3)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from casmi26.zero import docs as zdocs
+    pc = pd.read_parquet(chain["w"]["pubchem"], columns=["key14", "mass"]).drop_duplicates("key14").sort_values("mass", kind="stable").iloc[::2]
+    table_d = tmp_path / "docs.parquet"                                     # every other structure of PubChem is documented
+    pq.write_table(pa.table({"key14": pc["key14"].to_numpy(dtype=object), "mass": pc["mass"].to_numpy(np.float64),
+                             "sids": rng_d.integers(2, 60, len(pc)).astype(np.int32), "pmids": rng_d.integers(0, 40, len(pc)).astype(np.int32)},
+                            schema=zdocs.SCHEMA), table_d, row_group_size=64)
+    capsys.readouterr()
+    dd = stack.fit(made, folds, tmp / "bench", tmp_path / "docs", docs=table_d, procs=2, chain=("rankers", 1.0), rounds=10)
+    assert list(dd["sets"]) == list(stack.SETS) and dd["gate"]["docs"] and "[docs  ]" in capsys.readouterr().out   # with the table every set is measured
+    dd = stack.fit(made, folds, tmp / "bench", tmp_path / "docs", docs=table_d, procs=2, chain=("rankers", 1.0), rounds=10, which="docs")
+    assert dd["chosen"]["set"] == "docs" and json.loads((tmp_path / "docs" / "stack.json").read_text())["features"] == stack.names("docs")
+    rng = np.random.default_rng(1)
+    full = {i: g.assign(docs=rng.uniform(0, 5, len(g))) for i, g in lists.items()}
+    got, did3 = stack.rerank(full, tmp_path / "docs")
+    assert did3["set"] == "docs" and all(sorted(got[i]["metric_key"]) == sorted(full[i]["metric_key"]) for i in full)
+    for c in stack.EVID:
+        with pytest.raises(ValueError, match="come with --docs and --np"):
+            stack.rerank({i: g.drop(columns=[c]) for i, g in full.items()}, tmp_path / "docs")
     with pytest.raises(SystemExit, match="--set is one of"):
         stack.fit(made, folds, tmp / "bench", tmp_path / "odd", which="every")
     # a file whose table lacks a column the model leans on is refused

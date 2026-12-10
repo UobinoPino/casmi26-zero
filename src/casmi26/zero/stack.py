@@ -11,14 +11,17 @@ the fit says so) a list the library recognises is not touched.
 Fit      on the bench's lists as casmi26.zero.errs makes them (the sets by their rankers out of fold, merged by the
          pack's chain fitted out of fold or by the constants, with the shipped evidence), out of fold by molecule: the
          measure. Every bonus of BONUSES, on every list and on the lists the library does not recognise; gains and costs
-         apart, and what they come to as September paid them (a gain GAIN of the bench's, a cost COST). The setting
-         with the most of that is the one written; then one model on every list, for Kaggle.
-Reads    nothing a file does not have: the list's own `final`, `set` and `smiles`, and COLS of the table. No
-         documentation (gold's molecules are famous ones: the bench flatters it), no public simulator. Three sets of
-         columns are measured (SETS): `list`, the list alone; `ranker`, with what the candidate's own ranker said of it
-         inside its set (its score, its place there); `chance`, with its chance before the evidence too. The last lets
-         the model see what the evidence added (the documentation among it), so it is measured and never chosen
-         unless asked for by name. Without the ranker's word the model moved little and badly (10 Dec).
+         apart. The setting written is the one with the most gold among those that do not lose on the silver
+         (SILVER_FLOOR): the silver is Enveda's own molecules, the board's, where the documentation misleads; then one
+         model on every list, for Kaggle.
+Reads    nothing a file does not have: the list's own `final`, `set` and `smiles`, COLS of the table and, for the set
+         `docs`, EVID. No public simulator. Four sets of columns are measured (SETS): `list`, the list alone; `ranker`,
+         with what the candidate's own ranker said of it inside its set (its score, its place there); `chance`, with its
+         chance before the evidence too (it lets the model see what the evidence added: measured, never chosen unless
+         asked for by name); `docs`, the ranker's word and the documentation and the NP-likeness as they are, so the
+         model learns where the documentation speaks (a famous isomer against an unknown one in a gold-like list) and
+         where it misleads (Enveda's molecules), which one weight for every list cannot. Without the ranker's word the
+         model moved little and badly (10 Dec).
 Kernel   rerank(lists, folder): the lists of casmi26.zero.infer in their order, through the model of `folder`
          (stack.txt, stack.json). A stack is of one Phase 1 (casmi26.zero.gate.mark): another pack's is refused.
 
@@ -43,8 +46,12 @@ COLS = ("lib_best", "lib_mean", "lib_same", "x", "s", "s_min", "s_max", "frag_pa
         "d_gain")           # the table's columns it reads of a candidate, as they are and against the list's others
 OWN = ("sc", "set_place", "f_ranker")   # of the candidate's own set: its ranker's score over the set's temperature, its place in the whole set by
 #                                         it, the logarithm of its chance before the evidence (casmi26.zero.infer writes them for the step)
-SETS = {"list": (), "ranker": ("sc", "sc_z", "set_place"), "chance": ("sc", "sc_z", "set_place", "f_ranker")}   # the columns next to the list's
-CHOSEN_AMONG = ("list", "ranker")       # `chance` shows what the evidence added: measured, chosen only by name
+EVID = ("docs", "np")         # the evidence no ranker reads, as it is: how documented (ln deposits + ln(1 + articles); K and P only) and how
+#                               natural-product-like (casmi26.zero.nplike); casmi26.zero.infer writes them with --docs and --np
+SETS = {"list": (), "ranker": ("sc", "sc_z", "set_place"), "chance": ("sc", "sc_z", "set_place", "f_ranker"),
+        "docs": ("sc", "sc_z", "set_place", "docs", "docs_z", "np", "np_z")}   # the columns next to the list's
+CHOSEN_AMONG = ("list", "ranker", "docs")   # `chance` shows what the evidence added: measured, chosen only by name
+SILVER_FLOOR = 0.0            # the choice: the most gold among the settings whose silver change on the bench is at least this
 BONUSES = (0.0, 0.5, 1.0, 2.0, 4.0)   # what the first candidate's score is raised by, in the model's own units
 STRONG = 0.825                # a list with a library match this good is one the library recognises
 GAIN, COST = 0.34, 1.95       # September on the board (casmi26.zero.rank.DISCOUNT, COST): what a bench gain paid, what a cost charged
@@ -94,7 +101,7 @@ def features(f: pd.DataFrame, cols=None) -> np.ndarray:
     for k in KINDS:
         x[f"is_{k}"] = (kind == k).astype(np.float64)
         x[f"first_{k}"] = (kind[first] == k).astype(np.float64)
-    for c in (*COLS, *OWN):
+    for c in (*COLS, *OWN, *EVID):
         v = f[c].to_numpy(np.float64) if c in f.columns else np.full(len(g), np.nan)
         ok = np.isfinite(v)
         n = np.maximum(np.add.reduceat(ok.astype(np.float64), start), 1.0) if len(g) else np.ones(0)
@@ -145,11 +152,11 @@ def frame_of(lists: dict, procs: int = 1) -> pd.DataFrame:
             continue
         f = pd.DataFrame({"li": i, "final": g["final"].to_numpy(np.float64) if "final" in g else np.nan,
                           "set": g["set"].to_numpy(dtype=object) if "set" in g else "K", "smiles": g["smiles"].to_numpy(dtype=object)})
-        for c in (*COLS, *OWN):
+        for c in (*COLS, *OWN, *EVID):
             f[c] = g[c].to_numpy(np.float64) if c in g else np.nan
         parts.append(f)
     if not parts:
-        return pd.DataFrame(columns=["li", "final", "set", "smiles", "formula", *COLS, *OWN])
+        return pd.DataFrame(columns=["li", "final", "set", "smiles", "formula", *COLS, *OWN, *EVID])
     f = pd.concat(parts, ignore_index=True)
     f["formula"] = isosim.formulas(f["smiles"].to_numpy(dtype=object), procs)
     return f
@@ -168,13 +175,14 @@ def rerank(lists: dict, folder, mark: str | None = None, procs: int = 1) -> tupl
         return dict(lists), {"lists": int(len(lists)), "scored": 0, "changed": 0, "firsts_changed": 0, "strong": 0, "bonus": info["bonus"],
                              "skip_strong": bool(info["skip_strong"]), "seconds": 0.0}
     gain, cols = dict(info.get("gain") or {}), list(info["features"])
-    reads = [c for c in (*COLS, *OWN) if c in cols or f"{c}_z" in cols]
+    reads = [c for c in (*COLS, *OWN, *EVID) if c in cols or f"{c}_z" in cols]
     missing = [c for c in reads if not np.isfinite(f[c].to_numpy(np.float64)).any()
-               and (c in OWN or max(gain.get(c, 0.0), gain.get(f"{c}_z", 0.0)) >= NEEDED)]
+               and (c in OWN or c in EVID or max(gain.get(c, 0.0), gain.get(f"{c}_z", 0.0)) >= NEEDED)]
     if missing:
         raise ValueError(f"the stack reads {missing} and the file's lists do not have them: " + (
             "casmi26.zero.infer writes the ranker's word only for the step stack of a list that goes through the gate"
-            if set(missing) <= set(OWN) else "the pack's table is not the one it was fitted on"))
+            if set(missing) <= set(OWN) else "the documentation and the NP-likeness come with --docs and --np"
+            if set(missing) <= set(OWN) | set(EVID) else "the pack's table is not the one it was fitted on"))
     g = f["li"].to_numpy()
     start, size, first = spans(g)
     pred = model.predict(features(f, cols))
@@ -233,8 +241,17 @@ def bench_lists(rank_dir, folds, lanes, docs=None, procs: int = 1, chain=None, s
     return f, L, errs.Board(L, judge.worlds), now, report, told
 
 
+def choose(cells: list) -> dict:
+    """The setting with the most gold change among those whose silver change is SILVER_FLOOR or more; when none is, the
+    one with the most gold + silver."""
+    ok = [c for c in cells if c["silver"]["change"] >= SILVER_FLOOR - 1e-12]
+    if ok:
+        return max(ok, key=lambda c: (c["gold"]["change"], c["silver"]["change"]))
+    return max(cells, key=lambda c: c["gold"]["change"] + c["silver"]["change"])
+
+
 def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False, which: str | None = None) -> dict:
-    """The measure of every set of SETS out of fold, and the model of the one that pays the most (of CHOSEN_AMONG; of
+    """The measure of every set of SETS out of fold, and the model of the setting `choose` picks (of CHOSEN_AMONG; of
     `which` alone when it names one) on every list. The grid of every set is in the result and in stack.json."""
     import lightgbm as lgb
 
@@ -281,12 +298,14 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
           f"or more; the gate: " + ("the constants" if told["by"] == "constants" else f"the chain by the {told['by']} at strength {told['strength']:g}")
           + ("" if told["docs"] else "; NO docs table (docs 0)"), flush=True)
     print(f"ZSTACK the first {DEPTH} places ordered again, out of fold. bonus: what the first candidate's score is raised by; `weak lists only`: a list "
-          f"with a library match of {STRONG:g} or more is not touched. gains and costs apart; `as September paid`: gains x {GAIN:g} + costs x {COST:g}", flush=True)
+          f"with a library match of {STRONG:g} or more is not touched. gains and costs apart", flush=True)
     print("ZSTACK the sets of columns: [list] the list alone (its order, the sets, the formulas, the table's columns); [ranker] and what the candidate's own "
           "ranker said inside its set (score, place); [chance] and its chance before the evidence (shows what the evidence added: measured, "
-          "chosen only by --set chance)", flush=True)
-    best, kept = None, {}
-    for name in SETS:
+          "chosen only by --set chance); [docs] the ranker's word and the documentation and the NP-likeness as they are", flush=True)
+    if which == "docs" and not told["docs"]:
+        raise SystemExit("ZSTACK FAILED: --set docs reads the documentation: it needs --docs (the documentation's table)")
+    cands, kept = [], {}
+    for name in [n for n in SETS if told["docs"] or n != "docs"]:   # without the table the set docs would learn a column the kernel fills
         cols = names(name)
         X = features(f, cols)
         pred = np.full(len(g), np.nan)
@@ -313,15 +332,16 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
                 grid[f"{'weak' if skip else 'every'} {bonus:g}"] = cell
                 print(f"ZSTACK [{name:<6}] {'weak lists only' if skip else 'every list     '}, bonus {bonus:>3g}: " + " | ".join(
                     f"{r} {cell[r]['change']:+.4f} (" + " ".join(f"{k} {v:+.3f}" for k, v in cell[r]["worlds"].items())
-                    + f"; gains {cell[r]['gains']:+.4f}, costs {cell[r]['costs']:+.4f}; as September paid {cell[r]['paid']:+.4f})" for r in READ)
+                    + f"; gains {cell[r]['gains']:+.4f}, costs {cell[r]['costs']:+.4f})" for r in READ)
                     + f" | made first {cell['made_first']:,}, taken from the first {cell['lost_first']:,}", flush=True)
-                if (name == which if which else name in CHOSEN_AMONG) and (best is None or cell["paid"] > best["paid"] + 1e-9):
-                    best = cell
-        top = max(grid.values(), key=lambda c: c["paid"])
-        print(f"ZSTACK [{name:<6}] its best as September paid: {'the weak lists only' if top['skip_strong'] else 'every list'}, bonus {top['bonus']:g}: "
-              + ", ".join(f"{r} {top[r]['paid']:+.4f}" for r in READ) + f" (the two {top['paid']:+.4f})", flush=True)
+                if name == which if which else name in CHOSEN_AMONG:
+                    cands.append(cell)
+        top = choose(list(grid.values()))
+        print(f"ZSTACK [{name:<6}] its best (the most gold with the silver at {SILVER_FLOOR:+g} or more): {'the weak lists only' if top['skip_strong'] else 'every list'}, "
+              f"bonus {top['bonus']:g}: " + ", ".join(f"{r} {top[r]['change']:+.4f}" for r in READ), flush=True)
         res["sets"][name] = grid
         kept[name] = (X, cols)
+    best = choose(cands)
     X, cols = kept[best["set"]]
     model = grown(X, cols, teaches)
     gain = model.feature_importance("gain").astype(np.float64)
@@ -333,11 +353,12 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
     (out / "stack.json").write_text(json.dumps(use, indent=1) + "\n")
     res.update(chosen=best, grid=res["sets"][best["set"]], gain=gain, seconds=round(time.time() - start, 1))
     print("ZSTACK what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in sorted(gain.items(), key=lambda nv: -nv[1])[:14]), flush=True)
-    print(f"ZSTACK chosen (the most as September paid, gold + silver, " + (f"of the set {which}" if which else f"of the sets {' and '.join(CHOSEN_AMONG)}")
+    print(f"ZSTACK chosen (the most gold among the settings whose silver change is {SILVER_FLOOR:+g} or more, " + (f"of the set {which}" if which else f"of the sets {', '.join(CHOSEN_AMONG)}")
           + f"): the set {best['set']}, {'the weak lists only' if best['skip_strong'] else 'every list'}, bonus "
-          f"{best['bonus']:g}: " + ", ".join(f"{r} {best[r]['change']:+.4f} on the bench, {best[r]['paid']:+.4f} as September paid" for r in READ), flush=True)
-    print("ZSTACK verdict: " + ("it pays as September paid: worth one submission" if best["paid"] > 0 else
-                                "NO setting pays as September paid: the model is written, and it is not worth a submission as it is"), flush=True)
+          f"{best['bonus']:g}: " + ", ".join(f"{r} {best[r]['change']:+.4f} (gains {best[r]['gains']:+.4f}, costs {best[r]['costs']:+.4f})" for r in READ), flush=True)
+    good = best["gold"]["change"] > 0 and best["silver"]["change"] >= SILVER_FLOOR
+    print("ZSTACK verdict: " + ("it gains on the gold and does not lose on the silver: worth one submission" if good else
+                                "NO setting gains on the gold without losing on the silver: the model is written, and it is not worth a submission as it is"), flush=True)
     print(f"ZSTACK written: {out / 'stack.txt'} and stack.json (one model on {int(teaches.sum()):,} lists, {rounds} rounds; Phase 1 {use['phase1']}) "
           f"in {res['seconds']:.0f} s", flush=True)
     return res

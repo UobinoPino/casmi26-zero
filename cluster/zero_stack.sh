@@ -9,8 +9,8 @@
 # From the login node (every option after --submit goes to submit.sh):
 #   ZENC_RUN=e6s35 bash cluster/zero_stack.sh --submit [--after JOBID]
 # ZSTACK_GATE=rankers:1 | columns:0.5 | constants   the gate that merges the sets; left out: the chain of the pack's gate.json
-# ZSTACK_SET=list|ranker|chance   the set of columns to write (casmi26.zero.stack.SETS); left out: the one of list and
-#                     ranker that pays the most. Every set is measured and printed whatever this says
+# ZSTACK_SET=list|ranker|chance|docs   the set of columns to write (casmi26.zero.stack.SETS); left out: the one of list,
+#                     ranker and docs that gains the most gold without losing silver. Every set is measured and printed
 # ZSTACK_FOR=name     the pack the files go to (zero/pack-name); left out: the run's own. A pack of another Phase 1 takes
 #                     them only with ZSTACK_ANY=1 (the kernel then orders that pack's lists with this run's model)
 # ZSTACK_UPLOAD=1     uploads the pack again, with the two files (cluster/upload_models.sh, as cluster/zero_pack.sh does)
@@ -54,7 +54,7 @@ if [ -z "$gate" ]; then                                    # the chain the pack 
   done
 fi
 [ "$gate" = "constants" ] && gate=""
-case "${ZSTACK_SET:-}" in ""|list|ranker|chance) ;; *) echo "ZSTACK FAILED: ZSTACK_SET is list, ranker or chance, not '$ZSTACK_SET'"; exit 2 ;; esac
+case "${ZSTACK_SET:-}" in ""|list|ranker|chance|docs) ;; *) echo "ZSTACK FAILED: ZSTACK_SET is list, ranker, chance or docs, not '$ZSTACK_SET'"; exit 2 ;; esac
 case "$gate" in ""|columns:*|rankers:*) ;; *) echo "ZSTACK FAILED: ZSTACK_GATE is constants or BY:STRENGTH, BY columns or rankers (rankers:1), not '$gate'"; exit 2 ;; esac
 echo "[$(date -Is)] zero_stack on $(hostname): $P cores, Phase 1 in $R, the documentation's table ${docs:-NOT FOUND (no docs)}, the gate: ${gate:-the constants of rank.json}, results $O, the pack $K"
 [ -s "$F/molecules.parquet" ] || { echo "ZSTACK FAILED: no split in $F"; exit 2; }
