@@ -27,8 +27,16 @@ What keeps the measure honest:
             More documented never speaks against a promotion (UP: the model is held monotone in the lead and in the
             candidate's own documentation), so a fit cannot carve a hole around a few gold molecules.
 
+The weight of the NP-likeness (--np of the kernel; 1 in the bench's lists, casmi26.zero.isosim.SHIPPED) changes the
+lists the promotion is read on: the order inside the sets, the gap, which candidate of P comes first. --np-weights
+W1,W2,... measures the lists at every weight (each one's board, with no promotion: the weight alone) and the learned
+promotion fitted again on each (blind, as above); then the weight is chosen two ways, each blind (on the other folds,
+read on the held one) and open: by the lists alone, and by the lists with their promotion. The model written is the
+one of the weight chosen with the promotion on every fold, and promo.json says its weight (np_w): the kernel refuses
+another --np.
+
     python -m casmi26.zero.promo --rank RANK --folds SPLIT --lanes BENCH --out OUT --docs docs.parquet
-                                 [--gate columns|rankers:STRENGTH] [--procs N]
+                                 [--gate columns|rankers:STRENGTH] [--np-weights 0.5,1,1.5,2,3] [--procs N]
 Writes OUT/promo.txt (the model on every fold), OUT/promo.json (its columns, TAU, the measure), OUT/promo_lines.txt.
 The lines to read start with ZPROMO. Kernel: apply(lists, folder), the lists of casmi26.zero.infer in their order.
 """
@@ -359,18 +367,43 @@ def lines(d: dict) -> str:
 
 
 # ---- the measure, on the bench ------------------------------------------------------------------------------------------
-def run(rank_dir, folds, lanes, out, docs, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False) -> dict:
+def shipped_np() -> float:
+    """The weight of the NP-likeness in the bench's lists (and in the kernel's, --np 1)."""
+    from casmi26.zero import isosim
+
+    return float(isosim.SHIPPED["np"])
+
+
+def _log_softmax(x: np.ndarray, group: np.ndarray) -> np.ndarray:
+    """log softmax inside every group (any order), floored as casmi26.zero.errs.candidates floors it."""
+    x = np.asarray(x, np.float64)
+    top = pd.Series(x).groupby(group, sort=False).transform("max").to_numpy(np.float64)
+    e = np.exp(x - top)
+    return np.log(np.maximum(e / pd.Series(e).groupby(group, sort=False).transform("sum").to_numpy(np.float64), 1e-300))
+
+
+def reweigh(a: pd.DataFrame, w: float) -> pd.DataFrame:
+    """The rows of casmi26.zero.errs.candidates with the NP-likeness weighed at `w` inside every set in place of the
+    shipped weight: final, f_nomass, f_nodocs and e_np as the bench would have made them (the set's chance, the
+    ranker, the documentation and the mass are kept)."""
+    sid = a["sid"].to_numpy(np.int64)
+    sc = a["sc"].to_numpy(np.float64)
+    ev = a["e_np"].to_numpy(np.float64) / shipped_np()
+    e_docs = a["e_docs"].to_numpy(np.float64)
+    e_mass = a["e_mass"].to_numpy(np.float64)
+    lp = a["f_ranker"].to_numpy(np.float64) - _log_softmax(sc, sid)        # the set's chance, as the chain gave it
+    b = a.copy()
+    b["e_np"] = w * ev
+    b["f_nomass"] = lp + _log_softmax(sc + w * ev + e_docs, sid)
+    b["f_nodocs"] = lp + _log_softmax(sc + w * ev, sid) + e_mass
+    b["final"] = b["f_nomass"].to_numpy(np.float64) + e_mass
+    return b
+
+
+def _ready(rank_dir, folds, lanes, docs, procs, start, chain):
+    """The rows of Phase 1 with the ranker's word inside the sets and the documentation count by count."""
     from casmi26.zero import docs as zdocs
-    from casmi26.zero import evid, gate, rank
-
-    start = time.time()
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    said: list[str] = []
-
-    def say(text: str) -> None:
-        said.append("ZPROMO " + text)
-        print("ZPROMO " + text, flush=True)
+    from casmi26.zero import evid
 
     a, _, kinds, _, with_docs, report, told = errs.candidates(rank_dir, docs, procs, None, start, chain, folds, lanes)
     if not with_docs or "P" not in kinds or "q_mass" not in a.columns:
@@ -383,6 +416,75 @@ def run(rank_dir, folds, lanes, out, docs, procs: int = 1, chain=None, rounds: i
     for name, v in zdocs.more(table, a["key14"].to_numpy(dtype=object)).items():
         a[name] = np.where(documented, v, np.nan)
         have.append(name)
+    return a, kinds, have, report, told
+
+
+def _learned(L, a, board, held, cands, have, procs, rounds):
+    """The learned promotion on one set of lists, out of fold: (the lab, the pairs promoted blind, the key chosen for each
+    fold, the scores and best pairs of every set of columns, the columns of each)."""
+    E = events(L, a, DEPTH, cands)
+    E = E[E["first_set"].isin(OVER)].reset_index(drop=True)
+    lab = xdlab.Lab(E, board, len(L))
+    P = pairs(a, E)
+    y, role, fold, lid = E["now_right"].to_numpy(bool), E["role"].to_numpy(dtype=object), E["fold"].to_numpy(np.int64), E["lid"].to_numpy(np.int64)
+    scores, inner, kept = {}, {}, {}
+    for name in SETS:
+        cols = names(name, have)
+        X = design(P, cols)
+        scores[name] = oof(X, y, role, fold, held, cols, procs=procs, rounds=rounds)
+        inner[name] = {k: oof(X, y, role, fold, held, cols, skip=k, procs=procs, rounds=rounds) for k in held}
+        kept[name] = (X, cols)
+    top = {name: best_of(scores[name], lid) for name in SETS}
+    top_in = {name: {k: best_of(inner[name][k], lid) for k in held} for name in SETS}
+
+    def options(k):
+        return [((name, tau), top_in[name][k] & (inner[name][k] >= tau), top[name] & (scores[name] >= tau)) for name in SETS for tau in TAUS]
+
+    take, chose = blind(lab, fold, held, options)
+    return lab, take, chose, scores, top, kept
+
+
+def _write(out, lab, scores, top, kept, cands, have, report, told, any_phase1, rounds, procs, bench: dict, np_w: float, say) -> dict | None:
+    """The model of the setting chosen on every fold, grown on every pair, and promo.json; None when no setting gains."""
+    from casmi26.zero import gate
+
+    key, take = open_best(lab, [((name, tau), top[name] & (scores[name] >= tau)) for name in SETS for tau in TAUS])
+    if key is None:
+        return None
+    name, tau = key
+    X, cols = kept[name]
+    E = lab.E
+    y, role = E["now_right"].to_numpy(bool), E["role"].to_numpy(dtype=object)
+    model = grow(X, y, weights(role, np.ones(len(y), bool)), cols, procs, rounds)
+    if model is None:
+        return None
+    gain = model.feature_importance("gain").astype(np.float64)
+    gain = {n: round(float(v / max(gain.sum(), 1e-12)), 4) for n, v in zip(cols, gain) if v > 0}
+    model.save_model(str(Path(out) / "promo.txt"))
+    use = {"features": cols, "set": name, "counts": have, "tau": float(tau), "cands": int(cands), "over": list(OVER), "depth": DEPTH,
+           "phase1": gate.mark(report), "any_phase1": bool(any_phase1), "rounds": rounds, "gain": gain, "np_w": float(np_w),
+           "gate": {k: told[k] for k in ("by", "strength") if k in told}, "made": time.strftime("%Y-%m-%d %H:%M:%S"),
+           "bench": {**bench, "open": lab.cell(take, worlds=True)}, "pairs": int(len(y))}
+    (Path(out) / "promo.json").write_text(json.dumps(use, indent=1, default=_plain) + "\n")
+    say("what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in sorted(gain.items(), key=lambda nv: -nv[1])[:12]))
+    say(xdlab.line(f"written: {said_model(key)}, P's first {cands}, the NP-likeness at {np_w:g}, one model on {len(y):,} pairs (this line is open: "
+                   "chosen on every fold)", lab.cell(take, worlds=True)))
+    return {"set": name, "tau": float(tau), "gain": gain}
+
+
+def run(rank_dir, folds, lanes, out, docs, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False) -> dict:
+    from casmi26.zero import rank
+
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    said: list[str] = []
+
+    def say(text: str) -> None:
+        said.append("ZPROMO " + text)
+        print("ZPROMO " + text, flush=True)
+
+    a, kinds, have, report, told = _ready(rank_dir, folds, lanes, docs, procs, start, chain)
     judge = rank.Judge(folds, lanes, a, procs)
     L, a, _ = errs.lists_of(a, judge, kinds, procs)
     board = errs.Board(L, judge.worlds)
@@ -493,28 +595,121 @@ def run(rank_dir, folds, lanes, out, docs, procs: int = 1, chain=None, rounds: i
     good = key is not None and learned["silver"] >= FLOOR - 1e-12 and learned["gold"] >= hand["gold"] + MARGIN
     res.update(chosen_cands=int(cands), hand_blind=hand, learned_blind=learned, worth=bool(good), written=False)
     if key is not None:
-        name, tau = key
-        E = lab.E
-        X, cols = kept[(cands, name)]
-        y, role = E["now_right"].to_numpy(bool), E["role"].to_numpy(dtype=object)
-        every = np.ones(len(y), bool)
-        model = grow(X, y, weights(role, every), cols, procs, rounds)
-        if model is not None:
-            gain = model.feature_importance("gain").astype(np.float64)
-            gain = {n: round(float(v / max(gain.sum(), 1e-12)), 4) for n, v in zip(cols, gain) if v > 0}
-            model.save_model(str(out / "promo.txt"))
-            use = {"features": cols, "set": name, "counts": have, "tau": float(tau), "cands": int(cands), "over": list(OVER), "depth": DEPTH,
-                   "phase1": gate.mark(report), "any_phase1": bool(any_phase1), "rounds": rounds, "gain": gain,
-                   "gate": {k: told[k] for k in ("by", "strength") if k in told}, "made": time.strftime("%Y-%m-%d %H:%M:%S"),
-                   "bench": {"blind": learned, "hand_blind": hand, "open": lab.cell(take, worlds=True), "worth": bool(good)}, "pairs": int(len(y))}
-            (out / "promo.json").write_text(json.dumps(use, indent=1, default=_plain) + "\n")
-            res.update(written=True, set=name, tau=float(tau), gain=gain)
-            say("what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in sorted(gain.items(), key=lambda nv: -nv[1])[:12]))
-            say(xdlab.line(f"written: {said_model(key)}, P's first {cands}, one model on {len(y):,} pairs (this line is open: chosen on every fold)", lab.cell(take, worlds=True)))
+        made = _write(out, lab, scores, top, {name: kept[(cands, name)] for name in SETS}, cands, have, report, told, any_phase1, rounds, procs,
+                      {"blind": learned, "hand_blind": hand, "worth": bool(good)}, shipped_np(), say)
+        if made is not None:
+            res.update(written=True, **made)
     if not res["written"]:
         say("no setting gains on the gold with the silver kept: nothing was written")
     say("verdict: " + (f"blind, it beats the hand rule by {MARGIN:g} or more on the gold and keeps the silver: worth one submission in place of xdocs" if good else
                        f"blind, it does NOT beat the hand rule by {MARGIN:g} on the gold with the silver kept: the hand rule stays"))
+    say(f"done in {time.time() - start:.0f}s")
+    (out / "promo_lines.txt").write_text("\n".join(said) + "\n")
+    (out / "promo_measure.json").write_text(json.dumps(res, indent=1, default=_plain))
+    return res
+
+
+def pick_weight(gain: dict, ref: float, held: list, floor: float = FLOOR) -> tuple[dict, float | None]:
+    """gain: {w: {role: {fold: board}}}. The weight chosen blind (for every held fold, on the other folds: the most gold
+    with the silver no more than `floor` under the weight ref's; ref when none gains) and the one chosen on every fold."""
+    def d(w, r, ks):
+        return float(sum(gain[w][r][k] - gain[ref][r][k] for k in ks))
+
+    def choose(ks, share):
+        ok = [w for w in gain if d(w, "silver", ks) >= floor * share - 1e-12]
+        best = max(ok, key=lambda w: (round(d(w, "gold", ks), 9), d(w, "silver", ks), -abs(w - ref))) if ok else ref
+        return best if d(best, "gold", ks) > 1e-9 else ref
+
+    share = max(len(held) - 1, 1) / max(len(held), 1)
+    return {k: choose([j for j in held if j != k], share) for k in held}, choose(held, 1.0)
+
+
+def sweep(rank_dir, folds, lanes, out, docs, ws, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False,
+          cands: int = CANDS[-1]) -> dict:
+    """The NP-likeness at every weight of `ws` and the learned promotion fitted again on each (the module's text)."""
+    from casmi26.zero import rank
+
+    start = time.time()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    said: list[str] = []
+
+    def say(text: str) -> None:
+        said.append("ZPROMO " + text)
+        print("ZPROMO " + text, flush=True)
+
+    ref = shipped_np()
+    ws = sorted({float(w) for w in ws} | {ref})
+    if ws[0] <= 0:
+        raise SystemExit("ZPROMO FAILED: --np-weights are above 0 (the kernel weighs no NP-likeness at 0, and the model reads it)")
+    a0, kinds, have, report, told = _ready(rank_dir, folds, lanes, docs, procs, start, chain)
+    judge = rank.Judge(folds, lanes, a0, procs)
+    say("the gate: " + ("the constants of rank.json" if told["by"] == "constants" else f"the chain by the {told['by']} at strength {told['strength']:g}"))
+    say(f"the NP-likeness at {', '.join(f'{w:g}' for w in ws)} (the lists shipped today: {ref:g}); the promotion fitted again on each, P's first {cands}; "
+        "the documentation count by count: " + ", ".join(have))
+    lists, promo_g, total, per = {}, {}, {}, {}
+    held: list = []
+    for w in ws:
+        L, a, _ = errs.lists_of(reweigh(a0, w), judge, kinds, procs)
+        board = errs.Board(L, judge.worlds)
+        if not held:
+            held = sorted(int(v) for v in set(L["fold"].to_numpy(np.int64).tolist()) if v >= 0)
+            if len(held) < 3:
+                raise SystemExit("ZPROMO FAILED: the panel has fewer than three folds: a choice cannot be made blind")
+        r_ = errs.rr(L["place"].to_numpy())
+        fl = L["fold"].to_numpy(np.int64)
+        lists[w] = {r: {k: board(r_, r, only=fl == k) for k in held} for r in errs.READ}
+        whole = {r: board(r_, r) for r in errs.READ}
+        lab, take, chose, scores, top, kept = _learned(L, a, board, held, cands, have, procs, rounds)
+        ef = lab.E["fold"].to_numpy(np.int64)
+        promo_g[w] = {r: {k: float(lab.dw[r][take & (ef == k)].sum()) for k in held} for r in errs.READ}
+        total[w] = {r: {k: lists[w][r][k] + promo_g[w][r][k] for k in held} for r in errs.READ}
+        cell = lab.cell(take, worlds=True)
+        per[w] = {"board": whole, "promo_blind": cell, "chosen": {str(k): said_model(v) for k, v in chose.items()}, "kept": (lab, scores, top, kept)}
+        say(f"np {w:g}: the lists alone, board " + ", ".join(f"{r} {whole[r]:.4f}" for r in errs.READ) + " | "
+            + xdlab.line("the promotion fitted on them, blind", cell))
+        _log(f"np {w:g} done", start)
+
+    say("== the weight, against the lists shipped today (np " + f"{ref:g}" + ", no promotion)")
+    for w in ws:
+        dl = {r: sum(lists[w][r].values()) - sum(lists[ref][r].values()) for r in errs.READ}
+        dt = {r: sum(total[w][r].values()) - sum(lists[ref][r].values()) for r in errs.READ}
+        say(f"np {w:g}: the lists alone gold {dl['gold']:+.4f}, silver {dl['silver']:+.4f} | with their promotion (blind) gold {dt['gold']:+.4f}, "
+            f"silver {dt['silver']:+.4f}")
+    res: dict = {"rank": str(rank_dir), "gate": told, "weights": ws, "ref": ref, "folds": held, "cands": int(cands), "counts": have,
+                 "per": {str(w): {k: v for k, v in per[w].items() if k != "kept"} for w in ws}}
+
+    def blind_read(gain, base, chosen):
+        return {r: float(sum(gain[chosen[k]][r][k] - base[r][k] for k in held)) for r in errs.READ}
+
+    alone_k, alone_open = pick_weight(lists, ref, held)
+    joint_k, joint_open = pick_weight(total, ref, held)
+    alone = blind_read(lists, lists[ref], alone_k)
+    joint = blind_read(total, lists[ref], joint_k)
+    joint_vs = blind_read(total, total[ref], joint_k)
+    seq = {r: sum(total[alone_open][r].values()) - sum(lists[ref][r].values()) for r in errs.READ}
+    say("== the choice, blind (the weight chosen on the other folds, read on the held one)")
+    say(f"the NP-likeness alone: gold {alone['gold']:+.4f}, silver {alone['silver']:+.4f} | by fold: " + "; ".join(f"{k}: {w:g}" for k, w in alone_k.items())
+        + f" | open: {alone_open:g}")
+    say(f"the NP-likeness and the promotion together: gold {joint['gold']:+.4f}, silver {joint['silver']:+.4f} against the lists of today; "
+        f"gold {joint_vs['gold']:+.4f}, silver {joint_vs['silver']:+.4f} against today's lists with the promotion of np {ref:g} | by fold: "
+        + "; ".join(f"{k}: {w:g}" for k, w in joint_k.items()) + f" | open: {joint_open:g}")
+    say(f"np first, then the promotion (the weight chosen open by the lists alone, {alone_open:g}, and its promotion blind): gold {seq['gold']:+.4f}, "
+        f"silver {seq['silver']:+.4f}")
+    res.update(alone_blind=alone, alone_by_fold=alone_k, alone_open=alone_open, joint_blind=joint, joint_vs_promo=joint_vs, joint_by_fold=joint_k,
+               joint_open=joint_open, sequential=seq, written=False)
+    moves = joint_open != ref and joint_vs["gold"] > 1e-9 and joint_vs["silver"] >= FLOOR - 1e-12   # blind, it must beat np ref with its promotion
+    w = joint_open if moves else ref
+    lab, scores, top, kept = per[w]["kept"]
+    made = _write(out, lab, scores, top, kept, cands, have, report, told, any_phase1, rounds, procs,
+                  {"blind": per[w]["promo_blind"], "np_joint_blind": joint, "np_alone_blind": alone}, w, say)
+    res["np_moves"] = bool(moves)
+    if made is not None:
+        res.update(written=True, np_w=w, **made)
+        say(f"verdict: ship with --np {w:g} and --after promo,... (the model of the lists at np {w:g} is in {out})" + (
+            "" if moves else f": blind, no other weight beats np {ref:g} with its promotion on the gold with the silver kept"))
+    else:
+        say("no setting of the promotion gains at the weight chosen: nothing was written")
     say(f"done in {time.time() - start:.0f}s")
     (out / "promo_lines.txt").write_text("\n".join(said) + "\n")
     (out / "promo_measure.json").write_text(json.dumps(res, indent=1, default=_plain))
@@ -534,6 +729,7 @@ def main(argv=None) -> None:
     ap.add_argument("--docs", required=True, help="the table of casmi26.zero.docs (with the names and the patents when it has them)")
     ap.add_argument("--gate", default=None, help="BY:STRENGTH (columns:0.5, rankers:1, ...), as casmi26.zero.errs; left out: the constants of rank.json")
     ap.add_argument("--any-phase1", action="store_true", help="the promotion may be applied to the lists of a pack of another Phase 1")
+    ap.add_argument("--np-weights", default=None, help="W1,W2,...: the NP-likeness at every weight, with the promotion fitted again on each")
     ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
     chain = None
@@ -542,7 +738,14 @@ def main(argv=None) -> None:
         if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
             raise SystemExit(f"ZPROMO FAILED: --gate is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1, not {a.gate}")
         chain = (by, float(strength or 1))
-    run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, chain, any_phase1=a.any_phase1)
+    if a.np_weights:
+        try:
+            ws = [float(x) for x in a.np_weights.split(",") if x.strip()]
+        except ValueError:
+            raise SystemExit(f"ZPROMO FAILED: --np-weights is W1,W2,... like 0.5,1,2, not {a.np_weights}") from None
+        sweep(a.rank, a.folds, a.lanes, a.out, a.docs, ws, a.procs, chain, any_phase1=a.any_phase1)
+    else:
+        run(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, chain, any_phase1=a.any_phase1)
 
 
 if __name__ == "__main__":

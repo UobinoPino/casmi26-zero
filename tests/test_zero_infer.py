@@ -1010,13 +1010,22 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     with pytest.raises(ValueError, match="the documentation's table docs.parquet has no \\['syns', 'pats'\\]"):
         infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", after="promo",
                   promo=tmp / "promo_all", errors="raise", **how)
+    with pytest.raises(ValueError, match="fitted on lists with the NP-likeness at 1 in every set: it needs --np-weight 1, not none"):
+        infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=table_d, docs_weight="2", after="promo", promo=tmp / "promo_docs",
+                  errors="raise", **how)                                  # the bench's lists weigh the NP-likeness in: so must the kernel's
+    grown(tmp / "promo_np2", tau=0.05, phase1=mark, np_w=2.0)
+    with pytest.raises(ValueError, match="at 2 in every set: it needs --np-weight 2"):
+        infer.run(test, pack, tmp / "e_bad" / "submission.csv", docs=table_d, docs_weight="2", np_weight="P:2,K:2", after="promo",
+                  promo=tmp / "promo_np2", errors="raise", **how)
     assert not (tmp / "e_bad").exists()
-    pr = infer.run(test, pack, tmp / "e_promo" / "submission.csv", docs=table_d, docs_weight="2", after="promo", promo=tmp / "promo_docs",
-                   errors="raise", **how)
+    pr = infer.run(test, pack, tmp / "e_promo" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", after="promo",
+                   promo=tmp / "promo_docs", errors="raise", **how)
     d = pr["after"]["promo"]
     assert pr["fallbacks"] == [] and d["with_p"] > 0 and d["moved"] > 0 and d["cands"] == 1
     cp = pd.read_csv(tmp / "e_promo" / "submission.csv")
-    moved = [(x, y) for x, y in zip(c["smiles"], cp["smiles"]) if x.split(";")[0] != y.split(";")[0]]
+    infer.run(test, pack, tmp / "e_dn" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", errors="raise", **how)
+    cn = pd.read_csv(tmp / "e_dn" / "submission.csv")                       # the same list without the step
+    moved = [(x, y) for x, y in zip(cn["smiles"], cp["smiles"]) if x.split(";")[0] != y.split(";")[0]]
     assert len(moved) == d["moved"] and all(sorted(x.split(";")) == sorted(y.split(";")) for x, y in moved)   # the same structures, the first other
     assert all(y.split(";")[0] in p_smiles for _, y in moved)
     assert any(x.startswith("ZINFER after promo:") for x in infer.lines(pr))
@@ -1029,6 +1038,9 @@ def test_the_evidence_before_the_cut(kaggle, monkeypatch):
     assert zpromo.reads(zpromo.load(tmp / "promo_two")[1]["features"]) == ["docs", "d_sids", "d_pmids", "set_z", "set_p", "lib_best", "np"]
     pa2 = infer.run(test, pack, tmp / "e_promo2" / "submission.csv", docs=table_d, docs_weight="2", np_weight="1", after="promo",
                     promo=tmp / "promo_two", errors="raise", **how)
+    pa3 = infer.run(test, pack, tmp / "e_promo3" / "submission.csv", docs=table_d, docs_weight="2", np_weight="2", after="promo",
+                    promo=tmp / "promo_np2", errors="raise", **how)
+    assert pa3["fallbacks"] == [] and pa3["np"]["weights"]["K"] == pa3["np"]["weights"]["P"] == 2.0
     assert pa2["fallbacks"] == [] and pa2["after"]["promo"]["cands"] == 3 and pa2["after"]["promo"]["with_p"] > 0
 
     # how much a candidate looks like a natural product, inside the sets: every set keeps its own chance, and a candidate

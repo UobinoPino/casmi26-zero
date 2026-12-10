@@ -113,7 +113,7 @@ def test_a_choice_made_blind_cannot_see_the_fold_it_is_read_on():
     assert not none.any() and set(said.values()) == {None}                   # no promotion is a setting too
 
 
-def grown(tmp_path, tau=0.5, cands=1, which="docs", counts=promo.COUNTS, phase1="abc"):
+def grown(tmp_path, tau=0.5, cands=1, which="docs", counts=promo.COUNTS, phase1="abc", np_w=None):
     """A model that promotes the far more documented candidate, written as the measure writes it."""
     rng = np.random.default_rng(0)
     n = 600
@@ -127,7 +127,7 @@ def grown(tmp_path, tau=0.5, cands=1, which="docs", counts=promo.COUNTS, phase1=
     tmp_path.mkdir(parents=True, exist_ok=True)
     model.save_model(str(tmp_path / "promo.txt"))
     (tmp_path / "promo.json").write_text(json.dumps({"features": cols, "set": which, "counts": list(counts), "tau": tau, "cands": cands, "over": ["K"],
-                                                     "depth": 25, "phase1": phase1}))
+                                                     "depth": 25, "phase1": phase1, **({} if np_w is None else {"np_w": np_w})}))
     return model
 
 
@@ -223,3 +223,54 @@ def test_the_measure_on_phase_1(chain, capsys):  # noqa: F811
         assert told["lists"] == len(lists_k) and told["with_p"] > 0
     else:
         assert not (tmp / "promo" / "promo.json").exists() and any("nothing was written" in x for x in said)
+
+
+def test_the_weight_of_the_np_likeness_and_its_choice(chain, capsys):  # noqa: F811
+    """reweigh gives the bench's own lists at the shipped weight and the lists without the NP-likeness at 0; the sweep
+    measures every weight with its promotion and writes the model of the weight it chose, with that weight."""
+    from casmi26.zero import rank
+
+    tmp, folds = chain["tmp"], chain["w"]["folds"]
+    made = tmp / "rank"
+    if not (made / "rank.json").exists():
+        rank.run(made, folds, tmp / "bench", made, procs=2, rounds=40)
+    t = pd.read_parquet(made / "table.parquet")
+    d = t[["key14", "q_mass"]].drop_duplicates("key14").sort_values("q_mass")
+    docs_f = tmp / "promo_docs_np.parquet"
+    pd.DataFrame({"key14": d["key14"].to_numpy(), "mass": d["q_mass"].to_numpy(np.float64), "sids": np.full(len(d), 3, np.int32),
+                  "pmids": np.arange(len(d), dtype=np.int32) % 7}).to_parquet(docs_f, index=False)
+    a, _, _, _, _, _, _ = errs.candidates(made, docs_f, 2, None, None, None, folds, tmp / "bench")
+    same = promo.reweigh(a, promo.shipped_np())
+    for c in ("final", "f_nomass", "f_nodocs", "e_np"):
+        assert same[c].to_numpy() == pytest.approx(a[c].to_numpy(), abs=1e-9)
+    assert promo.reweigh(a, 0.0)["final"].to_numpy() == pytest.approx(a["f_nonp"].to_numpy(), abs=1e-9)
+    two = promo.reweigh(a, 2.0)
+    assert two["e_np"].to_numpy() == pytest.approx(2.0 * a["e_np"].to_numpy())
+    chance = two.assign(p=np.exp(two["f_nomass"])).groupby("sid")["p"].sum()                    # the set's chance is kept
+    base = a.assign(p=np.exp(a["f_ranker"])).groupby("sid")["p"].sum()
+    assert chance.to_numpy() == pytest.approx(base.to_numpy(), rel=1e-6)
+
+    # the choice of a weight: blind on the other folds, ref when none gains, the silver kept
+    g = {1.0: {"gold": {0: 0.0, 1: 0.0, 2: 0.0}, "silver": {0: 0.0, 1: 0.0, 2: 0.0}},
+         2.0: {"gold": {0: 0.01, 1: 0.01, 2: -0.05}, "silver": {0: 0.0, 1: 0.0, 2: 0.0}},
+         3.0: {"gold": {0: 0.02, 1: 0.02, 2: 0.02}, "silver": {0: -0.01, 1: 0.0, 2: 0.0}}}
+    by_fold, every = promo.pick_weight(g, 1.0, [0, 1, 2])
+    assert by_fold == {0: 3.0, 1: 1.0, 2: 2.0} and every == 1.0                  # 3 loses silver where the fold 0 is read on
+
+    capsys.readouterr()
+    res = promo.sweep(made, folds, tmp / "bench", tmp / "promo_np", docs_f, [2.0, 0.5], procs=2, rounds=20)
+    said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZPROMO")]
+    assert (tmp / "promo_np" / "promo_lines.txt").read_text().splitlines() == said and said[-1].startswith("ZPROMO done")
+    assert res["weights"] == [0.5, 1.0, 2.0] and res["ref"] == 1.0 and set(res["per"]) == {"0.5", "1.0", "2.0"}
+    assert [x.split(":")[0] for x in said if x.startswith("ZPROMO np ")][:3] == ["ZPROMO np 0.5", "ZPROMO np 1", "ZPROMO np 2"]
+    assert any(x.startswith("ZPROMO the NP-likeness alone:") for x in said) and any(x.startswith("ZPROMO np first, then the promotion") for x in said)
+    assert res["joint_open"] in res["weights"] and set(res["joint_by_fold"].values()) <= set(res["weights"])
+    one = res["per"]["1.0"]["board"]
+    measure = json.loads((tmp / "promo" / "promo_measure.json").read_text()) if (tmp / "promo" / "promo_measure.json").exists() else None
+    if measure is not None and measure["counts"] == res["counts"]:
+        assert one["gold"] == pytest.approx(measure["board"]["gold"], abs=1e-9)
+    if res["written"]:
+        info = json.loads((tmp / "promo_np" / "promo.json").read_text())
+        assert info["np_w"] == res["np_w"] == (res["joint_open"] if res["np_moves"] else 1.0) and info["cands"] == 3
+    with pytest.raises(SystemExit, match="are above 0"):
+        promo.sweep(made, folds, tmp / "bench", tmp / "promo_np0", docs_f, [0.0], procs=2, rounds=20)
