@@ -38,16 +38,25 @@
 # reached is left out, the structures above 700 Da last), ZDUO_E3_TABLE: the generators' table they are drawn from,
 # when it is not zero/gen-data/mols.parquet;
 # ZDUO_CPU=1: no GPU (rehearsals away from the cluster).
+# ZDUO_SIDE=1: one list on GPU 0 alone (ZDUO_GPU1 empty) of simulators only, each with its two copies side by side:
+# the fold copy on GPU 0, the all copy on GPU 1 for the same minutes, keeping a checkpoint every ZDUO_KEEP minutes
+# (default 5); then `sim pick` takes the one nearest to the step the fold copy chose. A run takes its minutes once, not
+# twice (ZDUO_SIDE=1 ZDUO_GPU0="sim:iso" bash cluster/zero_duo.sh --submit).
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
 source "$here/zero_recipes.sh"
 
 lane0=(${ZDUO_GPU0:-}); lane1=(${ZDUO_GPU1:-})
+SIDE="${ZDUO_SIDE:-0}"
 parent_dir() { [ "$1" = base ] && echo "$CASMI_RESULTS/zero/sim" || echo "$CASMI_RESULTS/zero/sim-$1"; }   # where a simulator's copies are
 check_runs() {   # every name is a recipe, none comes twice; says the minutes of the longer list
   local seen=" " item g total longest=0 items m pr f spec=0 wide=0
   [ $(( ${#lane0[@]} + ${#lane1[@]} )) -ge 1 ] || { echo 'ZDUO FAILED: nothing to train: ZDUO_GPU0="enc:e1" ZDUO_GPU1="sim:wide sim:base_s1" bash cluster/zero_duo.sh --submit'; return 2; }
+  case "$SIDE" in 0) ;; 1)
+    [ "${#lane1[@]}" = 0 ] || { echo "ZDUO FAILED: ZDUO_SIDE=1 gives GPU 1 to the all copies of GPU 0's list: leave ZDUO_GPU1 empty"; return 2; }
+    for item in "${lane0[@]}"; do [ "${item%%:*}" = sim ] || { echo "ZDUO FAILED: ZDUO_SIDE=1 trains simulators side by side, and $item is not one"; return 2; }; done ;;
+    *) echo "ZDUO FAILED: ZDUO_SIDE is 0 or 1, not $SIDE"; return 2 ;; esac
   for g in 0 1; do
     total=25; items=(); [ "$g" = 0 ] && items=(${lane0[@]+"${lane0[@]}"}) || items=(${lane1[@]+"${lane1[@]}"})
     for item in ${items[@]+"${items[@]}"}; do
@@ -68,7 +77,7 @@ check_runs() {   # every name is a recipe, none comes twice; says the minutes of
         done
       fi
       m="${ZDUO_MINUTES:-$R_MIN}"; m="${m%.*}"
-      total=$(( total + 2 * ${m:-0} + 12 ))   # two copies, and the rehearsal
+      total=$(( total + (SIDE == 1 ? 1 : 2) * ${m:-0} + 12 ))   # two copies (side by side: at once), and the rehearsal
     done
     [ "$total" -gt "$longest" ] && longest="$total"
   done
@@ -82,8 +91,8 @@ if [ "${1:-}" = "--submit" ]; then
   check_runs || exit $?
   hours="${ZDUO_HOURS:-15}"
   [ "$LONGEST" -le $(( hours * 60 )) ] || { echo "ZDUO FAILED: the longer list asks for about $LONGEST minutes (two copies per run) and the job has $hours hours (ZDUO_HOURS, 16 at most on the GPU queue): move a run to the next job"; exit 2; }
-  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_ISO_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_E3_MASS ZDUO_E3_LIMIT ZDUO_E3_MINUTES ZDUO_E3_TABLE ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
-  echo "zero_duo: GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing} | about $(( LONGEST / 60 )) h $(( LONGEST % 60 )) min for the longer list, $hours hours asked"
+  keep=(); for v in ZDUO_GPU0 ZDUO_GPU1 ZDUO_MINUTES ZDUO_FLOOR ZDUO_ENC_ARGS ZDUO_SIM_ARGS ZDUO_S3_FROM ZDUO_ISO_FROM ZDUO_E2_FROM ZDUO_E2_LIMIT ZDUO_E3_MASS ZDUO_E3_LIMIT ZDUO_E3_MINUTES ZDUO_E3_TABLE ZDUO_COCONUT ZDUO_CPU ZDUO_REHEARSAL_MINUTES ZDUO_SIDE ZDUO_KEEP ZENC_WORK ZSIM_WORK; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  echo "zero_duo: GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-$([ "$SIDE" = 1 ] && echo "the all copies of GPU 0's runs, side by side" || echo nothing)} | about $(( LONGEST / 60 )) h $(( LONGEST % 60 )) min for the longer list, $hours hours asked"
   exec bash "$here/submit.sh" --name zduo --host "${ZDUO_HOST:-gpu01}" --gpus 2 --cpus 30 --mem 128 --hours "$hours" --no-stage "$@" -- \
     env "${keep[@]}" bash cluster/zero_duo.sh
 fi
@@ -95,9 +104,9 @@ WE="${ZENC_WORK:-/scratch_local/$USER/zero-enc}"; C="$WE/cache"; H="$WE/hard"
 WS="${ZSIM_WORK:-/scratch_local/$USER/zero-sim}"
 P="${CASMI_CPUS:-16}"; floor="${ZDUO_FLOOR:-20000}"
 check_runs || exit $?
-lanes=0; [ "${#lane0[@]}" -ge 1 ] && lanes=$((lanes + 1)); [ "${#lane1[@]}" -ge 1 ] && lanes=$((lanes + 1))
+lanes=0; [ "${#lane0[@]}" -ge 1 ] && lanes=$((lanes + 1)); [ "${#lane1[@]}" -ge 1 ] || [ "$SIDE" = 1 ] && lanes=$((lanes + 1))
 all_items=(${lane0[@]+"${lane0[@]}"} ${lane1[@]+"${lane1[@]}"})
-echo "[$(date -Is)] zero_duo on $(hostname): $P cores | GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-nothing}"
+echo "[$(date -Is)] zero_duo on $(hostname): $P cores | GPU 0: ${lane0[*]:-nothing} | GPU 1: ${lane1[*]:-$([ "$SIDE" = 1 ] && echo "the all copies of GPU 0's runs, side by side" || echo nothing)}"
 [ -s "$F/molecules.parquet" ] || { echo "ZDUO FAILED: no split in $F: launch cluster/zero_prep.sh first"; exit 2; }
 [ -s "$C/meta.json" ] && [ -s "$C/rows.parquet" ] || { echo "ZDUO FAILED: no data cache in $C on $(hostname): it is written by cluster/zero_enc.sh (the job must run on its node)"; exit 2; }
 mkdir -p "$WE" "$WS" || { echo "ZDUO FAILED: $WE and $WS cannot be written"; exit 1; }
@@ -107,7 +116,8 @@ dev=cuda
 if [ "${ZDUO_CPU:-0}" = 1 ]; then dev=cpu
 else
   gpus="$("$ZPY" -c 'import torch; print(torch.cuda.device_count())')"
-  [ "${gpus:-0}" -ge 2 ] || [ "${#lane1[@]}" = 0 ] && [ "${gpus:-0}" -ge 1 ] || { echo "ZDUO FAILED: torch sees ${gpus:-0} GPU on $(hostname), and the lists ask for $(( ${#lane1[@]} ? 2 : 1 ))"; exit 1; }
+  need=1; [ "${#lane1[@]}" -ge 1 ] || [ "$SIDE" = 1 ] && need=2
+  [ "${gpus:-0}" -ge "$need" ] || { echo "ZDUO FAILED: torch sees ${gpus:-0} GPU on $(hostname), and the lists ask for $need"; exit 1; }
 fi
 WK=$(( (P - 4) / (lanes > 0 ? lanes : 1) )); [ "$WK" -gt 12 ] && WK=12; [ "$WK" -lt 2 ] && WK=2
 export OMP_NUM_THREADS=2
@@ -254,7 +264,13 @@ rehearse() {   # the run's recipe, tried on its GPU: writes recipe.txt (what the
       # shellcheck disable=SC2086
       { sim_train fold "$S/run" $full --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 --eval-minutes 0.2 --select 100 --rank-select 30 \
             ${neg[@]+"${neg[@]}"} ${from_fold[@]+"${from_fold[@]}"} > "$S/fold.out" 2>&1 \
-          && sim_train all "$S/run" $full --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 ${from_all[@]+"${from_all[@]}"} > "$S/all.out" 2>&1; } && ok=1 || ok=0
+          && if [ "$SIDE" = 1 ]; then   # the all copy as the run will train it: on GPU 1, keeping checkpoints, then the choice among them
+               rm -f "$S/run/sim_all_picked.pt"
+               G=1 sim_train all "$S/run" $full --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 --keep-every 0.1 ${from_all[@]+"${from_all[@]}"} > "$S/all.out" 2>&1 \
+                 && "$ZPY" -m casmi26.zero.sim pick --fold "$S/run/sim_fold.json" --from "$S/run" --out "$S/run/sim_all_picked.pt" >> "$S/all.out" 2>&1
+             else
+               sim_train all "$S/run" $full --structs "$S/structs" --limit 400 --minutes 0.5 --workers 2 ${from_all[@]+"${from_all[@]}"} > "$S/all.out" 2>&1
+             fi; } && ok=1 || ok=0
       cat "$S/fold.out" "$S/all.out" >> "$R/rehearsal.log" 2>/dev/null
       if [ "$ok" = 1 ]; then
         mem="$(grep -o 'GPU memory: peak.*' "$S/fold.out" | tail -1)"
@@ -317,6 +333,30 @@ run_sim() {
     [ -s "$R/sim_all.pt" ] && { say "both copies are there already: nothing to train"; echo "ZDUO gpu$G $ITEM: both copies were there already ($R)" >> "$D/done.$G"; return 0; }
     cp "$R/sim_fold.json" "$O/sim_fold.json" || { say "ZDUO FAILED: $O cannot be written"; return 1; }
     say "the fold copy is there already: the all copy alone"
+  elif [ "$SIDE" = 1 ]; then   # the two copies at once: fold here, all on GPU 1 keeping checkpoints, then the one nearest the fold copy's choice
+    say "fold copy on GPU $G and all copy on GPU 1 side by side, $MIN minutes each${R_INIT:+, from the copies of the simulator $R_INIT} (tail -2 $R/fold.log; tail -2 $R/all.log)"
+    echo "$ITEM fold $R/fold.log" > "$D/now.$G"; echo "$ITEM all $R/all.log" > "$D/now.1"
+    rm -f "$O/sim_fold.json" "$O/sim_all.pt"; mkdir -p "$O/all" || { say "ZDUO FAILED: $O/all cannot be written"; return 1; }
+    local pf pa rf ra
+    # shellcheck disable=SC2086
+    sim_train fold "$O" --structs "$WS/structs" --minutes "$MIN" --workers "$WK" ${neg[@]+"${neg[@]}"} $full ${from_fold[@]+"${from_fold[@]}"} > "$R/fold.log" 2>&1 & pf=$!
+    # shellcheck disable=SC2086
+    G=1 sim_train all "$O/all" --structs "$WS/structs" --minutes "$MIN" --workers "$WK" --keep-every "${ZDUO_KEEP:-5}" $full ${from_all[@]+"${from_all[@]}"} > "$R/all.log" 2>&1 & pa=$!
+    wait "$pf"; rf=$?
+    if [ "$rf" != 0 ]; then   # without the fold copy the all copy has no step to stop at
+      pkill -P "$pa" 2>/dev/null; kill "$pa" 2>/dev/null; wait "$pa" 2>/dev/null; echo "idle" > "$D/now.1"
+      tail -25 "$R/fold.log"; say "ZDUO FAILED: the fold copy (log $R/fold.log); the all copy was stopped"; return 1
+    fi
+    put "$O/sim_fold.pt" "$R" && put "$O/sim_fold.json" "$R" || return 1
+    say "fold copy done: $(grep -E '^ZSIM copy fold' "$R/fold.log" | tail -1 | cut -c6-)"
+    wait "$pa"; ra=$?; echo "idle" > "$D/now.1"
+    [ "$ra" = 0 ] || { tail -25 "$R/all.log"; say "ZDUO FAILED: the all copy (log $R/all.log); the fold copy is in $R"; return 1; }
+    "$ZPY" -m casmi26.zero.sim pick --fold "$O/sim_fold.json" --from "$O/all" --out "$O/sim_all.pt" >> "$R/all.log" 2>&1 \
+      || { tail -5 "$R/all.log"; say "ZDUO FAILED: the choice of the all copy's checkpoint (log $R/all.log); the fold copy is in $R"; return 1; }
+    put "$O/sim_all.pt" "$R" || return 1
+    { echo "ZDUO gpu$G $ITEM: both copies in $R, side by side | recipe: ${full:-as today}${R_INIT:+ | a second phase, from the simulator $R_INIT}"
+      grep -E "^ZSIM" "$R/fold.log"; grep -E "^ZSIM" "$R/all.log"; } >> "$D/done.$G"
+    say "done"; return 0
   else
     say "fold copy, $MIN minutes${R_INIT:+, from the fold copy of the simulator $R_INIT} (tail -2 $R/fold.log)"; echo "$ITEM fold $R/fold.log" > "$D/now.$G"
     rm -f "$O/sim_fold.json"   # an earlier attempt's choice must not lead this one's all copy
