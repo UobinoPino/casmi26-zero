@@ -14,12 +14,16 @@ Fit      on the bench's lists as casmi26.zero.errs makes them (the sets by their
          apart, and what they come to as September paid them (a gain GAIN of the bench's, a cost COST). The setting
          with the most of that is the one written; then one model on every list, for Kaggle.
 Reads    nothing a file does not have: the list's own `final`, `set` and `smiles`, and COLS of the table. No
-         documentation (gold's molecules are famous ones: the bench flatters it), no public simulator.
+         documentation (gold's molecules are famous ones: the bench flatters it), no public simulator. Three sets of
+         columns are measured (SETS): `list`, the list alone; `ranker`, with what the candidate's own ranker said of it
+         inside its set (its score, its place there); `chance`, with its chance before the evidence too. The last lets
+         the model see what the evidence added (the documentation among it), so it is measured and never chosen
+         unless asked for by name. Without the ranker's word the model moved little and badly (10 Dec).
 Kernel   rerank(lists, folder): the lists of casmi26.zero.infer in their order, through the model of `folder`
          (stack.txt, stack.json). A stack is of one Phase 1 (casmi26.zero.gate.mark): another pack's is refused.
 
     python -m casmi26.zero.stack --rank RANK --folds SPLIT --lanes BENCH --out OUT [--docs docs.parquet]
-                                 [--gate columns|rankers:STRENGTH] [--procs N]
+                                 [--gate columns|rankers:STRENGTH] [--set list|ranker|chance] [--procs N]
 Writes OUT/stack.txt (the model), OUT/stack.json (its columns, the setting, the measure). Every line of the log to
 read starts with ZSTACK.
 """
@@ -37,6 +41,10 @@ DEPTH = 25                    # the places it orders again (the list for Kaggle 
 KINDS = ("K", "P", "D")
 COLS = ("lib_best", "lib_mean", "lib_same", "x", "s", "s_min", "s_max", "frag_pars", "frag_one", "emb", "fp", "logit", "a_best", "d_votes", "d_pscore",
         "d_gain")           # the table's columns it reads of a candidate, as they are and against the list's others
+OWN = ("sc", "set_place", "f_ranker")   # of the candidate's own set: its ranker's score over the set's temperature, its place in the whole set by
+#                                         it, the logarithm of its chance before the evidence (casmi26.zero.infer writes them for the step)
+SETS = {"list": (), "ranker": ("sc", "sc_z", "set_place"), "chance": ("sc", "sc_z", "set_place", "f_ranker")}   # the columns next to the list's
+CHOSEN_AMONG = ("list", "ranker")       # `chance` shows what the evidence added: measured, chosen only by name
 BONUSES = (0.0, 0.5, 1.0, 2.0, 4.0)   # what the first candidate's score is raised by, in the model's own units
 STRONG = 0.825                # a list with a library match this good is one the library recognises
 GAIN, COST = 0.34, 1.95       # September on the board (casmi26.zero.rank.DISCOUNT, COST): what a bench gain paid, what a cost charged
@@ -51,11 +59,11 @@ def _log(message: str, start: float) -> None:
     print(f"[{time.time() - start:7.1f}s] {message}", flush=True)
 
 
-def names() -> list[str]:
-    """The model's columns, in their order: the same for the bench's lists and for a file's."""
+def names(which: str = "list") -> list[str]:
+    """The model's columns of a set of SETS, in their order: the same for the bench's lists and for a file's."""
     out = ["place", "gap", "share", "first_share", "lead", "same_set", "same_formula", "of_formula", "inset"]
     out += [f"is_{k}" for k in KINDS] + [f"first_{k}" for k in KINDS]
-    return out + [c for c in COLS] + [f"{c}_z" for c in COLS]
+    return out + [c for c in COLS] + [f"{c}_z" for c in COLS] + list(SETS[which])
 
 
 def spans(g: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -65,9 +73,9 @@ def spans(g: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return start, size, np.repeat(start, size)
 
 
-def features(f: pd.DataFrame) -> np.ndarray:
+def features(f: pd.DataFrame, cols=None) -> np.ndarray:
     """f: the first places of every list, sorted by list (`li`) and place, with `final` (the logarithm of the candidate's
-    chance), `set`, `formula` and whichever of COLS the table has. One row of names() per candidate."""
+    chance), `set`, `formula` and whichever of COLS and OWN it has. One row of `cols` (names() when None) per candidate."""
     g = f["li"].to_numpy()
     start, size, first = spans(g)
     fin = f["final"].to_numpy(np.float64)
@@ -86,7 +94,7 @@ def features(f: pd.DataFrame) -> np.ndarray:
     for k in KINDS:
         x[f"is_{k}"] = (kind == k).astype(np.float64)
         x[f"first_{k}"] = (kind[first] == k).astype(np.float64)
-    for c in COLS:
+    for c in (*COLS, *OWN):
         v = f[c].to_numpy(np.float64) if c in f.columns else np.full(len(g), np.nan)
         ok = np.isfinite(v)
         n = np.maximum(np.add.reduceat(ok.astype(np.float64), start), 1.0) if len(g) else np.ones(0)
@@ -94,7 +102,7 @@ def features(f: pd.DataFrame) -> np.ndarray:
         sd = np.sqrt(np.maximum(np.add.reduceat(np.where(ok, v, 0.0) ** 2, start) / n - mean ** 2, 0.0)) if len(g) else np.zeros(0)
         x[c] = v
         x[f"{c}_z"] = np.where(ok, (v - np.repeat(mean, size)) / np.repeat(np.where(sd < 1e-8, 1.0, sd), size), np.nan)
-    return np.column_stack([x[n] for n in names()]).astype(np.float32)
+    return np.column_stack([x[n] for n in (names() if cols is None else cols)]).astype(np.float32)
 
 
 def ordered(pred: np.ndarray, g: np.ndarray, bonus: float = 0.0, touch: np.ndarray | None = None) -> np.ndarray:
@@ -121,7 +129,7 @@ def load(folder) -> tuple:
     if not (folder / "stack.json").exists() or not (folder / "stack.txt").exists():
         raise FileNotFoundError(f"no stack in {folder} (stack.json and stack.txt: bash cluster/zero_stack.sh --submit writes them)")
     info = json.loads((folder / "stack.json").read_text())
-    if info.get("features") != names():
+    if info.get("set", "list") not in SETS or info.get("features") != names(info.get("set", "list")):
         raise ValueError(f"the stack of {folder} reads other columns than this code makes: it is of another version")
     return lgb.Booster(model_file=str(folder / "stack.txt")), info
 
@@ -137,11 +145,11 @@ def frame_of(lists: dict, procs: int = 1) -> pd.DataFrame:
             continue
         f = pd.DataFrame({"li": i, "final": g["final"].to_numpy(np.float64) if "final" in g else np.nan,
                           "set": g["set"].to_numpy(dtype=object) if "set" in g else "K", "smiles": g["smiles"].to_numpy(dtype=object)})
-        for c in COLS:
+        for c in (*COLS, *OWN):
             f[c] = g[c].to_numpy(np.float64) if c in g else np.nan
         parts.append(f)
     if not parts:
-        return pd.DataFrame(columns=["li", "final", "set", "smiles", "formula", *COLS])
+        return pd.DataFrame(columns=["li", "final", "set", "smiles", "formula", *COLS, *OWN])
     f = pd.concat(parts, ignore_index=True)
     f["formula"] = isosim.formulas(f["smiles"].to_numpy(dtype=object), procs)
     return f
@@ -159,13 +167,17 @@ def rerank(lists: dict, folder, mark: str | None = None, procs: int = 1) -> tupl
     if not len(f):
         return dict(lists), {"lists": int(len(lists)), "scored": 0, "changed": 0, "firsts_changed": 0, "strong": 0, "bonus": info["bonus"],
                              "skip_strong": bool(info["skip_strong"]), "seconds": 0.0}
-    gain = dict(info.get("gain") or {})
-    missing = [c for c in COLS if not np.isfinite(f[c].to_numpy(np.float64)).any() and max(gain.get(c, 0.0), gain.get(f"{c}_z", 0.0)) >= NEEDED]
+    gain, cols = dict(info.get("gain") or {}), list(info["features"])
+    reads = [c for c in (*COLS, *OWN) if c in cols or f"{c}_z" in cols]
+    missing = [c for c in reads if not np.isfinite(f[c].to_numpy(np.float64)).any()
+               and (c in OWN or max(gain.get(c, 0.0), gain.get(f"{c}_z", 0.0)) >= NEEDED)]
     if missing:
-        raise ValueError(f"the stack reads {missing} and the file's lists do not have them: the pack's table is not the one it was fitted on")
+        raise ValueError(f"the stack reads {missing} and the file's lists do not have them: " + (
+            "casmi26.zero.infer writes the ranker's word only for the step stack of a list that goes through the gate"
+            if set(missing) <= set(OWN) else "the pack's table is not the one it was fitted on"))
     g = f["li"].to_numpy()
     start, size, first = spans(g)
-    pred = model.predict(features(f))
+    pred = model.predict(features(f, cols))
     lib = f["lib_best"].to_numpy(np.float64)
     top = np.maximum.reduceat(np.where(np.isfinite(lib), lib, -np.inf), start)
     strong = top >= float(info.get("strong", STRONG))
@@ -187,7 +199,8 @@ def rerank(lists: dict, folder, mark: str | None = None, procs: int = 1) -> tupl
         else:
             out[i] = frame
     return out, {"lists": int(len(lists)), "scored": int(touch.sum()), "strong": int(strong.sum()), "changed": int(changed), "firsts_changed": int(firsts),
-                 "bonus": float(info["bonus"]), "skip_strong": bool(info["skip_strong"]), "depth": DEPTH, "seconds": round(time.time() - began, 1)}
+                 "bonus": float(info["bonus"]), "skip_strong": bool(info["skip_strong"]), "depth": DEPTH, "set": info.get("set", "list"),
+                 "seconds": round(time.time() - began, 1)}
 
 
 # ---- the fit, on the bench ----------------------------------------------------------------------------------------------
@@ -212,6 +225,7 @@ def bench_lists(rank_dir, folds, lanes, docs=None, procs: int = 1, chain=None, s
     f = f[np.isfinite(li)].copy()
     f["li"] = li[np.isfinite(li)].astype(np.int64)
     f = f.sort_values(["li", "rank"], kind="stable").reset_index(drop=True)
+    f["set_place"] = f["inset"].to_numpy(np.float64)          # its place in its whole set by the ranker (features() counts `inset` inside the list)
     now = np.full(len(L), -1, np.int64)
     hit = f["hit"].to_numpy(bool)
     now[f["li"].to_numpy()[hit]] = f["rank"].to_numpy(np.int64)[hit] - 1
@@ -219,19 +233,25 @@ def bench_lists(rank_dir, folds, lanes, docs=None, procs: int = 1, chain=None, s
     return f, L, errs.Board(L, judge.worlds), now, report, told
 
 
-def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False) -> dict:
+def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, rounds: int = ROUNDS, any_phase1: bool = False, which: str | None = None) -> dict:
+    """The measure of every set of SETS out of fold, and the model of the one that pays the most (of CHOSEN_AMONG; of
+    `which` alone when it names one) on every list. The grid of every set is in the result and in stack.json."""
     import lightgbm as lgb
 
     from casmi26.zero import bench, errs, gate, rank
 
+    if which is not None and which not in SETS:
+        raise SystemExit(f"ZSTACK FAILED: --set is one of {', '.join(SETS)}, not {which}")
     start = time.time()
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     f, L, board, now, report, told = bench_lists(rank_dir, folds, lanes, docs, procs, chain, start)
+    lacks = [c for c in OWN if c not in f.columns or not np.isfinite(f[c].to_numpy(np.float64)).any()]
+    if lacks:
+        raise SystemExit(f"ZSTACK FAILED: the bench's lists have no {lacks}: the ranker's word is what the sets `ranker` and `chance` are measured with")
     g = f["li"].to_numpy()
     starts, size, first = spans(g)
-    X, y = features(f), f["hit"].to_numpy(np.int32)
-    cols = names()
+    y = f["hit"].to_numpy(np.int32)
     lists = g[starts]
     fold = L["fold"].to_numpy(np.int64)[lists]
     world, role = L["world"].to_numpy(dtype=object)[lists], L["role"].to_numpy(dtype=object)[lists]
@@ -243,65 +263,81 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
     teaches = (w > 0) & (np.add.reduceat(y, starts) > 0)      # a list whose first places do not hold the answer teaches no order
     rows_of = np.repeat(np.arange(len(starts)), size)
     params = {**PARAMS, "num_threads": max(1, procs)}
-
-    def grown(train: np.ndarray):
-        tr = train[rows_of]
-        data = lgb.Dataset(X[tr], label=y[tr], group=size[train], weight=np.repeat(w[train], size[train]), feature_name=cols, free_raw_data=False)
-        return lgb.train(params, data, num_boost_round=rounds)
-
     held = sorted(int(v) for v in set(fold[fold >= 0]))
     if len(held) < 2:
         raise SystemExit("ZSTACK FAILED: the panel has fewer than two folds: nothing to hold out")
-    pred = np.full(len(g), np.nan)
-    for v in held:
-        test = fold == v
-        if (teaches & ~test).any() and test.any():
-            pred[test[rows_of]] = grown(teaches & ~test).predict(X[test[rows_of]])
-    scored = np.isfinite(pred)
     lib = f["lib_best"].to_numpy(np.float64) if "lib_best" in f.columns else np.full(len(g), np.nan)
     strong = np.maximum.reduceat(np.where(np.isfinite(lib), lib, -np.inf), starts) >= STRONG
     official = errs.rr(now + 1)
     hit = y > 0
-    res: dict = {"rank": str(rank_dir), "gate": told, "lists": int(len(L)), "scored_lists": int(np.add.reduceat(scored.astype(np.int64), starts).astype(bool).sum()),
-                 "strong_lists": float(strong.mean()), "grid": {}}
-    print(f"ZSTACK the lists: {len(L):,} the bench scores, {res['scored_lists']:,} scored out of fold, {strong.mean():.1%} with a library match of {STRONG:g} "
+
+    def grown(X: np.ndarray, cols: list, train: np.ndarray):
+        tr = train[rows_of]
+        data = lgb.Dataset(X[tr], label=y[tr], group=size[train], weight=np.repeat(w[train], size[train]), feature_name=cols, free_raw_data=False)
+        return lgb.train(params, data, num_boost_round=rounds)
+
+    res: dict = {"rank": str(rank_dir), "gate": told, "lists": int(len(L)), "strong_lists": float(strong.mean()), "sets": {}}
+    print(f"ZSTACK the lists: {len(L):,} the bench scores, {strong.mean():.1%} with a library match of {STRONG:g} "
           f"or more; the gate: " + ("the constants" if told["by"] == "constants" else f"the chain by the {told['by']} at strength {told['strength']:g}")
           + ("" if told["docs"] else "; NO docs table (docs 0)"), flush=True)
     print(f"ZSTACK the first {DEPTH} places ordered again, out of fold. bonus: what the first candidate's score is raised by; `weak lists only`: a list "
           f"with a library match of {STRONG:g} or more is not touched. gains and costs apart; `as September paid`: gains x {GAIN:g} + costs x {COST:g}", flush=True)
-    best = None
-    for skip in (False, True):
-        for bonus in BONUSES:
-            touch = scored & ~(np.repeat(strong, size) & skip)
-            new = ordered(np.where(scored, pred, 0.0), g, bonus, touch)
-            place = now.copy()
-            place[g[hit]] = new[hit]
-            d = errs.rr(place + 1) - official
-            cell = {"bonus": bonus, "skip_strong": skip, "made_first": int(((place == 0) & (now != 0)).sum()), "lost_first": int(((place != 0) & (now == 0)).sum())}
-            for r in READ:
-                up, down = board(np.maximum(d, 0.0), r), board(np.minimum(d, 0.0), r)
-                cell[r] = {"change": round(board(d, r), 4), "gains": round(up, 4), "costs": round(down, 4), "paid": round(GAIN * up + COST * down, 4),
-                           "worlds": {k: round(v, 4) for k, v in board.worlds(d, r).items()}}
-            cell["paid"] = round(sum(cell[r]["paid"] for r in READ), 4)
-            res["grid"][f"{'weak' if skip else 'every'} {bonus:g}"] = cell
-            print(f"ZSTACK {'weak lists only' if skip else 'every list     '}, bonus {bonus:>3g}: " + " | ".join(
-                f"{r} {cell[r]['change']:+.4f} (" + " ".join(f"{k} {v:+.3f}" for k, v in cell[r]["worlds"].items())
-                + f"; gains {cell[r]['gains']:+.4f}, costs {cell[r]['costs']:+.4f}; as September paid {cell[r]['paid']:+.4f})" for r in READ)
-                + f" | made first {cell['made_first']:,}, taken from the first {cell['lost_first']:,}", flush=True)
-            if best is None or cell["paid"] > best["paid"] + 1e-9:
-                best = cell
-    model = grown(teaches)
+    print("ZSTACK the sets of columns: [list] the list alone (its order, the sets, the formulas, the table's columns); [ranker] and what the candidate's own "
+          "ranker said inside its set (score, place); [chance] and its chance before the evidence (shows what the evidence added: measured, "
+          "chosen only by --set chance)", flush=True)
+    best, kept = None, {}
+    for name in SETS:
+        cols = names(name)
+        X = features(f, cols)
+        pred = np.full(len(g), np.nan)
+        for v in held:
+            test = fold == v
+            if (teaches & ~test).any() and test.any():
+                pred[test[rows_of]] = grown(X, cols, teaches & ~test).predict(X[test[rows_of]])
+        scored = np.isfinite(pred)
+        grid: dict = {}
+        for skip in (False, True):
+            for bonus in BONUSES:
+                touch = scored & ~(np.repeat(strong, size) & skip)
+                new = ordered(np.where(scored, pred, 0.0), g, bonus, touch)
+                place = now.copy()
+                place[g[hit]] = new[hit]
+                d = errs.rr(place + 1) - official
+                cell = {"set": name, "bonus": bonus, "skip_strong": skip, "made_first": int(((place == 0) & (now != 0)).sum()),
+                        "lost_first": int(((place != 0) & (now == 0)).sum())}
+                for r in READ:
+                    up, down = board(np.maximum(d, 0.0), r), board(np.minimum(d, 0.0), r)
+                    cell[r] = {"change": round(board(d, r), 4), "gains": round(up, 4), "costs": round(down, 4), "paid": round(GAIN * up + COST * down, 4),
+                               "worlds": {k: round(v, 4) for k, v in board.worlds(d, r).items()}}
+                cell["paid"] = round(sum(cell[r]["paid"] for r in READ), 4)
+                grid[f"{'weak' if skip else 'every'} {bonus:g}"] = cell
+                print(f"ZSTACK [{name:<6}] {'weak lists only' if skip else 'every list     '}, bonus {bonus:>3g}: " + " | ".join(
+                    f"{r} {cell[r]['change']:+.4f} (" + " ".join(f"{k} {v:+.3f}" for k, v in cell[r]["worlds"].items())
+                    + f"; gains {cell[r]['gains']:+.4f}, costs {cell[r]['costs']:+.4f}; as September paid {cell[r]['paid']:+.4f})" for r in READ)
+                    + f" | made first {cell['made_first']:,}, taken from the first {cell['lost_first']:,}", flush=True)
+                if (name == which if which else name in CHOSEN_AMONG) and (best is None or cell["paid"] > best["paid"] + 1e-9):
+                    best = cell
+        top = max(grid.values(), key=lambda c: c["paid"])
+        print(f"ZSTACK [{name:<6}] its best as September paid: {'the weak lists only' if top['skip_strong'] else 'every list'}, bonus {top['bonus']:g}: "
+              + ", ".join(f"{r} {top[r]['paid']:+.4f}" for r in READ) + f" (the two {top['paid']:+.4f})", flush=True)
+        res["sets"][name] = grid
+        kept[name] = (X, cols)
+    X, cols = kept[best["set"]]
+    model = grown(X, cols, teaches)
     gain = model.feature_importance("gain").astype(np.float64)
     gain = {n: round(float(v / max(gain.sum(), 1e-12)), 4) for n, v in zip(cols, gain) if v > 0}
     model.save_model(str(out / "stack.txt"))
-    use = {"features": cols, "depth": DEPTH, "bonus": float(best["bonus"]), "skip_strong": bool(best["skip_strong"]), "strong": STRONG,
+    use = {"features": cols, "set": best["set"], "depth": DEPTH, "bonus": float(best["bonus"]), "skip_strong": bool(best["skip_strong"]), "strong": STRONG,
            "phase1": gate.mark(report), "any_phase1": bool(any_phase1), "rounds": rounds, "gain": gain, "gate": {k: told[k] for k in ("by", "strength") if k in told},
-           "made": time.strftime("%Y-%m-%d %H:%M:%S"), "bench": {"chosen": best, "grid": res["grid"]}, "lists": int(teaches.sum())}
+           "made": time.strftime("%Y-%m-%d %H:%M:%S"), "bench": {"chosen": best, "sets": res["sets"]}, "lists": int(teaches.sum())}
     (out / "stack.json").write_text(json.dumps(use, indent=1) + "\n")
-    res.update(chosen=best, gain=gain, seconds=round(time.time() - start, 1))
+    res.update(chosen=best, grid=res["sets"][best["set"]], gain=gain, seconds=round(time.time() - start, 1))
     print("ZSTACK what it reads (share of the gain): " + ", ".join(f"{n} {v:.2f}" for n, v in sorted(gain.items(), key=lambda nv: -nv[1])[:14]), flush=True)
-    print(f"ZSTACK chosen (the most as September paid, gold + silver): {'the weak lists only' if best['skip_strong'] else 'every list'}, bonus "
+    print(f"ZSTACK chosen (the most as September paid, gold + silver, " + (f"of the set {which}" if which else f"of the sets {' and '.join(CHOSEN_AMONG)}")
+          + f"): the set {best['set']}, {'the weak lists only' if best['skip_strong'] else 'every list'}, bonus "
           f"{best['bonus']:g}: " + ", ".join(f"{r} {best[r]['change']:+.4f} on the bench, {best[r]['paid']:+.4f} as September paid" for r in READ), flush=True)
+    print("ZSTACK verdict: " + ("it pays as September paid: worth one submission" if best["paid"] > 0 else
+                                "NO setting pays as September paid: the model is written, and it is not worth a submission as it is"), flush=True)
     print(f"ZSTACK written: {out / 'stack.txt'} and stack.json (one model on {int(teaches.sum()):,} lists, {rounds} rounds; Phase 1 {use['phase1']}) "
           f"in {res['seconds']:.0f} s", flush=True)
     return res
@@ -310,7 +346,7 @@ def fit(rank_dir, folds, lanes, out, docs=None, procs: int = 1, chain=None, roun
 def lines(d: dict) -> str:
     """The kernel's line for the step (casmi26.zero.after.lines)."""
     return (f"ZINFER after stack: the first {d.get('depth', DEPTH)} places of {d['scored']:,} of {d['lists']:,} lists ordered again in {d['seconds']:.0f} s "
-            f"(bonus {d['bonus']:g} to the first" + (f"; {d['strong']:,} lists the library recognises not touched" if d["skip_strong"] else "")
+            f"(the columns of the set {d.get('set', 'list')}; bonus {d['bonus']:g} to the first" + (f"; {d['strong']:,} lists the library recognises not touched" if d["skip_strong"] else "")
             + f"): {d['changed']:,} lists changed, {d['firsts_changed']:,} first places")
 
 
@@ -322,6 +358,8 @@ def main(argv=None) -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--docs", default=None)
     ap.add_argument("--gate", default=None, help="BY:STRENGTH, the pack's chain (casmi26.zero.gate); left out: the constants of rank.json")
+    ap.add_argument("--set", dest="which", default=None, choices=sorted(SETS), help="the set of columns to write (left out: the one of "
+                    f"{' and '.join(CHOSEN_AMONG)} that pays the most)")
     ap.add_argument("--any-phase1", action="store_true", help="the stack may order the lists of a pack of another Phase 1")
     ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
@@ -331,7 +369,7 @@ def main(argv=None) -> None:
         if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
             raise SystemExit(f"ZSTACK FAILED: --gate is BY:STRENGTH, BY columns or rankers, STRENGTH above 0 and at most 1, not {a.gate}")
         chain = (by, float(strength or 1))
-    fit(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, chain, any_phase1=a.any_phase1)
+    fit(a.rank, a.folds, a.lanes, a.out, a.docs, a.procs, chain, any_phase1=a.any_phase1, which=a.which)
 
 
 if __name__ == "__main__":

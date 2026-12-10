@@ -1470,6 +1470,12 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
                 fallback("the gate's chain", err, f"the constants: the list is {like}")
     if which in GATED:
         t["final"] = np.log(np.maximum(t["prob"].to_numpy(np.float64), 1e-300))
+        if "stack" in after:                                  # the ranker's word of every candidate, for the step (casmi26.zero.stack.OWN): what
+            t["sc"] = np.nan                                  # its set's softmax read, its place in its set by that, its chance before the evidence
+            for kind, v in inside.items():
+                t.loc[(t["set"] == kind).to_numpy(), "sc"] = v
+            t["set_place"] = t.groupby("gid", sort=False)["sc"].rank(method="first", ascending=False)
+            t["f_ranker"] = t["final"].to_numpy(np.float64)
     elif which == "known":
         t["final"] = np.where(t["set"] == "K", t["score"], np.nan)
     else:

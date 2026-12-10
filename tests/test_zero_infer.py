@@ -1172,3 +1172,39 @@ def test_isdb_lotus(kaggle):
         up += int(g.loc[g["prob"].idxmax(), "key14"] == key)
     assert up >= len(chosen) // 2                                           # the matched candidate is the set's first now
     assert any(x.startswith("ZINFER isdb: weight 8 inside K") for x in infer.lines(info))
+
+
+def test_the_step_stack_from_the_fit_to_the_file(kaggle, capsys):
+    """The stack fitted on the pack's own Phase 1 with the ranker's word (casmi26.zero.stack, the set chance) orders the
+    file's lists: the run writes that word for the step, the same structures stay in every list."""
+    from casmi26.zero import stack as zstack
+
+    tmp, pack, test = kaggle["tmp"], kaggle["pack"], kaggle["test"]
+    how = dict(pubchem=kaggle["w"]["pubchem"], procs=2, device="cpu")
+    made = tmp / "stack_fit"
+    res = zstack.fit(tmp / "rank", kaggle["w"]["folds"], tmp / "bench", made, procs=2, rounds=20, which="chance")
+    assert res["chosen"]["set"] == "chance" and (made / "stack.txt").exists()
+    with pytest.raises(FileNotFoundError, match="no stack in"):               # the pack holds none: said before any lane
+        infer.run(test, pack, tmp / "s_none" / "submission.csv", after="stack", errors="raise", **how)
+    with pytest.raises(ValueError, match="--stack names the folder of the step stack"):
+        infer.run(test, pack, tmp / "s_none" / "submission.csv", stack=made, errors="raise", **how)
+    assert not (tmp / "s_none").exists()
+    plain = infer.run(test, pack, tmp / "s_plain" / "submission.csv", errors="raise", **how)
+    capsys.readouterr()
+    info = infer.run(test, pack, tmp / "s_all" / "submission.csv", after="stack", stack=made, errors="raise", **how)
+    told = info["after"]["stack"]
+    assert info["fallbacks"] == [] and info["failed"] == [] and info["after"]["failed_steps"] == [] and "error" not in told
+    assert told["set"] == "chance" and told["lists"] == plain["molecules"] and 0 < told["scored"] <= told["lists"]
+    assert any(x.startswith("ZINFER after stack: the first") for x in infer.lines(info))
+    assert (tmp / "s_all" / infer.BEFORE).read_bytes() == (tmp / "s_plain" / "submission.csv").read_bytes()      # the gate's list, kept
+    a, b = pd.read_csv(tmp / "s_plain" / "submission.csv"), pd.read_csv(tmp / "s_all" / "submission.csv")
+    assert a["molecule_id"].tolist() == b["molecule_id"].tolist() == kaggle["asked"]
+    assert all(sorted(x.split(";")) == sorted(y.split(";")) for x, y in zip(a["smiles"], b["smiles"]))           # only the order changes
+    assert int((a["smiles"] != b["smiles"]).sum()) == told["changed"] == info["after"]["lists_changed"]
+    assert sum(x.split(";")[0] != y.split(";")[0] for x, y in zip(a["smiles"], b["smiles"])) == told["firsts_changed"]
+    cand = pd.read_parquet(tmp / "s_all" / "zinfer_candidates.parquet")       # the ranker's word, as the run wrote it for the step
+    assert all(c in cand.columns for c in zstack.OWN) and np.isfinite(cand[list(zstack.OWN)].to_numpy(np.float64)).all()
+    assert cand.groupby(["mol", "set"])["set_place"].min().eq(1).all() and not cand.duplicated(["mol", "set", "set_place"]).any()
+    by_place = cand.sort_values(["mol", "set", "set_place"], kind="stable")
+    assert (by_place.groupby(["mol", "set"])["sc"].diff().dropna() <= 1e-9).all()
+    assert not any(c in pd.read_parquet(tmp / "s_plain" / "zinfer_candidates.parquet").columns for c in zstack.OWN)   # a run without the step is as it was
