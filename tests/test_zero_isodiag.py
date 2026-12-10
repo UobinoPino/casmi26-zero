@@ -32,6 +32,25 @@ def test_the_intensity_each_explains():
     assert np.isnan(isodiag.shares(got, [(mz[:0], it[:0], 0, 100.0)], 0, 1)[:4]).all()
 
 
+def test_a_more_documented_challenger_from_another_set():
+    a = pd.DataFrame({"lid": [0, 0, 0, 1, 1, 2, 2, 2], "set": ["K", "P", "P", "K", "P", "K", "P", "K"],
+                      "final": [5.0, 4.0, 3.0, 5.0, 4.0, 5.0, 3.0, 4.0], "docs": [1.0, 6.0, 8.0, 7.0, 2.0, 2.0, 3.0, 0.0],
+                      "y": [False, True, False, True, False, False, False, True], "formula": ["F", "F", "G", "F", "F", "F", "F", "F"]})
+    L = pd.DataFrame({"first_row": [0, 3, 5], "place": [2, 1, 2], "sure": [0.5, 0.9, 0.7], "role": "gold"})
+    C = isodiag.challengers(L, a)
+    top = C[C["way"] == "top"].sort_values("lid")
+    assert top["row"].tolist() == [1, 4, 6] and top["lead"].tolist() == [5.0, -5.0, 1.0] and top["place"].tolist() == [2, 2, 3]
+    assert C.loc[C["way"] == "docs", "row"].sort_values().tolist() == [1, 4, 6]          # the other formula's 8 does not count
+    said = []
+    res = isodiag.cross(L, a, lambda v, r: float(np.mean(v)), said.append)
+    d = res["gold top P"]
+    assert d["more_if_first_right"] == 0.0 and d["more_if_answer"] == 1.0 and d["more_if_neither"] == 1.0
+    assert abs(d["rules"]["0|1"]["board"] - (0.5 - 1 / 6) / 3) < 1e-4 and d["rules"]["0|1"]["changed"] == 2
+    assert abs(d["rules"]["2|1"]["board"] - 0.5 / 3) < 1e-4 and d["rules"]["2|1"]["costs"] == 0
+    assert d["rules"]["0|0.6"]["changed"] == 1                                            # list 2's first is surer than 0.6
+    assert len(said) == 4 and all("of P" in x for x in said)
+
+
 from test_zero_rank import chain  # noqa: E402,F401  (the world, the lanes and the table of Phase 1)
 
 
@@ -46,7 +65,8 @@ def test_the_pairs_of_phase_1(chain, capsys):  # noqa: F811
     res = isodiag.run(made, folds, tmp / "bench", tmp / "iso", procs=2, cache=chain["cache"])
     said = [x for x in capsys.readouterr().out.splitlines() if x.startswith("ZISO")]
     heads = [x.split("== ")[1].split(":")[0] for x in said if x.startswith("ZISO ==")]
-    assert heads == ["pairs", "kinds", "chemistry", "spectrum", "votes", "gate"]
+    assert heads == ["pairs", "kinds", "chemistry", "spectrum", "votes", "gate", "crossdocs"]
+    assert res["crossdocs"] == {} and "crossdocs_failed" not in res
     P = pd.read_parquet(tmp / "iso" / "isodiag_pairs.parquet")
     assert len(P) == res["pairs"] > 0 and set(P["pair"]) <= {"list", "set"} and set(P["kind"]) <= set(isodiag.KINDS)
     assert (P.loc[~P["isomer"], "kind"].isin(["other formula", "unread"])).all()

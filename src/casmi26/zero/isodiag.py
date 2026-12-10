@@ -22,7 +22,9 @@ What every pair says:
   votes     every column the errs module reads: does it prefer the answer to the first (lower-is-better turned)
   gate      for the scope gate: from which set to which, isomer or not, and the first's documentation, NP-likeness
             and library match against the answer's
-What the log says (every line starts with ZISO): pairs, kinds, chemistry, spectrum, votes, gate. The board of a list
+What the log says (every line starts with ZISO): pairs, kinds, chemistry, spectrum, votes, gate, crossdocs (the
+documentation of a challenger from another set against the first, when the first is right and when it is wrong, and
+the board of putting it first: what a gate that compares the documentation across sets could pay). The board of a list
 pair is what the list loses (1 - 1/place), as a share of the board (bench.QUOTA), so the kinds of a scope add up to
 what errs's loss says of it.
 
@@ -337,6 +339,102 @@ def blocks(P: pd.DataFrame, roles=("gold", "silver")) -> list[tuple[str, np.ndar
     return out
 
 
+# ---- the documentation across sets ------------------------------------------------------------------
+CROSS_T = (0.0, 1.0, 2.0, 3.0, 5.0)          # docs units (ln deposits + ln(1 + articles)) the challenger must lead by
+CROSS_SURE = (1.0, 0.8, 0.6)                 # and the first's chance under this (1: any)
+
+
+def challengers(L: pd.DataFrame, a: pd.DataFrame) -> pd.DataFrame:
+    """For every list and every set other than its first's: two challengers of the first, `top` (the set's first in
+    the merged list) and `docs` (the set's most documented isomer of the first). One row per (list, set, way), with
+    the challenger's place in the merged list, its documentation, the first's, and whether it is the answer."""
+    from casmi26.zero import errs
+
+    g = a["lid"].to_numpy()
+    o, pos, _ = errs.ordered(g, a["final"].to_numpy(np.float64))
+    place = np.empty(len(a), np.int64)
+    place[o] = pos + 1
+    frow = L["first_row"].to_numpy()
+    fset = np.where(frow >= 0, a["set"].to_numpy(dtype=object)[np.maximum(frow, 0)], None)
+    fform = np.where(frow >= 0, a["formula"].to_numpy(dtype=object)[np.maximum(frow, 0)], None)
+    docs = np.nan_to_num(a["docs"].to_numpy(np.float64), nan=-np.inf) if "docs" in a.columns else np.full(len(a), -np.inf)
+    d = pd.DataFrame({"lid": g, "set": a["set"].to_numpy(dtype=object), "place": place, "docs": docs, "y": a["y"].to_numpy(bool),
+                      "formula": a["formula"].to_numpy(dtype=object), "row": np.arange(len(a))})
+    d = d[d["set"].to_numpy(dtype=object) != fset[g]]
+    top = d.loc[d.groupby(["lid", "set"], sort=False)["place"].idxmin()].assign(way="top")
+    iso = d[(d["formula"].to_numpy(dtype=object) == fform[d["lid"].to_numpy()]) & np.isfinite(d["docs"].to_numpy())]
+    best = iso.loc[iso.groupby(["lid", "set"], sort=False)["docs"].idxmax()].assign(way="docs") if len(iso) else iso.assign(way="docs")
+    C = pd.concat([top, best], ignore_index=True)
+    lid = C["lid"].to_numpy()
+    C["first_docs"] = docs[frow[lid]]
+    C["first_set"] = fset[lid]
+    C["lead"] = C["docs"] - C["first_docs"]               # -inf / NaN where one of the two has no documentation
+    C["first_right"] = L["place"].to_numpy()[lid] == 1
+    C["role"] = L["role"].to_numpy(dtype=object)[lid]
+    return C
+
+
+def swapped(place: np.ndarray, C: pd.DataFrame, take: np.ndarray) -> np.ndarray:
+    """The answer's place in every list once the taken challengers stand first (one challenger a list at most)."""
+    new = place.astype(np.int64).copy()
+    c = C[take]
+    lid, cp, cy = c["lid"].to_numpy(), c["place"].to_numpy(), c["y"].to_numpy(bool)
+    old = new[lid]
+    new[lid] = np.where(cy, 1, np.where((old > 0) & (old < cp), old + 1, old))
+    return new
+
+
+def cross(L: pd.DataFrame, a: pd.DataFrame, board, say) -> dict:
+    """The section crossdocs: how often a challenger from another set is more documented than the first, when the
+    first is right and when the challenger is the answer, and the board of putting it first above a lead."""
+    from casmi26.zero import errs
+
+    C = challengers(L, a)
+    place = L["place"].to_numpy()
+    sure = L["sure"].to_numpy(np.float64)
+    base = errs.rr(place)
+    res: dict = {}
+    for way in ("top", "docs"):
+        for k in sorted(set(C["set"])):
+            c = C[(C["way"] == way) & (C["set"] == k)]
+            known = np.isfinite(c["lead"].to_numpy())
+            for r in ("gold", "silver"):
+                m = (c["role"] == r).to_numpy() & known
+                if not m.any():
+                    continue
+                x = c[m]
+                more = x["lead"].to_numpy() > 0
+                right, ans = x["first_right"].to_numpy(bool), x["y"].to_numpy(bool)
+                d = {"lists": int(m.sum()), "first_right": float(right.mean()), "is_answer": float(ans.mean()),
+                     "more_if_first_right": float(more[right].mean()) if right.any() else None,
+                     "more_if_answer": float(more[ans].mean()) if ans.any() else None,
+                     "more_if_neither": float(more[~right & ~ans].mean()) if (~right & ~ans).any() else None, "rules": {}}
+                say(f"{r:6} {way:4} of {k} ({d['lists']:,} lists, docs known for both; the first right {pct(d['first_right'])}, the challenger the answer "
+                    f"{pct(d['is_answer'])}): more documented than the first when the first is right {pct(d['more_if_first_right'])}, when it is the "
+                    f"answer {pct(d['more_if_answer'])}, when neither {pct(d['more_if_neither'])}")
+                cells = []
+                for cap in CROSS_SURE:
+                    for t in CROSS_T:
+                        take = np.zeros(len(C), bool)
+                        idx = np.flatnonzero(((C["way"] == way) & (C["set"] == k)).to_numpy())
+                        lead = C["lead"].to_numpy()[idx]
+                        ok = np.isfinite(lead) & (lead > t) & (sure[C["lid"].to_numpy()[idx]] < cap if cap < 1 else True)
+                        take[idx[ok]] = True
+                        new = errs.rr(swapped(place, C, take))
+                        delta = new - base
+                        cell = {"t": t, "sure_under": cap, "changed": int(take.sum()), "board": round(board(delta, r), 4),
+                                "gains": round(board(np.maximum(delta, 0), r), 4), "costs": round(board(np.minimum(delta, 0), r), 4)}
+                        d["rules"][f"{t:g}|{cap:g}"] = cell
+                        cells.append(cell)
+                best = max(cells, key=lambda z: z["board"])
+                say(f"{r:6} {way:4} of {k}   put it first when it leads by more than T: " + ", ".join(
+                    f"T {z['t']:g} {z['board']:+.4f}" for z in cells if z["sure_under"] == 1.0)
+                    + f" | best {best['board']:+.4f} (gains {best['gains']:+.4f}, costs {best['costs']:+.4f}, {best['changed']:,} lists) at T "
+                      f"{best['t']:g}" + (f", the first's chance under {best['sure_under']:g}" if best["sure_under"] < 1 else ""))
+                res[f"{r} {way} {k}"] = d
+    return res
+
+
 def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain=None, cache=None) -> dict:
     from casmi26.zero import errs, rank
 
@@ -504,6 +602,19 @@ def run(rank_dir, folds, lanes, out, docs=None, procs: int = 1, sims=None, chain
             s = (x["kind"] == kd) if kd != "every" else np.ones(len(x), bool)
             if kd != "every" and s.sum() >= 5:
                 say(f"{r:6}   {kd:13} {int(s.sum()):4,} ({pct(s.mean())})")
+
+    # ---- crossdocs
+    say.head("crossdocs: a challenger from another set (top: the set's first; docs: its most documented isomer of the first) against "
+             "the list's first, by the documentation (no documentation in D)")
+    try:
+        res["crossdocs"] = cross(L, a, board, say) if with_docs else {}
+        if not with_docs:
+            say("no documentation table: nothing to say")
+    except Exception as e:  # a section that breaks must not take the files with it
+        from casmi26.zero import errs as _errs
+
+        res["crossdocs_failed"] = _errs._where(e)
+        say(f"FAILED the section crossdocs: {res['crossdocs_failed']}")
 
     P.drop(columns=["ans_row", "first_row"]).to_parquet(out / "isodiag_pairs.parquet", index=False)
     res["seconds"] = round(time.time() - start, 1)
