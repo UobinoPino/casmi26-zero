@@ -17,10 +17,17 @@ measure  two bases: `list`, the list as it is (no stack, no xdocs), and `stack`,
          every two together, with keep 0 (the first itself may give its place to an isomer) and 1, and W of WEIGHTS.
          The gold and silver change against the list and against the base. Before that, the block's own count: in the
          lists whose answer is an isomer of the first, how often each source gives the answer its block's best value.
+seen     with --seen FILE (MassSpecGym.tsv, or any table with a column smiles and/or inchikey, or a text file of keys):
+         every list is `seen` when its answer is a structure of FILE (its metric key, or its InChIKey first block), in
+         the folds of --seen-folds when FILE has a column fold (default train,val: the molecules GLACIER's and
+         ICEBERG's public checkpoints were trained on), `unseen` otherwise. Every change is then also split in two:
+         what the seen lists and what the unseen ones add to it (the two add up to the whole; a list without the answer
+         in its first DEPTH adds 0 to both). A simulator that remembers what it was trained on gains on the seen lists
+         only; the test's molecules of public libraries may be seen, the ones PubChem or COCONUT alone knows are not.
 
     python -m casmi26.zero.isocol --rank RANK --folds SPLIT --lanes BENCH --cache CACHE --out OUT --sim iso=SIMDIR
                                   [--sim NAME=DIR ...] [--col NAME=FILE:COL ...] [--stack stack.json] [--docs docs.parquet]
-                                  [--gate rankers:1] [--procs N]
+                                  [--gate rankers:1] [--seen MassSpecGym.tsv [--seen-folds train,val]] [--procs N]
 Writes OUT/iso_rows.parquet, OUT/isocol.json. The lines to read start with ZISOCOL.
 """
 from __future__ import annotations
@@ -39,6 +46,7 @@ DEPTH = 25
 KEEPS = (0, 1)
 WEIGHTS = (1.0, 3.0, 5.0, 8.0)
 READ = ("gold", "silver")
+SEEN_FOLDS = ("train", "val")                                         # the folds of MassSpecGym its simulators were trained on
 STACK_DEFAULT = {"set": "docs", "bonus": 0.0, "skip_strong": False}   # the stack of 10 Dec (ZSTACK_SET=docs: every list, bonus 0)
 _W: dict = {}
 
@@ -152,6 +160,58 @@ def score(f: pd.DataFrame, mask: np.ndarray, cache, sims: dict, out, procs: int 
     return got
 
 
+# ---- seen: the answers a public simulator was trained on ---------------------------------------------------------
+def _mk(smiles) -> list:
+    from casmi26.metric import metric_key
+
+    return [metric_key(x) for x in smiles]
+
+
+def seen_keys(path, folds=SEEN_FOLDS, procs: int = 1) -> dict:
+    """The structures of a table: {"metric": metric keys of its SMILES, "key14": InChIKey first blocks, "rows",
+    "structures", "folds"}. A table (tsv, csv or parquet) needs a column smiles or inchikey (any case); with a column
+    fold, only the rows of `folds`. A text file (.txt): one key a line, taken as both."""
+    path = Path(path)
+    if path.suffix.lower() == ".txt":
+        keys = {x.strip() for x in path.read_text().split() if x.strip()}
+        k14 = {k[:14] for k in keys}
+        return {"metric": k14, "key14": k14, "rows": len(keys), "structures": len(k14), "folds": None}
+    if path.suffix.lower() == ".parquet":
+        t = pd.read_parquet(path)
+    else:
+        t = pd.read_csv(path, sep="\t" if path.suffix.lower() in (".tsv", ".tab") else ",", dtype=str, keep_default_na=False,
+                        usecols=lambda c: c.lower() in ("smiles", "inchikey", "fold"))
+    t.columns = [c.lower() for c in t.columns]
+    if "smiles" not in t.columns and "inchikey" not in t.columns:
+        raise SystemExit(f"ZISOCOL FAILED: {path} has neither a column smiles nor a column inchikey")
+    kept = None
+    if "fold" in t.columns and folds:
+        t = t[t["fold"].astype(str).isin(set(folds))]
+        kept = sorted(set(folds))
+    k14 = {str(k)[:14] for k in t["inchikey"].tolist() if isinstance(k, str) and len(k) >= 14} if "inchikey" in t.columns else set()
+    metric = set()
+    if "smiles" in t.columns:
+        smi = sorted({x for x in t["smiles"].tolist() if isinstance(x, str) and x})
+        if procs > 1 and len(smi) > 1000:
+            parts = [smi[i::procs] for i in range(procs)]
+            with get_context("fork").Pool(procs) as pool:
+                metric = {k for got in pool.map(_mk, parts) for k in got if k}
+        else:
+            metric = {k for k in _mk(smi) if k}
+    return {"metric": metric, "key14": k14, "rows": len(t), "structures": len(metric | k14), "folds": kept}
+
+
+def seen_lists(f: pd.DataFrame, n_lists: int, keys: dict) -> np.ndarray:
+    """One per list: True when the answer stands in its first rows (f) and is a structure of `keys`."""
+    hit = f["hit"].to_numpy(bool)
+    mk = f["metric_key"].to_numpy(dtype=object)[hit] if "metric_key" in f.columns else np.full(int(hit.sum()), None, dtype=object)
+    k14 = f["key14"].to_numpy(dtype=object)[hit]
+    yes = np.array([(isinstance(a, str) and a in keys["metric"]) or (isinstance(b, str) and b in keys["key14"]) for a, b in zip(mk, k14)], bool)
+    out = np.zeros(n_lists, bool)
+    out[f["li"].to_numpy()[hit][yes]] = True
+    return out
+
+
 def parse(specs, what: str) -> dict:
     """'NAME=WHERE' -> {name: where}, each name once."""
     out = {}
@@ -235,11 +295,12 @@ def answer_places(f: pd.DataFrame, n_lists: int, place: np.ndarray, value: np.nd
     return out
 
 
-def block_count(f: pd.DataFrame, place: np.ndarray, vals: dict, keep: int = 0) -> dict:
+def block_count(f: pd.DataFrame, place: np.ndarray, vals: dict, keep: int = 0, only: np.ndarray | None = None) -> dict:
     """In the lists whose answer is an isomer of the first past `keep` (in the base's order, with at least one other
     isomer there): how often the base itself puts the answer first among them, and how often each source gives it the
     block's best value (ties count as shared; a candidate without a value is never the best); then the same in the lists
-    where another isomer stands first in the block (`wrong`: the errors a source could mend)."""
+    where another isomer stands first in the block (`wrong`: the errors a source could mend). only: one flag per list,
+    the lists counted (left out: every list)."""
     g = f["li"].to_numpy()
     hit = f["hit"].to_numpy(bool)
     form = f["formula"].to_numpy(dtype=object)
@@ -248,7 +309,7 @@ def block_count(f: pd.DataFrame, place: np.ndarray, vals: dict, keep: int = 0) -
     n, base_first, best, known = 0, 0.0, {k: 0.0 for k in vals}, {k: 0 for k in vals}
     wrong, best_wrong = 0, {k: 0.0 for k in vals}
     for a, b in zip(start, ends):
-        if not hit[a:b].any():
+        if not hit[a:b].any() or (only is not None and not only[g[a]]):
             continue
         o = a + np.argsort(place[a:b], kind="stable")
         f0 = form[o[0]]
@@ -277,7 +338,7 @@ def block_count(f: pd.DataFrame, place: np.ndarray, vals: dict, keep: int = 0) -
 
 
 def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None, stack_json=None, docs=None, procs: int = 1, chain=None,
-        weights=WEIGHTS, keeps=KEEPS, rounds: int | None = None) -> dict:
+        weights=WEIGHTS, keeps=KEEPS, rounds: int | None = None, seen=None, seen_folds=SEEN_FOLDS) -> dict:
     from casmi26.zero import errs, stack
 
     start = time.time()
@@ -287,6 +348,8 @@ def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None
     for n, p in sims.items():
         if not Path(p).is_file():
             raise SystemExit(f"ZISOCOL FAILED: no checkpoint {p} for the simulator {n}")
+    if seen is not None and not Path(seen).is_file():
+        raise SystemExit(f"ZISOCOL FAILED: --seen {seen} is not there")
     use = dict(STACK_DEFAULT)
     if stack_json:
         got = json.loads(Path(stack_json).read_text())
@@ -308,10 +371,34 @@ def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None
     bases["stack"] = stack_order(f, L, use, procs, rounds)
     res = {"rank": str(rank_dir), "lists": int(len(L)), "rows": int(len(f)), "in_blocks": float(mask.mean()), "stack": use, "sims": {n: str(p) for n, p in sims.items()},
            "cols": cols, "sources": names, "bases": {}, "blocks": {}, "grid": {}}
+    parts = {}
+    if seen is not None:
+        sk = seen_keys(seen, seen_folds, procs)
+        seen_l = seen_lists(f, len(L), sk)
+        parts = {"seen": seen_l, "unseen": ~seen_l}
+        found = np.zeros(len(L), bool)
+        found[f["li"].to_numpy()[f["hit"].to_numpy(bool)]] = True
+        role = L["role"].to_numpy(dtype=object)
+        res["seen"] = {"file": str(seen), "folds": sk["folds"], "rows": sk["rows"], "structures": sk["structures"],
+                       "lists": {r: {"answer_listed": int((found & (role == r)).sum()), "seen": int((seen_l & (role == r)).sum())} for r in READ}}
+        _log(f"seen: {sk['structures']:,} structures of {seen} ({sk['rows']:,} rows" + (f", folds {','.join(sk['folds'])}" if sk["folds"] else "")
+             + "); the lists whose answer is in their first rows and is one of them: "
+             + ", ".join(f"{r} {v['seen']:,} of {v['answer_listed']:,}" for r, v in res["seen"]["lists"].items()), start)
 
     def cell(place) -> dict:
         d = errs.rr(place + 1) - official
-        return {r: {"change": round(board(d, r), 4), "worlds": {k: round(v, 4) for k, v in board.worlds(d, r).items()}} for r in READ}
+        c = {r: {"change": round(board(d, r), 4), "worlds": {k: round(v, 4) for k, v in board.worlds(d, r).items()}} for r in READ}
+        for p, m in parts.items():
+            for r in READ:
+                c[r][p] = round(board(d, r, only=m), 4)
+        return c
+
+    def split(c, d_base=None) -> str:
+        """' || seen gold .. silver .. | unseen ..': the part of each change the seen and the unseen lists add."""
+        if not parts:
+            return ""
+        return " || " + " | ".join(p + " " + " ".join(f"{r} {(board(d_base, r, only=m) if d_base is not None else c[r][p]):+.4f}" for r in READ)
+                                   for p, m in parts.items())
 
     print("ZISOCOL the bases, against the list as it is (no stack, no xdocs): gold and silver on the board as the bench measures it", flush=True)
     base_rr = {}
@@ -319,14 +406,16 @@ def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None
         ap = answer_places(f, len(L), place)
         base_rr[b] = errs.rr(ap + 1)
         res["bases"][b] = c = cell(ap)
-        print(f"ZISOCOL base {b:<5}: " + " | ".join(f"{r} {c[r]['change']:+.4f} (" + " ".join(f"{k} {v:+.3f}" for k, v in c[r]["worlds"].items()) + ")" for r in READ), flush=True)
+        print(f"ZISOCOL base {b:<5}: " + " | ".join(f"{r} {c[r]['change']:+.4f} (" + " ".join(f"{k} {v:+.3f}" for k, v in c[r]["worlds"].items()) + ")" for r in READ)
+              + split(c), flush=True)
     for b, place in bases.items():
         for keep in keeps:
-            res["blocks"][f"{b}, keep {keep}"] = bc = block_count(f, place, vals, keep)
-            print(f"ZISOCOL the blocks, base {b}, keep {keep}: in {bc['lists']:,} lists the answer is an isomer of the first at the places {keep + 1}-{DEPTH} "
-                  f"with another isomer there; the base puts it first among them in {bc['base_first']:.1%}; it has the block's best value by "
-                  + ", ".join(f"{k} in {bc['best'][k]:.1%} (a value in {bc['known'][k]:,})" for k in names)
-                  + f"; in the {bc['wrong']:,} where another isomer stands first among them, by " + ", ".join(f"{k} in {bc['best_wrong'][k]:.1%}" for k in names), flush=True)
+            for p, m in [("", None)] + [(f" ({p} lists)", m) for p, m in parts.items()]:
+                res["blocks"][f"{b}, keep {keep}{p}"] = bc = block_count(f, place, vals, keep, m)
+                print(f"ZISOCOL the blocks, base {b}, keep {keep}{p}: in {bc['lists']:,} lists the answer is an isomer of the first at the places {keep + 1}-{DEPTH} "
+                      f"with another isomer there; the base puts it first among them in {bc['base_first']:.1%}; it has the block's best value by "
+                      + ", ".join(f"{k} in {bc['best'][k]:.1%} (a value in {bc['known'][k]:,})" for k in names)
+                      + f"; in the {bc['wrong']:,} where another isomer stands first among them, by " + ", ".join(f"{k} in {bc['best_wrong'][k]:.1%}" for k in names), flush=True)
     groups = {n: (n,) for n in names}
     for a, b in combinations(names, 2):
         groups[f"{a}+{b}"] = (a, b)
@@ -343,6 +432,8 @@ def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None
                     d_base = errs.rr(ap + 1) - base_rr[b]
                     for r in READ:
                         c[r]["vs_base"] = round(board(d_base, r), 4)
+                        for p, m in parts.items():
+                            c[r][f"vs_base_{p}"] = round(board(d_base, r, only=m), 4)
                     c["moved_up"] = int((errs.rr(ap + 1) > base_rr[b]).sum())
                     c["moved_down"] = int((errs.rr(ap + 1) < base_rr[b]).sum())
                     key = f"{b} | {label} | keep {keep} | W {w:g}"
@@ -351,9 +442,10 @@ def run(rank_dir, folds, lanes, cache, out, sims: dict, cols: dict | None = None
                         best[label] = (key, c)
                     if len(srcs) == 1:
                         print(f"ZISOCOL {key:<34}: " + " | ".join(f"{r} {c[r]['change']:+.4f} | {c[r]['vs_base']:+.4f}" for r in READ)
-                              + f" | answers up {c['moved_up']:,}, down {c['moved_down']:,}", flush=True)
+                              + f" | answers up {c['moved_up']:,}, down {c['moved_down']:,}" + split(c, d_base), flush=True)
         for label, (key, c) in best.items():
-            print(f"ZISOCOL best of {label} on the base {b}: {key.split(' | ', 2)[2]}: " + ", ".join(f"{r} {c[r]['vs_base']:+.4f} against the base" for r in READ), flush=True)
+            print(f"ZISOCOL best of {label} on the base {b}: {key.split(' | ', 2)[2]}: " + ", ".join(f"{r} {c[r]['vs_base']:+.4f} against the base" for r in READ)
+                  + ("" if not parts else " || " + " | ".join(p + " " + " ".join(f"{r} {c[r]['vs_base_' + p]:+.4f}" for r in READ) for p in parts)), flush=True)
     res["seconds"] = round(time.time() - start, 1)
     (out / "isocol.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
     _log(f"done: {out / 'isocol.json'}", start)
@@ -372,6 +464,8 @@ def main(argv=None) -> None:
     ap.add_argument("--stack", default=None, help="the stack.json whose set, bonus and lists the base `stack` takes (left out: docs, bonus 0, every list)")
     ap.add_argument("--docs", default=None)
     ap.add_argument("--gate", default=None, help="BY:STRENGTH, the pack's chain (left out: the constants of rank.json)")
+    ap.add_argument("--seen", default=None, help="a table of the structures a simulator was trained on (MassSpecGym.tsv): every change split by seen and unseen answers")
+    ap.add_argument("--seen-folds", default=",".join(SEEN_FOLDS), help="with a column fold in --seen, the folds kept (empty: every row)")
     ap.add_argument("--procs", type=int, default=1)
     a = ap.parse_args(argv)
     sims = {n: (Path(p) / "sim_fold.pt" if Path(p).is_dir() else Path(p)) for n, p in parse(a.sim, "--sim").items()}
@@ -385,7 +479,8 @@ def main(argv=None) -> None:
         if by not in ("columns", "rankers") or not 0 < float(strength or 1) <= 1:
             raise SystemExit(f"ZISOCOL FAILED: --gate is BY:STRENGTH, BY columns or rankers, not {a.gate}")
         chain = (by, float(strength or 1))
-    run(a.rank, a.folds, a.lanes, a.cache, a.out, sims, cols, a.stack, a.docs, a.procs, chain)
+    run(a.rank, a.folds, a.lanes, a.cache, a.out, sims, cols, a.stack, a.docs, a.procs, chain,
+        seen=a.seen, seen_folds=tuple(x for x in a.seen_folds.split(",") if x))
 
 
 if __name__ == "__main__":

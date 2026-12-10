@@ -13,7 +13,8 @@
 #   ZENC_RUN=e6s3x bash cluster/zero_isoeval.sh --submit [--after JOBID]
 # ZISOEVAL_SIMS="iso iso2"   the simulators scored (zero/sim-NAME each); ZISOEVAL_STACK=file   another stack.json for
 # the base `stack` (default: the pack's; without one: set docs, bonus 0, every list); ZSTACK_GATE, ZEVID_DOCS as
-# cluster/zero_stack.sh.
+# cluster/zero_stack.sh. ZISOEVAL_SEEN=FILE   the structures GLACIER and ICEBERG were trained on (MassSpecGym.tsv, its
+# folds ZISOEVAL_SEEN_FOLDS, default train,val): every change split by answers seen and not seen in their training.
 # The lines to read: grep -hE "^ZISOCOL|FAILED" $(ls -t $CASMI_RESULTS/logs/zisoeval.*.log | head -1)
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -27,7 +28,7 @@ if [ "${1:-}" = "--submit" ]; then
   [ -n "$line" ] && node="$(sed -E 's/.*zero_bench on ([^ :]+):.*/\1/' <<<"$line")"
   node="${node%%.*}"
   [ -n "$node" ] && { opts+=(--host "$node"); echo "the bench runs on $node: the measure is queued there, where the spectra's cache is"; }
-  for v in ZENC_RUN ZISOEVAL_SIMS ZISOEVAL_STACK ZSTACK_GATE ZEVID_DOCS ZRANK_CACHE; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZISOEVAL_SIMS ZISOEVAL_STACK ZSTACK_GATE ZEVID_DOCS ZRANK_CACHE ZISOEVAL_SEEN ZISOEVAL_SEEN_FOLDS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   exec bash "$here/submit.sh" --name zisoeval --cpus 28 --mem 64 --hours 3 --no-stage ${opts[@]+"${opts[@]}"} "$@" -- \
     env ${keep[@]+"${keep[@]}"} bash cluster/zero_isoeval.sh
 fi
@@ -62,8 +63,10 @@ if [ -z "$gate" ] && [ -s "$K/gate.json" ]; then
   gate="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("%s:%g" % (d["by"], float(d["strength"])))' "$K/gate.json" 2>/dev/null)"
 fi
 [ "$gate" = "constants" ] && gate=""
+seen="${ZISOEVAL_SEEN:-}"
+[ -z "$seen" ] || [ -s "$seen" ] || { echo "ZISOCOL FAILED: ZISOEVAL_SEEN=$seen is not there"; exit 2; }
 case "$gate" in ""|columns:*|rankers:*) ;; *) echo "ZISOCOL FAILED: ZSTACK_GATE is constants or BY:STRENGTH, not '$gate'"; exit 2 ;; esac
-echo "[$(date -Is)] zero_isoeval on $(hostname): $P cores, Phase 1 in $R, the simulators $names, $([ ${#cols[@]} -gt 0 ] && echo "GLACIER's column, ")the stack ${st:-of 10 Dec (docs, bonus 0, every list)}, the gate ${gate:-the constants of rank.json}, the documentation's table ${docs:-NOT FOUND (no docs)}, the spectra $C, results $O"
+echo "[$(date -Is)] zero_isoeval on $(hostname): $P cores, Phase 1 in $R, the simulators $names, $([ ${#cols[@]} -gt 0 ] && echo "GLACIER's column, ")the stack ${st:-of 10 Dec (docs, bonus 0, every list)}, the gate ${gate:-the constants of rank.json}, the documentation's table ${docs:-NOT FOUND (no docs)}, ${seen:+seen and unseen by $seen (folds ${ZISOEVAL_SEEN_FOLDS:-train,val}), }the spectra $C, results $O"
 [ -s "$F/molecules.parquet" ] || { echo "ZISOCOL FAILED: no split in $F"; exit 2; }
 [ -s "$R/table.parquet" ] && [ -s "$R/oof.parquet" ] && [ -s "$R/rank.json" ] \
   || { echo "ZISOCOL FAILED: Phase 1 did not finish in $R (grep -h 'ZRANK' $CASMI_RESULTS/logs/zrank.*.log)"; exit 2; }
@@ -76,6 +79,7 @@ if [ ! -s "$C/meta.json" ]; then
   "$ZPY" -m casmi26.zero.encdata --data "$comp" --folds "$F" --out "$C" --procs "$P" || { echo "ZISOCOL FAILED: the spectra cache"; exit 1; }
 fi
 "$ZPY" -m casmi26.zero.isocol --rank "$R" --folds "$F" --lanes "$B" --cache "$C" --out "$O" --procs "$P" "${sims[@]}" ${cols[@]+"${cols[@]}"} \
-  ${st:+--stack "$st"} ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} || { echo "ZISOCOL FAILED: the measure (above)"; exit 1; }
+  ${st:+--stack "$st"} ${docs:+--docs "$docs"} ${gate:+--gate "$gate"} ${seen:+--seen "$seen" --seen-folds "${ZISOEVAL_SEEN_FOLDS-train,val}"} \
+  || { echo "ZISOCOL FAILED: the measure (above)"; exit 1; }
 echo "ZISOCOL results: $O"
 echo "[$(date -Is)] zero_isoeval done"

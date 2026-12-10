@@ -39,6 +39,26 @@ def test_the_answer_moves_only_inside_the_block_of_the_first():
     assert bc["wrong"] == 1 and bc["best_wrong"] == {"v": 1.0, "none": 0.0}
 
 
+def test_seen_reads_the_structures_of_the_folds_asked_and_marks_the_lists(tmp_path):
+    from casmi26.metric import metric_key
+
+    t = pd.DataFrame({"identifier": ["a", "b", "c"], "smiles": ["CCO", "c1ccccc1O", "CCN"],
+                      "inchikey": ["XXXXXXXXXXXXXX", "YYYYYYYYYYYYYY", "ZZZZZZZZZZZZZZ"], "fold": ["train", "val", "test"]})
+    t.to_csv(tmp_path / "msg.tsv", sep="\t", index=False)
+    k = isocol.seen_keys(tmp_path / "msg.tsv")
+    assert k["rows"] == 2 and k["folds"] == ["train", "val"] and k["metric"] == {metric_key("CCO"), metric_key("c1ccccc1O")}
+    assert k["key14"] == {"XXXXXXXXXXXXXX", "YYYYYYYYYYYYYY"}
+    every = isocol.seen_keys(tmp_path / "msg.tsv", folds=())
+    assert every["rows"] == 3 and metric_key("CCN") in every["metric"]
+    f = pd.DataFrame({"li": [0, 0, 1, 1, 2, 3], "hit": [False, True, True, False, False, True],
+                      "metric_key": [metric_key("CCN"), metric_key("CCO"), metric_key("CCN"), None, metric_key("CCO"), "Q"],
+                      "key14": ["n", "o", "n", None, "o", "YYYYYYYYYYYYYY"]})
+    assert isocol.seen_lists(f, 5, k).tolist() == [True, False, False, True, False]   # by the answer, its metric key or its InChIKey block
+    with pytest.raises(SystemExit, match="neither"):
+        pd.DataFrame({"x": [1]}).to_csv(tmp_path / "bad.csv", index=False)
+        isocol.seen_keys(tmp_path / "bad.csv")
+
+
 def test_the_measure_on_the_bench(simulated, chain, tmp_path, capsys):  # noqa: F811
     ph, w, tmp = simulated["ph"], simulated["w"], simulated["tmp"]
     lanes = ph["tmp"] / "bench"
@@ -81,5 +101,22 @@ def test_the_measure_on_the_bench(simulated, chain, tmp_path, capsys):  # noqa: 
     again = isocol.run(chain["out"], w["folds"], lanes, w["cache"], tmp_path / "o", sims, stack_json=tmp_path / "stack.json", procs=1,
                        chain=("rankers", 1.0), weights=(5.0,), keeps=(1,), rounds=20)
     assert "kept from" in capsys.readouterr().out and again["grid"]["stack | iso | keep 1 | W 5"] == res["grid"]["stack | iso | keep 1 | W 5"]
+    # seen: every change split in what the seen and the unseen lists add, the two adding up to the whole
+    t = pd.read_parquet(chain["out"] / "table.parquet", columns=["smiles"]).drop_duplicates()
+    sm = sorted(t["smiles"])
+    pd.DataFrame({"smiles": sm, "fold": ["train" if i % 2 else "test" for i in range(len(sm))]}).to_csv(tmp_path / "msg.tsv", sep="\t", index=False)
+    sp = isocol.run(chain["out"], w["folds"], lanes, w["cache"], tmp_path / "o", sims, stack_json=tmp_path / "stack.json", procs=1,
+                    chain=("rankers", 1.0), weights=(5.0,), rounds=20, seen=tmp_path / "msg.tsv")
+    said = capsys.readouterr().out
+    assert "seen:" in said and "|| seen gold" in said and "(seen lists)" in said
+    assert any(v["seen"] for v in sp["seen"]["lists"].values()) and all(v["seen"] <= v["answer_listed"] for v in sp["seen"]["lists"].values())
+    for key, c in sp["grid"].items():
+        for r in isocol.READ:
+            assert abs(c[r]["seen"] + c[r]["unseen"] - c[r]["change"]) < 2e-4, key
+            assert abs(c[r]["vs_base_seen"] + c[r]["vs_base_unseen"] - c[r]["vs_base"]) < 2e-4, key
+    for b in ("list", "stack"):
+        for keep in isocol.KEEPS:
+            whole, a1, a2 = (sp["blocks"][f"{b}, keep {keep}{p}"]["lists"] for p in ("", " (seen lists)", " (unseen lists)"))
+            assert a1 + a2 == whole
     with pytest.raises(SystemExit, match="set docs"):
         isocol.run(chain["out"], w["folds"], lanes, w["cache"], tmp_path / "o2", sims, procs=1, chain=("rankers", 1.0), weights=(5.0,), rounds=20)
