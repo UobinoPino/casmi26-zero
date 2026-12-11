@@ -68,14 +68,40 @@ if [ "${1:-}" = gpu ]; then
   mkdir -p "$M" "$O/logs" "$X" "$data"
   py() { PYTHONPATH="$CASMI_REPO/src" "$kenv/bin/python" -m "$@"; }
   py casmi26.zero.fpn splits --folds "$F" --out "$SPL" || { echo "ZFPN FAILED: the split in FPNet's form"; exit 1; }
-  ref="$ds/casmi26-fpnet-full1/fpnet_full1.pt"; [ -f "$ref" ] || ref="$ds/casmi26-v3-models/fpnet_0.pt"
+  # Ahmed's public datasets (code, pool, PubChem tier): downloaded here when this checkout of the data lacks one
+  need() {
+    local d="$ds/$1"
+    if [ "${2:-}" != again ]; then
+      [ -f "$d/.complete" ] || [ -n "$(find "$d" -mindepth 1 -maxdepth 1 ! -name '.*' 2>/dev/null | head -1)" ] && return 0
+    fi
+    echo "[$(date -Is)] ahmedberatozer/$1 is not in $d: downloading it"
+    rm -rf "$d"; mkdir -p "$d"
+    (cd "$CASMI_REPO" && uv run --group dev kaggle datasets download "ahmedberatozer/$1" -p "$d" --unzip) && touch "$d/.complete"
+  }
+  for x in casmi26-v3-models casmi26-v2-pool casmi26-pubchem-tier; do
+    need "$x" || { echo "ZFPN FAILED: the dataset ahmedberatozer/$x could not be downloaded to $ds/$x"; exit 1; }
+  done
+  fp="$(find "$ds/casmi26-v3-models" -path '*/casmi/fpnet.py' 2>/dev/null | head -1)"
+  [ -n "$fp" ] || fp="$(find "$ds" -maxdepth 6 -path '*/casmi/fpnet.py' ! -path "*/fpnet_base.py" 2>/dev/null | head -1)"
+  if [ -z "$fp" ]; then                                  # the folder is there without the code: the dataset once more
+    need casmi26-v3-models again || { echo "ZFPN FAILED: ahmedberatozer/casmi26-v3-models could not be downloaded"; exit 1; }
+    fp="$(find "$ds/casmi26-v3-models" -path '*/casmi/fpnet.py' 2>/dev/null | head -1)"
+  fi
+  [ -n "$fp" ] || { echo "ZFPN FAILED: no casmi/fpnet.py (Ahmed's code) under $ds"; exit 1; }
+  v3code="$(dirname "$(dirname "$fp")")"; echo "Ahmed's code: $v3code"
+  [ -s "$pool/fp_bits.npy" ] || { p2="$(find "$ds" -maxdepth 4 -name train_structs.parquet 2>/dev/null | head -1)"; [ -n "$p2" ] && pool="$(dirname "$p2")"; }
+  [ -s "$pool/fp_bits.npy" ] || { echo "ZFPN FAILED: no pool (fp_bits.npy, train_structs.parquet) under $ds"; exit 1; }
+  pc="$ds/casmi26-pubchem-tier"; [ -s "$pc/pc_mass.npy" ] || { p2="$(find "$ds" -maxdepth 4 -name pc_mass.npy 2>/dev/null | head -1)"; [ -n "$p2" ] && pc="$(dirname "$p2")"; }
+  echo "pool: $pool | PubChem tier: $pc"
+  ref="$ds/casmi26-fpnet-full1/fpnet_full1.pt"; [ -f "$ref" ] || ref="$(find "$ds/casmi26-v3-models" -name 'fpnet_0.pt' 2>/dev/null | head -1)"
+  [ -f "$ref" ] || { echo "ZFPN FAILED: no FPNet checkpoint to copy the architecture from (fpnet_full1.pt or fpnet_0.pt)"; exit 1; }
   echo "architecture from $ref"
-  py casmi26.fpnet2 code --v3code "$ds/casmi26-v3-models/code" --dest "$code" >/dev/null || { echo "ZFPN FAILED: Ahmed's code"; exit 1; }
+  py casmi26.fpnet2 code --v3code "$v3code" --dest "$code" >/dev/null || { echo "ZFPN FAILED: Ahmed's code"; exit 1; }
   # the PubChem decoys of the training structures do not depend on the split: an earlier preparation on this node lends them
   for f in bank_fp.npy bank_n.npy bank_row.npy; do
     [ -e "$data/$f" ] || [ ! -s "$CASMI_NODE/fpn2/data-v2/$f" ] || ln -s "$CASMI_NODE/fpn2/data-v2/$f" "$data/$f"
   done
-  py casmi26.fpnet2 prepare --work "$data" --code "$code" --pool "$pool" --pc "$ds/casmi26-pubchem-tier" --splits "$SPL" \
+  py casmi26.fpnet2 prepare --work "$data" --code "$code" --pool "$pool" --pc "$pc" --splits "$SPL" \
     --procs $(( ${CASMI_CPUS:-32} - 2 )) || { echo "ZFPN FAILED: FPNet's bench of the panel"; exit 1; }
   common=(--code "$code" --pool "$pool" --train "$train" --splits "$SPL" --assignment "$SPL/splitk_assignment.parquet"
           --shared "$shared" --data "$data" --ref "$ref")
