@@ -2,7 +2,7 @@
 # The new pipeline on Kaggle in one go: the wheel, the kernel (kaggle/zero/zero.py), its run on the visible test, the
 # checks on its log and, with --submit, the submission.
 #
-#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--gen-hours H] [--after STEPS] [--iso SIMS] [--iso-w W] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
+#   bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext | --extcat] [--fast] [--gen-hours H] [--after STEPS] [--iso SIMS] [--iso-w W] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"
 #
 #   --list      which list the kernel writes (main when left out). main is the pipeline. known (the known structures
 #               alone, by their ranker) and library (only the candidates with a reference spectrum, by its similarity)
@@ -77,6 +77,9 @@
 #               casmi26-zero-extlib, which cluster/zero_extlib.sh uploads; its name takes x among the letters of --mass,
 #               --docs and --np (-x, -mdx), its output a folder of its own (kout-...-eX...). The sets change, so the list
 #               is not held to the cluster's. Not with gen or chain4g. Nothing of the bench or of Phase 1 reads them.
+#   --extcat    --ext with the bank that also holds the structure catalogs (ChEBI, LIPID MAPS, PubChemLite:
+#               casmi26.zero.catalogs) among the known structures: the dataset casmi26-zero-extcat, which
+#               cluster/zero_catalogs.sh uploads, in place of casmi26-zero-extlib; the kernel's name takes xc.
 #   --isdb W    the weight of ISDB-LOTUS inside the set K (casmi26.zero.isdb: a known candidate takes W x its best
 #               similarity to the spectrum CFM-ID predicted for it, 0 when LOTUS does not hold it), like --isdb 2 (the
 #               bench's best, cluster/zero_isdb.sh). The kernel attaches casmi26-zero-isdb, which
@@ -109,8 +112,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-LIST=main SUBMIT=0 WHEEL=1 FAST=0 GENH=1.5 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 HOLD=0 CONDS=1 ISDB="" ISO="" ISOW=""
-usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext] [--fast] [--gen-hours H] [--after STEPS] [--iso SIMS] [--iso-w W] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
+LIST=main SUBMIT=0 WHEEL=1 FAST=0 GENH=1.5 RESUME="" RUN="" AT=3 TAKE=3 SURE=0 SURE_AT=1 SURE_TAKE=1 WIDTH=256 RERANK="" AFTER="" MASS="" DOCS="" NP="" NETW="" EXT=0 EXTCAT=0 HOLD=0 CONDS=1 ISDB="" ISO="" ISOW=""
+usage='usage: bash scripts/ship_zero.sh [--list main|known|library|derived|chain|chain4|pub|chainpub|chain4pub|gen|chain4g|chain5] [--at K --take N] [--sure T [--sure-at K --sure-take N]] [--width W] [--rerank L] [--hold] [--conds N] [--mass W] [--docs W] [--np W] [--ext | --extcat] [--fast] [--gen-hours H] [--after STEPS] [--iso SIMS] [--iso-w W] [--net-w W] [--submit] [--no-wheel] [--resume VERSION] [--run NAME] "MESSAGE"'
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --list) LIST="${2:-}"; shift 2 ;;
@@ -133,6 +136,7 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --np) NP="${2:-}"; shift 2 ;;
     --net-w) NETW="${2:-}"; shift 2 ;;
     --ext) EXT=1; shift ;;
+    --extcat) EXT=1; EXTCAT=1; shift ;;
     --isdb) ISDB="${2:-}"; shift 2 ;;
     --iso) ISO="${2:-}"; shift 2 ;;
     --iso-w) ISOW="${2:-}"; shift 2 ;;
@@ -231,6 +235,7 @@ if [[ -n "$NP" ]]; then
 fi
 EXT_PY=False
 if (( EXT )); then ETAG="${ETAG}x"; EXT_PY=True; fi
+if (( EXTCAT )); then ETAG="${ETAG}c"; fi
 ISDB_PY=0.0
 if [[ -n "$ISDB" ]]; then
   [[ "$ISDB" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]] && awk -v x="$ISDB" 'BEGIN { exit !(x + 0 > 0) }' || { echo "--isdb is the weight of ISDB-LOTUS inside the set K, above 0, like 2"; exit 2; }
@@ -325,7 +330,7 @@ if [[ -z "$RESUME" ]]; then
   if (( GATED )); then need+=(casmi26-zero-db); fi
   if (( G5 )); then need+=(casmi26-zero-gen); fi
   if [[ -n "$DOCS" ]]; then need+=(casmi26-zero-docs); fi
-  if (( EXT )); then need+=(casmi26-zero-extlib); fi
+  if (( EXT )); then if (( EXTCAT )); then need+=(casmi26-zero-extcat); else need+=(casmi26-zero-extlib); fi; fi
   if [[ -n "$ISDB" ]]; then need+=(casmi26-zero-isdb); fi
   for x in ${ISO//+/ }; do [[ "$x" == s ]] || need+=("casmi26-zero-$x"); done
   for d in "${need[@]}"; do
@@ -336,6 +341,7 @@ if [[ -z "$RESUME" ]]; then
       echo "  the generator's weights (casmi26-zero-gen) too: bash cluster/zero_gen_pack.sh, as a job"
       echo "  the documentation's table (casmi26-zero-docs): bash cluster/zero_docs.sh --submit"
       echo "  the public libraries (casmi26-zero-extlib): bash cluster/zero_extlib.sh --submit"
+      echo "  the libraries with the catalogs (casmi26-zero-extcat): bash cluster/zero_catalogs.sh --submit"
       echo "  ISDB-LOTUS (casmi26-zero-isdb): ZISDB_UPLOAD=1 bash cluster/zero_isdb.sh --submit"
       echo "  the stores of the step iso (casmi26-zero-glacier, casmi26-zero-iceberg): ZSIMUP=glacier bash cluster/zero_simup.sh --submit"
       exit 1
@@ -359,7 +365,7 @@ if [[ -z "$RESUME" ]]; then
   IMAGE=""
   if [[ -s kaggle/docker_image.txt ]]; then IMAGE=$(head -1 kaggle/docker_image.txt | tr -d '[:space:]'); fi
   # a list with lane 5 runs with a GPU: Kaggle's T4s (ZERO_GPU names another machine; empty leaves the choice to Kaggle)
-  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$EXT" "${ISDB:+1}" "$FRDS" "$ISO" <<'EOF'
+  uv run python - "$K" "$OWNER" "$KERNEL" "$PACK" "$BASE" "$COMP" "$IMAGE" "$G5" "${ZERO_GPU-NvidiaTeslaT4}" "${DOCS:+1}" "$(( EXT + EXTCAT ))" "${ISDB:+1}" "$FRDS" "$ISO" <<'EOF'
 import json
 import sys
 
@@ -372,6 +378,8 @@ if docs == "1":
     data.append(f"{owner}/casmi26-zero-docs")
 if ext == "1":
     data.append(f"{owner}/casmi26-zero-extlib")
+elif ext == "2":
+    data.append(f"{owner}/casmi26-zero-extcat")
 if isdb == "1":
     data.append(f"{owner}/casmi26-zero-isdb")
 if frds:
@@ -403,7 +411,7 @@ EOF
 else
   VER="$RESUME"
 fi
-again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && echo " --ext" || true)$( [[ -n "$ISDB" ]] && echo " --isdb $ISDB" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$ISO" ]] && echo " --iso $ISO" || true)$( [[ -n "$ISOW" ]] && echo " --iso-w $ISOW" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$GENH" != 1.5 ]] && echo " --gen-hours $GENH" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
+again="bash scripts/ship_zero.sh --list $LIST$( (( FAST )) && echo " --fast" || true)$( [[ -n "$MASS" ]] && echo " --mass $MASS" || true)$( [[ -n "$DOCS" ]] && echo " --docs $DOCS" || true)$( [[ -n "$NP" ]] && echo " --np $NP" || true)$( (( EXT )) && { (( EXTCAT )) && echo " --extcat" || echo " --ext"; } || true)$( [[ -n "$ISDB" ]] && echo " --isdb $ISDB" || true)$( [[ -n "$AFTER" ]] && echo " --after $AFTER" || true)$( [[ -n "$ISO" ]] && echo " --iso $ISO" || true)$( [[ -n "$ISOW" ]] && echo " --iso-w $ISOW" || true)$( [[ -n "$NETW" ]] && echo " --net-w $NETW" || true)$( [[ "$WIDTH" != 256 ]] && echo " --width $WIDTH" || true)$( [[ -n "$RERANK" ]] && echo " --rerank $RERANK" || true)$( (( HOLD )) && echo " --hold" || true)$( [[ "$CONDS" != 1 ]] && echo " --conds $CONDS" || true)$( [[ "$GENH" != 1.5 ]] && echo " --gen-hours $GENH" || true)$( [[ "$LIST" == chain4g ]] && echo " --at $AT --take $TAKE$( [[ "$SURE" != 0 ]] && echo " --sure $SURE --sure-at $SURE_AT --sure-take $SURE_TAKE" || true)" || true)${RUN:+ --run $RUN} --resume $VER$( (( SUBMIT )) && echo " --submit" || true) \"$MSG\""
 manual="uv run kaggle competitions submit $COMP -k $ID -v $VER -f submission.csv -m \"$MSG\""
 
 say "waiting for $KERNEL v$VER (a look every ${POLL:-30} s)"

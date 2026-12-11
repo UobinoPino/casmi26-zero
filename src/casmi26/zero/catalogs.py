@@ -160,13 +160,30 @@ def read_catalog(path) -> pd.DataFrame:
 
 
 def _panel(folds: Path) -> pd.DataFrame:
-    s = pd.read_parquet(folds / "molecules.parquet", columns=["mol", "role", "inchikey14"])
-    p = pd.read_csv(folds / "panel.csv")[["mol", "role", "mass"]]
+    """The panel (mol, role, mass, in_coconut and in_pubchem where panel_sources.csv is) with the InChIKey first blocks of
+    each molecule's structures (from its SMILES by RDKit where the file has no key)."""
+    s = pd.read_parquet(folds / "molecules.parquet")
+    s["mol"] = s["mol"].astype(str)
+    p = pd.read_csv(folds / "panel.csv", dtype={"mol": str})[["mol", "role", "mass"]]
     src = folds / "panel_sources.csv"
     if src.exists():
-        ps = pd.read_csv(src)
+        ps = pd.read_csv(src, dtype={"mol": str})
         p = p.merge(ps[[c for c in ("mol", "in_coconut", "in_pubchem") if c in ps.columns]], on="mol", how="left")
-    keys = s[s["mol"].isin(set(p["mol"]))].groupby("mol")["inchikey14"].agg(lambda x: set(x.dropna()))
+    s = s[s["mol"].isin(set(p["mol"]))].copy()
+    k = s["inchikey14"].astype(object) if "inchikey14" in s.columns else pd.Series(None, index=s.index, dtype=object)
+    miss = k.isna() | (k.astype(str).str.len() != 14)
+    if miss.any() and "smiles" in s.columns:
+        from rdkit import Chem, RDLogger
+
+        RDLogger.DisableLog("rdApp.*")
+
+        def key(smi):
+            m = Chem.MolFromSmiles(smi) if isinstance(smi, str) else None
+            return Chem.MolToInchiKey(m)[:14] if m is not None else None
+
+        k[miss] = [key(x) for x in s.loc[miss, "smiles"]]
+    s["k14"] = k
+    keys = s.dropna(subset=["k14"]).groupby("mol")["k14"].agg(set)
     p["keys"] = p["mol"].map(keys).apply(lambda x: x if isinstance(x, set) else set())
     return p
 
@@ -193,7 +210,7 @@ def measure(p: pd.DataFrame, cats: dict, added: dict) -> dict:
             r = (p["role"] == role).to_numpy()
             if not r.any():
                 continue
-            v = {"n": int(r.sum()), "listed": round(float(listed[r].mean()), 4), "window_median": float(np.median(crowd[r]))}
+            v = {"n": int(r.sum()), "with_key": int(sum(bool(x) for x in p.loc[r, "keys"])), "listed": round(float(listed[r].mean()), 4), "window_median": float(np.median(crowd[r]))}
             if ckind is not None:
                 c = r & ckind
                 v["c_kind"] = int(c.sum())
@@ -257,7 +274,8 @@ def lines(res: dict) -> list[str]:
         parts = []
         for role, v in d.items():
             c = f", world C's kind {v['c_listed']:.1%} of {v['c_kind']}" if v.get("c_listed") is not None else ""
-            parts.append(f"{role} {v['listed']:.1%} listed{c}, +{v['window_median']:.0f} in the median window")
+            parts.append(f"{role} {v['listed']:.1%} listed{c}, +{v['window_median']:.0f} in the median window"
+                         + (f" ({v['with_key']} of {v['n']} with a key)" if v.get("with_key", v["n"]) < v["n"] else ""))
         out.append(f"ZCAT {name:12s} " + " | ".join(parts))
     return out
 

@@ -102,3 +102,19 @@ def test_names():
     assert catalogs.name_of("ChEBI_complete.sdf.gz") == "chebi" and catalogs.name_of("LMSD_20261201.sdf.zip") == "lipidmaps"
     assert catalogs.name_of("PubChemLite_exposomics.csv") == "pubchemlite" and catalogs.name_of("other.tsv") == "other"
     assert catalogs.readable("a.sdf.gz") and catalogs.readable("b.csv") and catalogs.readable("c.zip") and not catalogs.readable("d.md")
+
+
+def test_the_panel_is_found_whatever_its_names_look_like(world):
+    """Molecules named by numbers (read as such from panel.csv) and a structure without a key: the panel still finds them."""
+    f = world["folds"]
+    m = pd.read_parquet(f / "molecules.parquet")
+    m["mol"] = ["101", "102", "103"]
+    m.loc[0, "inchikey14"] = None                                     # aspirin's key from its SMILES
+    m.to_parquet(f / "molecules.parquet")
+    for name in ("panel.csv", "panel_sources.csv"):
+        t = pd.read_csv(f / name)
+        t["mol"] = [101, 102]
+        t.to_csv(f / name, index=False)
+    res = catalogs.add(world["bank"], world["raw"], world["folds"], world["out"])
+    g = res["panel"]["chebi"]["gold"]
+    assert g["with_key"] == 2 and g["listed"] == 0.5 and g["c_listed"] == 1.0
