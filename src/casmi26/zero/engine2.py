@@ -211,14 +211,52 @@ def cross_fit(X: np.ndarray, sets, procs: int = 1) -> tuple[np.ndarray, list, np
     return out, chosen, gain / max(1, len(models))
 
 
-def run(table_dir, rows, fps_dir, specnb, folds, out, procs: int = 1) -> dict:
+# the columns each check leaves out (zeroed): the analogs, and FPNet with the crosses it takes part in
+WITHOUT = {"noana": ["ana", "ana_rank", "ana_max", "ana_gap", "ana1", "tan_best", "tan_top", "tan_mean", "top_sim", "x_ana", "agree_a"],
+           "nofpn": ["m_z", "m_rank", "m_gap", "mn_z", "mn_rank", "m_first", "x_lib", "x_ana", "agree", "agree_a", "agree_lmax", "corr"]}
+
+
+def nested(X: np.ndarray, sets, e2: np.ndarray, rounds: int, procs: int = 1) -> np.ndarray:
+    """[FOLDS, rows]: for the ranker's outer fold f, the column as it must be to be honest two levels down: the rows of
+    fold f keep e2 (trees without f), the rows of every other fold g come from trees that saw neither f nor g."""
+    y, w = sets.y, np.repeat(sets.weight, sets.sizes)
+    out = np.tile(np.asarray(e2, np.float64), (FOLDS, 1))
+    present = sorted(set(sets.fold[sets.fold >= 0]))
+    for f in present:
+        for g in present:
+            if g == f:
+                continue
+            train = sets.use & (sets.fold != f) & (sets.fold != g)
+            if not train.any():
+                continue
+            r = sets.rows(train)
+            model, _ = _fit(X[r], y[r], w[r], rounds, procs=procs)
+            rows = sets.rows(sets.fold == g)
+            out[f, rows] = model.predict(X[rows], raw_score=True)
+    return out
+
+
+def checks(X: np.ndarray, sets, e2: np.ndarray, rounds: int, procs: int = 1) -> dict:
+    """The columns the rankers measure instead of e2 (casmi26.zero.rank: `ranker, e2 as NAME`): e2alt_noana and
+    e2alt_nofpn, the trees without the analogs or without FPNet; and e2n_0 ... e2n_4, the column nested two levels."""
+    out = {}
+    for name, cols in WITHOUT.items():
+        Z = X.copy()
+        Z[:, [NAMES.index(c) for c in cols]] = 0.0
+        out[f"e2alt_{name}"] = cross_fit(Z, sets, procs)[0]
+    for f, v in enumerate(nested(X, sets, e2, rounds, procs)):
+        out[f"e2n_{f}"] = v
+    return out
+
+
+def run(table_dir, rows, fps_dir, specnb, folds, out, procs: int = 1, check: bool = False) -> dict:
     from casmi26.zero import fpn, rank, table
 
     start = time.time()
     table_dir, fps_dir, folds, out = Path(table_dir), Path(fps_dir), Path(folds), Path(out)
     t = pd.read_parquet(table_dir / "table.parquet")
     info = json.loads((table_dir / "table.json").read_text()) if (table_dir / "table.json").exists() else {}
-    t = t.drop(columns=[c for c in (*table.E2, "fpn_bits") if c in t.columns])
+    t = t.drop(columns=[c for c in t.columns if c in (*table.E2, "fpn_bits") or c.startswith(("e2alt_", "e2n_"))])
     r = pd.read_parquet(rows, columns=["mol", "smiles", "fpn", "fpn_bits"]).drop_duplicates(["mol", "smiles"])
     k = rank.Sets(t, "K")
     kt = k.t.drop(columns=[c for c in ("fpn",) if c in k.t.columns]).merge(r, on=["mol", "smiles"], how="left")
@@ -247,6 +285,12 @@ def run(table_dir, rows, fps_dir, specnb, folds, out, procs: int = 1) -> dict:
     col[np.flatnonzero((t["set"] == "K").to_numpy())] = e2
     t["e2"] = col
     kt["e2"] = e2
+    if check:                                                          # the checks: the rankers read them instead of e2
+        for name, v in checks(X, k, e2, final, procs).items():
+            c = np.full(len(t), np.nan, np.float32)
+            c[np.flatnonzero((t["set"] == "K").to_numpy())] = v
+            t[name] = c
+        _log("the checks: e2 without the analogs, without FPNet, nested two levels", start)
     res = {"rounds": chosen, "final_rounds": final, "gain": dict(sorted(zip(NAMES, np.round(gain, 1).tolist()), key=lambda x: -x[1])),
            "frag": "frag_pars" in kt.columns, "rows": len(kt), "fpn_share": round(float(kt["fpn"].notna().mean()), 4),
            "alone": {name: fpn.alone(kt.assign(**{name: kt[c]}), name) for name, c in (("e2", "e2"), ("library", "lib_best"), ("fpnet", "fpn"))},
@@ -276,8 +320,9 @@ def cli(argv=None) -> None:
     for x in ("table", "rows", "fps", "specnb", "folds", "out"):
         ap.add_argument(f"--{x}", required=True)
     ap.add_argument("--procs", type=int, default=1)
+    ap.add_argument("--checks", action="store_true", help="the columns of the checks too (e2alt_noana, e2alt_nofpn, e2n_0..4)")
     a = ap.parse_args(argv)
-    run(a.table, a.rows, a.fps, a.specnb, a.folds, a.out, a.procs)
+    run(a.table, a.rows, a.fps, a.specnb, a.folds, a.out, a.procs, a.checks)
 
 
 if __name__ == "__main__":

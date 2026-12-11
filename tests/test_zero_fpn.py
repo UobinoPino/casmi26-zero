@@ -116,7 +116,7 @@ def scored(chain):  # noqa: F811
     pd.DataFrame(nb).to_parquet(tmp / "specnb" / "specnb_rows.parquet", index=False)
     T = tmp / "fpnrank"
     fpn.add(tmp / "rank", out / "fpn_rows.parquet", T)
-    res = engine2.run(T, out / "fpn_rows.parquet", out, tmp / "specnb", folds, T, procs=2)
+    res = engine2.run(T, out / "fpn_rows.parquet", out, tmp / "specnb", folds, T, procs=2, check=True)
     return {"T": T, "out": out, "res": res, "fps": fps, "row_of": row_of}
 
 
@@ -163,13 +163,20 @@ def test_the_second_engines_column_of_a_fold_never_saw_that_folds_answers(chain,
         k.y[lo + rng.integers(n)] = 1.0
     moved, _, _ = engine2.cross_fit(X, k, procs=2)
     assert np.allclose(base[f0], moved[f0]) and not np.allclose(base[~f0], moved[~f0])
+    # nested two levels: the column the ranker of outer fold 0 reads never comes from trees that saw fold 0's answers
+    k0 = rank.Sets(t, "K")
+    a = engine2.nested(X, k0, base, 30, procs=2)[0]
+    b = engine2.nested(X, k, moved, 30, procs=2)[0]
+    assert np.allclose(a, b) and not np.allclose(engine2.nested(X, k0, base, 30, procs=2)[1][~f0], engine2.nested(X, k, moved, 30, procs=2)[1][~f0])
+    assert np.allclose(a[f0], base[f0])
 
 
 def test_the_rankers_say_what_fpnet_and_the_second_engine_are_worth(chain, scored):  # noqa: F811
     T = scored["T"]
     res = rank.run(T, chain["w"]["folds"], chain["tmp"] / "bench", T, procs=2, rounds=30)
     v = res["variants"]
-    assert {"ranker without fpn", "ranker without e2", "ranker without FPNet"} <= set(v)
+    assert {"ranker without fpn", "ranker without e2", "ranker without FPNet", "ranker, e2 as e2alt_noana", "ranker, e2 as e2alt_nofpn",
+            "ranker, e2 nested"} <= set(v)
     assert {"fpn", "e2"} <= set(res["optional"]) and "e2" in res["features"]["K"] and "e2" not in res["features"]["P"]
     assert all(n == 0 for d in res["leaks"].values() for n in d.values())
     saved = json.loads((T / "rank.json").read_text())

@@ -207,12 +207,14 @@ class Sets:
         """(x, y, starts, sizes, weight) of the sets flagged, as `fit` takes them."""
         return (x[self.rows(sets)], *self.targets(sets))
 
-    def cross_fit(self, features, x=None, rounds: int = 0, procs: int = 1, params=None, seeds: int = 1) -> tuple[np.ndarray, list]:
+    def cross_fit(self, features, x=None, rounds: int = 0, procs: int = 1, params=None, seeds: int = 1, x_fold=None) -> tuple[np.ndarray, list]:
         """Every row's score from a model that did not see its fold; the rounds each fold chose. params: settings over
-        PARAMS; seeds: that many models with seeds 0, 1, ..., their scores averaged (with rounds fixed)."""
-        x = self.t[list(features)].to_numpy(np.float32) if x is None else x
+        PARAMS; seeds: that many models with seeds 0, 1, ..., their scores averaged (with rounds fixed). x_fold: {fold:
+        the columns that fold's models train and score on} (a column stacked out of fold two levels down)."""
+        x0 = self.t[list(features)].to_numpy(np.float32) if x is None else x
         out, chosen = np.zeros(len(self.t)), []
         for f in sorted(set(self.fold[self.fold >= 0])):
+            x = x_fold[f] if x_fold is not None else x0
             test = self.fold == f
             if not test.any() or not (self.use & ~test).any():
                 continue
@@ -458,6 +460,22 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, "K_no_fpnet")
         s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, "P_no_fpnet")
         measure("ranker without FPNet", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
+    if "e2" in feats_k:                                   # the checks of the second engine (casmi26.zero.engine2 --checks)
+        j = feats_k.index("e2")
+        base_x = k.t[feats_k].to_numpy(np.float32)
+        for c in sorted(c for c in t.columns if c.startswith("e2alt_")):
+            x = base_x.copy()
+            x[:, j] = k.t[c].to_numpy(np.float32)
+            s_k1, t_k1 = ranker(k, feats_k, f"K_{c}", x)
+            measure(f"ranker, e2 as {c}", gated([(k, s_k1, t_k1), (p, s_p, t_p)], priors))
+        if all(f"e2n_{f}" in t.columns for f in range(FOLDS)):
+            xs = {}
+            for f in range(FOLDS):
+                xs[f] = base_x.copy()
+                xs[f][:, j] = k.t[f"e2n_{f}"].to_numpy(np.float32)
+            s_k1, chosen = k.cross_fit(feats_k, base_x, rounds, procs, x_fold=xs)
+            res["rounds"]["K_e2_nested"], scores["K_e2_nested"] = chosen, s_k1
+            measure("ranker, e2 nested", gated([(k, s_k1, tempered(k, s_k1, "K_e2_nested")), (p, s_p, t_p)], priors))
     # PubChem's candidates have the encoder's columns only: its ranker is kept when it is the more likely of the two out of fold
     p_by = "ranker" if p.use.any() and (res["nll"]["P"] or np.inf) < (res["nll"]["encoder_P"] or np.inf) else "encoder"
     best_p = (p, s_p, t_p) if p_by == "ranker" else (p, enc["P"], t_enc["P"])

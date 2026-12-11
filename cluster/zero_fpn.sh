@@ -17,7 +17,10 @@
 #   ZENC_RUN=e6s3x bash cluster/zero_fpn.sh --submit [--after JOBID]
 # queues the GPU job and the e2 job after it. ZFPN_STAGE=gpu or e2 queues one of them (e2 alone: the models and scores
 # are there). ZFPN_MINUTES=300 per training, ZFPN_VARIANT=dec, ZFPN_TAG keeps another training apart, ZFPN_E2=0 measures
-# FPNet alone, ZRANK_ARGS goes to casmi26.zero.rank. A model already written is kept: the job scores it again.
+# FPNet alone, ZRANK_ARGS goes to casmi26.zero.rank.
+# ZFPN_CHECKS=1: the second engine's checks too, each a line of the rankers: `ranker, e2 as e2alt_noana` (its trees without
+# the analogs), `e2 as e2alt_nofpn` (without FPNet) and `ranker, e2 nested` (the column honest two levels down):
+#   ZENC_RUN=e6s3x ZFPN_STAGE=e2 ZFPN_CHECKS=1 bash cluster/zero_fpn.sh --submit A model already written is kept: the job scores it again.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/env.sh"
@@ -30,7 +33,7 @@ minutes="${ZFPN_MINUTES:-300}"; variant="${ZFPN_VARIANT:-dec}"
 if [ "${1:-}" = "--submit" ]; then
   shift
   keep=()
-  for v in ZENC_RUN ZFPN_TAG ZFPN_SEEDS ZFPN_MINUTES ZFPN_VARIANT ZFPN_BATCH ZFPN_E2 ZRANK_ARGS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
+  for v in ZENC_RUN ZFPN_TAG ZFPN_SEEDS ZFPN_MINUTES ZFPN_VARIANT ZFPN_BATCH ZFPN_E2 ZFPN_CHECKS ZRANK_ARGS; do [ -n "${!v:-}" ] && keep+=("$v=${!v}"); done
   [ -s "$R/table.parquet" ] || { echo "ZFPN FAILED: no table of Phase 1 in $R (${run:+ZENC_RUN=$run }bash cluster/zero_rank.sh --submit)"; exit 2; }
   [ -s "$F/molecules.parquet" ] || { echo "ZFPN FAILED: no split in $F"; exit 2; }
   [ "${#seeds[@]}" -ge 1 ] && [ "${#seeds[@]}" -le 2 ] || { echo "ZFPN FAILED: ZFPN_SEEDS names one or two seeds (one training per L4)"; exit 2; }
@@ -149,7 +152,7 @@ if [ "${1:-}" = e2 ]; then
     fi
     echo "== 2 the second engine: 31 columns on the set K, its trees on the panel's folds"
     "$ZPY" -m casmi26.zero.engine2 --table "$T" --rows "$X/fpn_rows.parquet" --fps "$X" --specnb "$S" --folds "$F" --out "$T" --procs "$P" \
-      || { echo "ZFPN FAILED: the second engine"; exit 1; }
+      $([ "${ZFPN_CHECKS:-0}" = 1 ] && echo --checks) || { echo "ZFPN FAILED: the second engine"; exit 1; }
   else
     echo "ZFPN_E2=0: FPNet alone"
   fi
