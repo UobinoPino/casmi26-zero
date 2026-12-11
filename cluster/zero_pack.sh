@@ -176,12 +176,17 @@ files=(enc_all.pt rank_K.txt rank_P.txt rank_D.txt rank.json table.json bench.js
        mols.parquet known.parquet bank_mass.npy spec_off.npy spec_mz.npy spec_it.npy pack.json rehearsal_main.csv rehearsal_known.csv
        rehearsal_library.csv rehearsal_derived.csv judge_all.pt sim_all.pt gate.json rehearsal_chain.csv rehearsal_chain4.csv
        pub_col.json pub_keys.parquet pub_off.npy pub_mz.npy pub_it.npy pub.json rehearsal_pub.csv rehearsal_chainpub.csv
-       rehearsal_chain4pub.csv sim_all_2.pt sim_all_3.pt sim_all_4.pt sim_all_5.pt sim_all_6.pt judge_sim_all.pt)
+       rehearsal_chain4pub.csv sim_all_2.pt sim_all_3.pt sim_all_4.pt sim_all_5.pt sim_all_6.pt judge_sim_all.pt e2_K.txt)
 for l in main derived; do for b in columns rankers; do for k in K P D; do files+=("gate_${l}_${b}_${k}.txt"); done; done; done
 for f in "${files[@]}"; do rm -f "$K/$f"; done   # an older pack's files, one by one: nothing else in the folder is touched
 put() { cp "$1" "$K/$2.tmp" && mv "$K/$2.tmp" "$K/$2" || { echo "ZPACK FAILED: $1 did not fit in $K ($(df -h "$K" | tail -1 | awk '{print $4}') free)"; exit 1; }; }
 put "$E/enc_all.pt" enc_all.pt
 for f in rank_K.txt rank_P.txt rank.json table.json; do [ -s "$R/$f" ] && put "$R/$f" "$f"; done
+if "$ZPY" -c "import json, sys; sys.exit(0 if 'e2' in json.load(open(sys.argv[1]))['features'].get('K', []) else 1)" "$R/rank.json"; then
+  [ -s "$R/e2_K.txt" ] || { echo "ZPACK FAILED: the ranker of K of $R reads the second engine's column and there is no e2_K.txt (python -m casmi26.zero.engine2)"; exit 2; }
+  put "$R/e2_K.txt" e2_K.txt                             # the second engine's trees (casmi26.zero.engine2): the kernel makes the column
+  echo "the ranker of K reads the second engine: e2_K.txt is in the pack"
+fi
 lists=(main known library)
 if "$ZPY" -c "import json, sys; sys.exit(0 if 'D' in json.load(open(sys.argv[1]))['kaggle'] else 1)" "$R/rank.json"; then   # Phase 1 ran with lane 4
   lists+=(derived)

@@ -25,8 +25,10 @@ folds: the score of a fold's rows comes from trees that never saw that fold (rou
 on the four others, as the rankers do), so the column the ranker reads is out of fold one level down. Kaggle's trees are
 refit on all five folds (OUT/e2_K.txt); the kernel would need FPNet's logits and the neighbours to use them.
 
-    python -m casmi26.zero.engine2 --table TABLE --rows FPN/fpn_rows.parquet --fps FPN --specnb SPECNB --folds SPLIT
-        --out OUT [--procs 28]
+    python -m casmi26.zero.engine2 --table TABLE [--rows FPN/fpn_rows.parquet --fps FPN] --specnb SPECNB --folds SPLIT
+        --out OUT [--procs 28] [--checks]
+Without --rows the columns are the kernel's: our own fingerprints (casmi26.zero.fp) for the analogs and no FPNet (its six
+columns and the crosses are 0); casmi26.zero.infer makes the same with kernel_column and the pack's e2_K.txt.
 Writes OUT/table.parquet (the table with the column e2, NaN outside K), OUT/table.json, OUT/e2.json (rounds, columns by
 gain, the trees alone against the library and FPNet alone), OUT/e2_K.txt and OUT/e2_rows.parquet (the 31 columns of every
 row of K). The log ends with the lines to read (ZE2).
@@ -249,24 +251,54 @@ def checks(X: np.ndarray, sets, e2: np.ndarray, rounds: int, procs: int = 1) -> 
     return out
 
 
+def ours(smiles, nb: pd.DataFrame, smiles_of: dict, procs: int = 1) -> tuple[np.ndarray, dict]:
+    """(packed fingerprints, smiles -> row) by our own fingerprint (casmi26.zero.fp) of the candidates and of the
+    neighbours: the form the kernel can make, without FPNet."""
+    from casmi26.zero import fp as zfp
+
+    names = [smiles_of.get(x) for x in pd.unique(nb["nb"])]
+    uniq = pd.unique(pd.Series([*(x for x in smiles if isinstance(x, str)), *(x for x in names if isinstance(x, str))], dtype=object))
+    fps, ok = zfp.packed_many(list(uniq), procs)
+    return fps, {s: i for i, s in enumerate(uniq) if ok[i]}
+
+
+def kernel_column(k: pd.DataFrame, nb: pd.DataFrame, smiles_of: dict, key_of: dict, model_path, procs: int = 1) -> np.ndarray:
+    """e2 of the rows of the set K of a query file (casmi26.zero.infer: mol, gid, key14, smiles, lib_best, frag_pars where
+    the pieces ran; nb: casmi26.zero.specnb.of_queries rows), by the trees of the pack (e2_K.txt): our fingerprints, no
+    FPNet, as the bench's Phase 1 made the column the ranker reads."""
+    import lightgbm as lgb
+
+    k = k.assign(world="-", fpn=np.nan, fpn_bits=0.0)
+    fps, row_of = ours(k["smiles"], nb, smiles_of, procs)
+    X = columns(k, nb, fps, row_of, smiles_of, key_of)
+    model = lgb.Booster(model_file=str(model_path))
+    if model.num_feature() != len(NAMES):
+        raise ValueError(f"{model_path} reads {model.num_feature()} columns, the second engine makes {len(NAMES)}")
+    return model.predict(X, raw_score=True, num_threads=max(1, procs)).astype(np.float32)
+
+
 def run(table_dir, rows, fps_dir, specnb, folds, out, procs: int = 1, check: bool = False) -> dict:
     from casmi26.zero import fpn, rank, table
 
     start = time.time()
-    table_dir, fps_dir, folds, out = Path(table_dir), Path(fps_dir), Path(folds), Path(out)
+    table_dir, folds, out = Path(table_dir), Path(folds), Path(out)
     t = pd.read_parquet(table_dir / "table.parquet")
     info = json.loads((table_dir / "table.json").read_text()) if (table_dir / "table.json").exists() else {}
     t = t.drop(columns=[c for c in t.columns if c in (*table.E2, "fpn_bits") or c.startswith(("e2alt_", "e2n_"))])
-    r = pd.read_parquet(rows, columns=["mol", "smiles", "fpn", "fpn_bits"]).drop_duplicates(["mol", "smiles"])
     k = rank.Sets(t, "K")
-    kt = k.t.drop(columns=[c for c in ("fpn",) if c in k.t.columns]).merge(r, on=["mol", "smiles"], how="left")
-    assert len(kt) == len(k.t)
-    kt["fpn_bits"] = kt["fpn_bits"].fillna(0)
-    fx = pd.read_parquet(fps_dir / "fpn_fps.parquet")
-    fps = np.load(fps_dir / "fpn_fps.npy", mmap_mode="r")
-    row_of = {s: i for i, (s, ok) in enumerate(zip(fx["smiles"], fx["ok"])) if ok}
     nb = pd.read_parquet(Path(specnb) / "specnb_rows.parquet", columns=["mol", "nb", "own", "sim"])
     smiles_of, key_of = table.library_structures(folds / "molecules.parquet")
+    if rows is not None:                                               # FPNet's scores and fingerprints (casmi26.zero.fpn)
+        r = pd.read_parquet(rows, columns=["mol", "smiles", "fpn", "fpn_bits"]).drop_duplicates(["mol", "smiles"])
+        kt = k.t.drop(columns=[c for c in ("fpn",) if c in k.t.columns]).merge(r, on=["mol", "smiles"], how="left")
+        assert len(kt) == len(k.t)
+        kt["fpn_bits"] = kt["fpn_bits"].fillna(0)
+        fx = pd.read_parquet(Path(fps_dir) / "fpn_fps.parquet")
+        fps = np.load(Path(fps_dir) / "fpn_fps.npy", mmap_mode="r")
+        row_of = {s: i for i, (s, ok) in enumerate(zip(fx["smiles"], fx["ok"])) if ok}
+    else:                                                              # the kernel's form: our fingerprints, no FPNet
+        kt = k.t.assign(fpn=np.nan, fpn_bits=0.0)
+        fps, row_of = ours(kt["smiles"], nb, smiles_of, procs)
     _log(f"set K: {len(kt):,} rows in {len(k.starts):,} windows, {int(k.use.sum()):,} for the trees; FPNet on "
          f"{kt['fpn'].notna().mean():.1%} of the rows; neighbours of {nb['mol'].nunique():,} molecules", start)
     X = columns(kt, nb, np.asarray(fps), row_of, smiles_of, key_of)
@@ -317,8 +349,10 @@ def lines(res: dict) -> list[str]:
 
 def cli(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for x in ("table", "rows", "fps", "specnb", "folds", "out"):
+    for x in ("table", "specnb", "folds", "out"):
         ap.add_argument(f"--{x}", required=True)
+    ap.add_argument("--rows", default=None, help="FPNet's rows (casmi26.zero.fpn); without them, our fingerprints and no FPNet")
+    ap.add_argument("--fps", default=None, help="FPNet's fingerprints (the folder of fpn_fps.npy), with --rows")
     ap.add_argument("--procs", type=int, default=1)
     ap.add_argument("--checks", action="store_true", help="the columns of the checks too (e2alt_noana, e2alt_nofpn, e2n_0..4)")
     a = ap.parse_args(argv)

@@ -1358,6 +1358,29 @@ def run(test, pack, out, pubchem=None, which: str = "main", procs: int = 4, limi
             info["neighbours"] = {"error": f"{type(err).__name__}: {err}"}
             fallback("the neighbours by spectrum", err, "no candidate has their columns")
         clock.mark("neighbours")
+    # ---- the public second engine's trees on the set K (casmi26.zero.engine2), when the ranker of K reads their column:
+    # the candidate against the query's neighbours by spectrum, the library, the pieces, the size of the set
+    if "e2" in read:
+        t["e2"] = np.float32(np.nan)
+        try:
+            from casmi26.zero import engine2
+
+            nb, near = by_spectrum()
+            sel = (t["set"] == "K").to_numpy()
+            k_rows = t.loc[sel, [c for c in ("mol", "gid", "key14", "smiles", "lib_best", "frag_pars") if c in t.columns]]
+            e2 = engine2.kernel_column(k_rows.reset_index(drop=True), nb, *table.library_structures(pack / "molecules.parquet"),
+                                       pack / "e2_K.txt", procs)
+            t.loc[sel, "e2"] = e2
+            info["e2"] = {"rows": int(sel.sum()), "with_value": round(float(np.isfinite(e2).mean()), 4) if len(e2) else None,
+                          "pieces": "frag_pars" in t.columns, "queries_with_neighbours": near.get("with_a_neighbour")}
+            _log(f"second engine: {int(sel.sum()):,} candidates of K scored ({info['e2']['with_value']:.1%} with a value)"
+                 if len(e2) else "second engine: no candidate of K", start)
+            del nb
+        except Exception as err:  # noqa: BLE001
+            t["e2"] = np.float32(np.nan)
+            info["e2"] = {"error": f"{type(err).__name__}: {err}"}
+            fallback("the second engine's column", err, "the ranker of K reads it as missing")
+        clock.mark("neighbours")
     if "parent" in t.columns:
         t = t.drop(columns="parent")
 
@@ -1952,6 +1975,10 @@ def lines(info: dict) -> list[str]:
               + ("" if nbs.get("with_value") is None else f"; {nbs['with_value']:.1%} of the candidates have a value")
               + ("" if nbs.get("parents_with_value") is None else f"; derivatives whose parent has one: {nbs['parents_with_value']:.1%}")]
              if (nbs := info.get("neighbours")) else []),
+           *([f"ZINFER second engine: NONE ({e2i['error'][:200]}): the ranker of K read its column as missing" if "error" in e2i else
+              f"ZINFER second engine: {e2i['rows']:,} candidates of K, {e2i['with_value'] or 0:.1%} with a value"
+              + ("" if e2i.get("pieces") else " (no pieces: their columns were 0)")]
+             if (e2i := info.get("e2")) else []),
            *([f"ZINFER lane 4: {l4['with_derivatives']:,} of {l4.get('asked', l4['queries']):,} queries have derivatives"
               + (f", {l4['left']:,} more were not asked" if l4.get("left") else "") + f" (median {l4['derivatives_median']:,.0f} "
               f"from {l4['parents_mean']} parents, chosen by {l4['choice']} among {l4['known']:,} known structures; {l4['core_seconds_per_query']} "

@@ -197,3 +197,32 @@ def test_the_query_reads_the_library_that_plays_it():
     assert q[1] == [[1, 4]]                                        # an unknown name: silver reads enveda-180, as FPNet's bench
     assert q[2] == [[5]] and q[3] == []                            # bronze with no known library: any; no spectra: no query
     assert list(info["lib"]) == ["enveda-np-examples", "enveda-180", "any", "mona"] and list(info["spectra"]) == [3, 2, 1, 0]
+
+
+def test_the_kernel_makes_the_column_of_our_fingerprints_as_the_bench_trained_it(chain, scored, tmp_path):  # noqa: F811
+    """Without FPNet (the form the Kaggle kernel can make): the bench's trees on our fingerprints, and the kernel's
+    column of a query equal to the final trees on the bench's columns of the same window (world A: the library may hold
+    the answer, as on Kaggle, where no neighbour is known to be the molecule's own)."""
+    import lightgbm as lgb
+
+    tmp, folds = chain["tmp"], chain["w"]["folds"]
+    T = tmp_path / "ours"
+    res = engine2.run(tmp / "rank", None, None, tmp / "specnb", folds, T, procs=2)
+    t = pd.read_parquet(T / "table.parquet")
+    assert res["fpn_share"] == 0 and t.loc[t["set"] == "K", "e2"].notna().all() and "fpn" not in t.columns
+    rows = pd.read_parquet(T / "e2_rows.parquet")
+    for c in ("m_z", "m_rank", "m_gap", "x_lib", "agree", "corr"):
+        assert np.allclose(rows[c], 0.0)                                       # no FPNet: its columns are 0
+    assert rows["ana"].abs().sum() > 0                                         # the analogs by our fingerprint are there
+    k = rank.Sets(t.drop(columns="e2"), "K").t.reset_index(drop=True)
+    a = (k["world"] == "A").to_numpy()
+    assert a.any()
+    nb = pd.read_parquet(tmp / "specnb" / "specnb_rows.parquet").assign(own=False)
+    q = k.loc[a, [c for c in ("mol", "gid", "key14", "smiles", "lib_best", "frag_pars") if c in k.columns]].reset_index(drop=True)
+    got = engine2.kernel_column(q, nb, *table.library_structures(folds / "molecules.parquet"), T / "e2_K.txt", procs=2)
+    want = lgb.Booster(model_file=str(T / "e2_K.txt")).predict(rows.loc[a, engine2.NAMES].to_numpy(np.float32), raw_score=True)
+    assert got.shape == (int(a.sum()),) and np.allclose(got, want, atol=1e-4)
+    with pytest.raises(ValueError):                                            # a model of other columns is refused
+        bad = lgb.train({"objective": "binary", "verbose": -1}, lgb.Dataset(np.random.default_rng(0).random((60, 5)), label=np.arange(60) % 2), 2)
+        bad.save_model(str(tmp_path / "bad.txt"))
+        engine2.kernel_column(q, nb, *table.library_structures(folds / "molecules.parquet"), tmp_path / "bad.txt")
