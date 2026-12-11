@@ -453,6 +453,11 @@ def run(table_dir, folds, lanes, out, procs: int = 1, rounds: int = 0, seed: int
         s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, "K_no_pieces")
         s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, "P_no_pieces")
         measure("ranker without the pieces", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
+    if {"fpn", "e2"} <= set(optional):                    # the second engine reads FPNet too: what the two are worth together
+        less_k, less_p = table.features("K", t.columns, without=("fpn", "e2")), table.features("P", t.columns, without=("fpn", "e2"))
+        s_k1, t_k1 = (s_k, t_k) if less_k == feats_k else ranker(k, less_k, "K_no_fpnet")
+        s_p1, t_p1 = (s_p, t_p) if less_p == feats_p else ranker(p, less_p, "P_no_fpnet")
+        measure("ranker without FPNet", gated([(k, s_k1, t_k1), (p, s_p1, t_p1)], priors))
     # PubChem's candidates have the encoder's columns only: its ranker is kept when it is the more likely of the two out of fold
     p_by = "ranker" if p.use.any() and (res["nll"]["P"] or np.inf) < (res["nll"]["encoder_P"] or np.inf) else "encoder"
     best_p = (p, s_p, t_p) if p_by == "ranker" else (p, enc["P"], t_enc["P"])

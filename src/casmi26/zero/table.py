@@ -88,15 +88,21 @@ SIM2 = ["s_max", "s_min", "s_w", "s_gap", "s_lr"]
 SDIS = ["s_dis"]                                          # with two simulators or more: how far apart their cosines are
 ANA = ["a_best", "a_mean", "a_z"]                         # casmi26.zero.specnb: the candidate against the query's neighbours by spectrum
 PSPEC = ["d_pspec"]                                       # ... and the spectra of a derivative's parent against the query's
+# the public fingerprint model trained on split Z (casmi26.zero.fpn): its score f . z, its spread over the set, its distance
+# from the best of the set, the log of its place; and the public second engine's trees on its 31 columns, refit on the
+# panel's folds (casmi26.zero.engine2): the log-odds they give a known structure, read by the ranker of K alone
+FPN = ["fpn", "fpn_z", "fpn_gap", "fpn_lr"]
+E2 = ["e2"]
 NB_TOP = 20                                               # the neighbours a candidate is compared with
 # columns a table has only when the bench ran their job
-OPTIONAL = {"frag": FRAG, "feas": FEAS, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN, "ana": ANA, "pspec": PSPEC}
-ONLY = {"gen": ("P", "D"), "pspec": ("D",)}               # an optional group that only some sets have: the others' rankers do not read it
+OPTIONAL = {"frag": FRAG, "feas": FEAS, "judge": JUDGE, "sim": SIM, "sim2": SIM2, "sdis": SDIS, "gen": GEN, "ana": ANA, "pspec": PSPEC,
+            "fpn": FPN, "e2": E2}
+ONLY = {"gen": ("P", "D"), "pspec": ("D",), "e2": ("K",)}               # an optional group that only some sets have: the others' rankers do not read it
 UP = {"fp", "emb", "logit", "fp_z", "emb_z", "fp_gap", "emb_gap", "logit_gap", "lib_best", "lib_mean", "lib_same", "lib_gap",
       "frag_pars", "frag_one", "frag_z", "x", "x_z", "s", "s_z", "d_votes", "s_max", "s_min", "s_w", "s_gap", "g_score",
-      "a_best", "a_mean", "a_z", "d_pspec", "frag_top", "frag_one_z", "frag_top_z", "frag_gap"}
+      "a_best", "a_mean", "a_z", "d_pspec", "frag_top", "frag_one_z", "frag_top_z", "frag_gap", "fpn", "fpn_z", "fpn_gap", "e2"}
 # log of the rank, cleavages a peak needs, rules from the parent, rank of the parent, place among the writings: the lower, the better
-DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr", "frag_cut_z", "frag_lr"}
+DOWN = {"fp_lr", "emb_lr", "logit_lr", "lib_lr", "frag_cut", "d_steps", "d_prank", "s_lr", "g_lr", "frag_cut_z", "frag_lr", "fpn_lr"}
 LANE_OF = {"K": 2, "P": 3, "D": 4}
 LANE4 = ["steps", "votes", "p_rank", "p_score", "score", "path"]   # what casmi26.zero.lane4 says of a derivative
 LANE5 = ["g_score", "g_place"]                                     # what casmi26.zero.lane5 says of a writing
