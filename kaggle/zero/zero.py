@@ -187,12 +187,18 @@ if DOCS:
 
 extlib = None
 if EXT:
-    found = sorted(p.parent for folder in under("casmi26-zero-extlib") for p in folder.rglob("ext_meta.json"))
+    # casmi26-zero-extcat (scripts/ship_zero.sh --extcat): the same bank with the structure catalogs among the known ones
+    found = [sorted(p.parent for folder in under(name) for p in folder.rglob("ext_meta.json")) for name in ("casmi26-zero-extcat", "casmi26-zero-extlib")]
+    found = found[0] or found[1]
     if not found:
-        raise RuntimeError("no ext_meta.json under a dataset called casmi26-zero-extlib: attach the bank of cluster/zero_extlib.sh")
+        raise RuntimeError("no ext_meta.json under a dataset called casmi26-zero-extcat or casmi26-zero-extlib: attach the bank of cluster/zero_extlib.sh")
     extlib = found[0]
     em = json.loads((extlib / "ext_meta.json").read_text())
     print(f"ZINFER external library table: {em['spectra']:,} spectra of {em['molecules']:,} molecules ({', '.join(em['libs'])})", flush=True)
+    if em.get("catalogs"):
+        c = em["catalogs"]
+        print(f"ZINFER structure catalogs among the known structures: {c['known_after']:,} extra structures ("
+              + ", ".join(f"{k} +{v['added']:,}" for k, v in c["catalogs"].items()) + ")", flush=True)
 
 isdb = None
 if ISDB:
