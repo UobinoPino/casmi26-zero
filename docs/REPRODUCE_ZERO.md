@@ -20,7 +20,7 @@ result folders, not in the repository; section 7 gives the commands that print t
 | `casmi26-zero-gen` | `gen.pt`, generator g6 | `cluster/zero_gen.sh`, `cluster/zero_gen_pack.sh` |
 | `casmi26-zero-extlib` | public spectral libraries outside the training file | `cluster/zero_extlib.sh` |
 | `casmi26-zero-glacier` | spectra GLACIER predicts for the known structures | `cluster/zero_pub.sh`, `cluster/zero_simup.sh` |
-| `casmi26-fr3to25-clean` | public third-party dataset (FRNet re-ranker), pinned by SHA-256 in `src/casmi26/zero/fr325.py` | its own `fr_train_clean_v1.py` |
+| `taeyangg4/casmi26-fr3to25-clean` | public third-party dataset (FRNet re-ranker), pinned by SHA-256 in `src/casmi26/zero/fr325.py` | its own `fr_train_clean_v1.py` |
 
 Kaggle image: `kaggle/docker_image.txt`.
 
@@ -38,8 +38,16 @@ Kaggle image: `kaggle/docker_image.txt`.
 | Enveda-180 (`enveda-180-filtered.mgf.gz`) | external library | CC BY 4.0 | Zenodo record 21346580 (v3), https://zenodo.org/records/21346580 |
 | MultiMS2 0.0.1 (zamboni-lab) | external library | data CC0-1.0 | Zenodo record 17417089, https://zenodo.org/records/17417089 |
 | GNPS (`ALL_GNPS_NO_PROPOGATED.mgf`, downloaded 2026-12-09) | external library | per library, as GNPS lists them; sub-libraries kept: **TO FILL** | https://gnps.ucsd.edu/ProteoSAFe/libraries.jsp |
-| FR 3-25 (`casmi26-fr3to25-clean`) | step `fr325` | as its Kaggle page states (**TO FILL**) | Kaggle, owner **TO FILL** |
+| FR 3-25 (`taeyangg4/casmi26-fr3to25-clean`, "CASMI26 FR 3-25 reranker (train-set weights)") | step `fr325` | none stated on the dataset page (**TO FILL** if the owner states one) | https://www.kaggle.com/datasets/taeyangg4/casmi26-fr3to25-clean |
 | RDKit 2026.3.3 | chemistry, NP-likeness scorer | BSD-3 | PyPI |
+
+FR 3-25 is not ours. Its dataset ships the weights (`fr_model.pt`, sha256 `4888123625bf…`, the hash
+`src/casmi26/zero/fr325.py` pins), the training script `fr_train_clean_v1.py` (v1.0.0, seed 20261113, 12 epochs),
+`train_provenance.json` with the sha256 of every input, and SOURCE.md. Its inputs: the competition's `train.parquet`;
+negatives from free structure databases (COCONUT, LOTUS, PubChemLite, ChEBI, LIPID MAPS, NPAtlas, KNApSAcK, NPASS,
+CMAUP, CMNPD); and a candidate-pool chemistry file. `structure_keys.parquet`, `structdb_v1/entries.parquet` and
+`pool_chemistry.json` come without the code that made them, so its training can be read but not repeated bit for bit.
+`fragfeat.py` and `model.py` are unchanged copies of the public notebook agentili/casmi26-fr-reranker-blend.
 
 No NIST, Wiley or mzCloud data is used. `src/casmi26/zero/extlib.py` drops every record whose
 library fields name one of them (including GNPS's NIST-derived libraries). No model of ours is
